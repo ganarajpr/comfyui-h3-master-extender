@@ -1219,6 +1219,9 @@
  "time_gate_json": {
   "type": "STRING"
  },
+ "pih3_adapter_json": {
+  "type": "STRING"
+ },
  "clips_in": {
   "type": "STRING"
  }
