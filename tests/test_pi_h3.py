@@ -423,7 +423,7 @@ class RefineEngine(unittest.TestCase):
 
     def test_pass1_shares_the_head_model_only_for_the_two_step_adapter(self):
         src = ENGINE.read_text(encoding="utf-8")
-        self.assertIn("keep_dwd = self.pih3_refine and adapter == PIH3_ADAPTER_FILES[self.pih3_refine_steps]", src)
+        self.assertIn("keep_dwd = bool(keep_head) or (self.pih3_refine and adapter == PIH3_ADAPTER_FILES[self.pih3_refine_steps])", src)
         self.assertIn("if self.pih3_refine:\n                    self._discard_dwd_stash()", src)
 
     def _dwd_env(self):
@@ -589,7 +589,7 @@ class RefineAdapterCache(unittest.TestCase):
 
     def test_pass1_shares_only_the_same_adapter(self):
         src = ENGINE.read_text(encoding="utf-8")
-        self.assertIn("keep_dwd = self.pih3_refine and adapter == PIH3_ADAPTER_FILES[self.pih3_refine_steps]", src)
+        self.assertIn("keep_dwd = bool(keep_head) or (self.pih3_refine and adapter == PIH3_ADAPTER_FILES[self.pih3_refine_steps])", src)
         loads = []
         NS["_PIH3_CACHE"].clear()
         pack = DwdPack()
@@ -682,8 +682,12 @@ class Wiring(unittest.TestCase):
                        and any(getattr(t, "id", "") == "p1_settings" for t in n.targets))
         self.assertNotIn("pih3", [k.value for k in literal.value.keys])
 
+    def test_pass2_off_keeps_the_dwd_head_and_uses_its_pixels(self):
+        # issue #21: pass 2 off used to VAE-decode the half-finished pass-1 latent of the DWD adapter
+        self.assertIn("if self.pih3_mode and not cached:\n                # The DWD head fired on pass 1's last step: its pixels are the clip (no half-finished VAE decode, #21).\n                self._collect_dwd_pixels(sampled_p1, clip_index)", self.engine)
+
     def test_pass1_routes_to_the_pi_h3_model_and_offloads_it_before_pass_2(self):
-        self.assertIn("elif self.pih3_mode:\n                model = self.initialize_pih3_model()\n                sigmas_p1 = self.pass1_sigmas", self.engine)
+        self.assertIn("elif self.pih3_mode:\n                model = self.initialize_pih3_model(keep_head=not pass2_enabled)\n                sigmas_p1 = self.pass1_sigmas", self.engine)
         self.assertIn("elif self.pih3_mode and pass2_enabled:\n                if self.pih3_refine:\n                    self._discard_dwd_stash()\n                self._unload_pih3()", self.engine)
         self.assertIn("elif self.pih3_mode:\n            accelerated, sigmas_p1 = self._prepare_pih3_base(shifted_model)", self.engine)
 
