@@ -881,7 +881,8 @@ class MasterEngine:
         sigmas = pih3_sigmas(scheduler_cls, shifted, steps).clone().cpu()
         self.pass1_sigmas = sigmas
         if self.sla_enabled:
-            _LOG.info("pi-H3: sparse attention ON for pass 1 (piFlow's sol-attn recipe: %s)", PIH3_SPARSE)
+            _LOG.info("pi-H3: sparse attention ON for pass 1 (%s)", f"piFlow's sol-attn recipe {PIH3_SPARSE}"
+                      if self.sparse_method == "sol-attn" else self.sparse_method)
         _LOG.info("pi-H3: grid %s, sampler euler, cfg 1", [round(float(x), 4) for x in sigmas])
         self.pih3_model = self._finish_model(shifted, tst=True, pih3=True)
         return self.pih3_model
@@ -1380,10 +1381,10 @@ class MasterEngine:
                          "(needs ComfyUI >= 0.35); continuing dense")
             return model
         method = str(getattr(self, "sparse_method", "sla") or "sla")
-        if pih3:
-            # pi-H3 models (pass 1 in pi-H3 mode, the pi-H3 refine) always run piFlow's own sol-attn recipe, the one its
-            # workflow ships with (founder 2026-11-30); the panel's sparse settings apply to the other engines.
-            method = "sol-attn"
+        # pi-H3 models (pass 1 in pi-H3 mode, the pi-H3 refine) with sparse_method sol-attn run piFlow's own sol-attn
+        # recipe (workflows/pi-H3-DWD.json values); with sla / vsa they follow the panel like every other model, so the
+        # refine can run SLA (founder 2026-11-30: speed test of Pika + pi-H3 refine).
+        pih3 = bool(pih3) and method == "sol-attn"
         if sparsity is None:
             sparsity = self.sla_sparsity
         keep_percent = max(0.5, min(95.0, (1.0 - sparsity) * 100.0))

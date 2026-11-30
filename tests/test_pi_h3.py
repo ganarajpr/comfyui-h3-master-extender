@@ -687,8 +687,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('PIH3_SPARSE = {"tau": 1.0, "start": 0.0, "dense_blocks": "0, 1", "sink": "exact_kv_and_rows"}', self.engine)
         self.assertIn("self.pih3_model = self._finish_model(shifted, tst=True, pih3=True)", self.engine)
         self.assertIn("self.pih3_refine_model = self._finish_model(self._apply_sigma_shift(patcher), pih3=True)", self.engine)
-        self.assertIn('if pih3:\n            # pi-H3 models', self.engine)
-        self.assertIn('method = "sol-attn"', self.engine)
+        self.assertIn('pih3 = bool(pih3) and method == "sol-attn"', self.engine)  # sla / vsa follow the panel
 
     def test_pass2_off_keeps_the_dwd_head_and_uses_its_pixels(self):
         # issue #21: pass 2 off used to VAE-decode the half-finished pass-1 latent of the DWD adapter
