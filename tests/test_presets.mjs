@@ -5,10 +5,11 @@ import { MASTER_PRESETS, matchPreset } from "../web/presets.js";
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 assert.equal(new Set(MASTER_PRESETS.map(p => p.id)).size, MASTER_PRESETS.length, "unique ids");
-assert.deepEqual(MASTER_PRESETS.map(p => p.id), ["standard", "pika_pih3_refine_2", "pika_pih3_refine_4", "pih3_full_2", "pih3_full_4"]);
+assert.deepEqual(MASTER_PRESETS.map(p => p.id), ["standard", "pika_pih3_refine_2", "pika_pih3_refine_4", "pih3_full_2", "pih3_full_4", "pih3_single_2_720"]);
 assert.equal(MASTER_PRESETS[0].label, "Standard \u00b7 Pika + DMAD", "Standard stays first");
 assert.deepEqual(MASTER_PRESETS.map(p => p.label).slice(1), ["Pika + pi-H3 refine 2-step", "Pika + pi-H3 refine 4-step",
-    "pi-H3 2-step \u00b7 both passes + Sol", "pi-H3 4-step \u00b7 both passes + Sol"]);
+    "pi-H3 2-step \u00b7 both passes + Sol", "pi-H3 4-step \u00b7 both passes + Sol",
+    "pi-H3 2-step \u00b7 single pass 720p + Sol"]);
 
 // every preset value is valid for the live node
 for (const p of MASTER_PRESETS) {

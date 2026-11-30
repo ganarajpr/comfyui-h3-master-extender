@@ -94,6 +94,12 @@ export const MASTER_PRESETS = [
         hint: "pi-H3 4-step DWD adapter for pass 1 (608x352) AND a ONE-step pi-H3 refine for pass 2 (the last step of the same 4-step grid, sigma 0.6957 -> 0, 1280x720); DWD frames, no video VAE decode; piFlow's sol-attn.",
         values: { ...PIH3_FULL, pih3_steps: 4, pih3_refine_steps: 4, pih3_refine_tail: 1 },
     },
+    {
+        id: "pih3_single_2_720",
+        label: "pi-H3 2-step · single pass 720p + Sol",
+        hint: "Pure piFlow: ONE pass, the pi-H3 2-step DWD adapter on the FL2VA base straight at 1280x720 (rendered 1280x736), no pass 2 / no refine; the DWD head outputs the frames, no video VAE decode; piFlow's sol-attn.",
+        values: { ...PIH3_FULL, pih3_steps: 2, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine" },
+    },
 ];
 
 export const CUSTOM_PRESET_ID = "custom";

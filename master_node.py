@@ -463,8 +463,8 @@ class MiniMaxH3MasterExtender:
                 "pass1_resolution": (
                     ["608x352 (16:9)", "352x608 (9:16)", "512x512 (1:1)", "704x384", "896x576",
                      "1056x608 (16:9)", "608x1056 (9:16)", "864x480 (16:9)", "480x864 (9:16)",
-                     "736x416 (16:9)", "416x736 (9:16)"],
-                    {"default": "608x352 (16:9)", "tooltip": "Stage 1 (Pass 1) draft generation resolution"},
+                     "736x416 (16:9)", "416x736 (9:16)", "1280x720 (16:9)", "720x1280 (9:16)"],
+                    {"default": "608x352 (16:9)", "tooltip": "Stage 1 (Pass 1) draft generation resolution. 1280x720 / 720x1280 are for a SINGLE pass (pass2_resolution off), e.g. the pure pi-H3 720p preset; rendered at 1280x736 like pass 2."},
                 ),
                 "pass2_resolution": (
                     ["1056x608 (16:9)", "608x1056 (9:16)",
@@ -861,6 +861,8 @@ class MiniMaxH3MasterExtender:
 
         # Parse resolution settings
         w1, h1 = parse_resolution(pass1_resolution, 608, 352)
+        # Same 32-px grid as pass 2 (1280x720 -> 1280x736); every older pass-1 size is already a multiple of 32.
+        w1, h1 = ((w1 + 31) // 32) * 32, ((h1 + 31) // 32) * 32
         pass2_enabled = not str(pass2_resolution).lower().startswith("off")
         if pass2_enabled:
             w2, h2 = parse_resolution(pass2_resolution, 1344, 768)
