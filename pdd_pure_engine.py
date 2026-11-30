@@ -283,6 +283,8 @@ PIH3_ADAPTER_FILES = {
 PIH3_SCHEDULE = {2: (0.0, 0.93, 0.6), 4: (0.0, 0.96, 0.6)}
 PASS2_ENGINE_LORA = "LoRA refine"
 PASS2_ENGINE_PIH3 = "pi-H3 refine (DWD, no VAE decode)"
+# piFlow's own BlockSparseAttention values in workflows/pi-H3-DWD.json (vendor recipe), used for every pi-H3 model.
+PIH3_SPARSE = {"tau": 1.0, "start": 0.0, "dense_blocks": "0, 1", "sink": "exact_kv_and_rows"}
 PASS2_ENGINES = [PASS2_ENGINE_LORA, PASS2_ENGINE_PIH3]
 PIH3_REFINE_STEPS = 2
 _PIH3_CACHE = {}
@@ -879,9 +881,9 @@ class MasterEngine:
         sigmas = pih3_sigmas(scheduler_cls, shifted, steps).clone().cpu()
         self.pass1_sigmas = sigmas
         if self.sla_enabled:
-            _LOG.info("pi-H3: sparse attention ON for pass 1 (%s)", self.sparse_method)
+            _LOG.info("pi-H3: sparse attention ON for pass 1 (piFlow's sol-attn recipe: %s)", PIH3_SPARSE)
         _LOG.info("pi-H3: grid %s, sampler euler, cfg 1", [round(float(x), 4) for x in sigmas])
-        self.pih3_model = self._finish_model(shifted, tst=True)
+        self.pih3_model = self._finish_model(shifted, tst=True, pih3=True)
         return self.pih3_model
 
     def initialize_pih3_refine_model(self):
@@ -901,7 +903,7 @@ class MasterEngine:
                   self.pih3_refine_tail,
                   ", model already loaded" if hit else "")
         self.pih3_refine_raw = patcher
-        self.pih3_refine_model = self._finish_model(self._apply_sigma_shift(patcher), sparsity=self._pass2_sla_override())
+        self.pih3_refine_model = self._finish_model(self._apply_sigma_shift(patcher), pih3=True)
         return self.pih3_refine_model
 
     def _collect_dwd_pixels(self, latent, clip_index):
@@ -953,7 +955,7 @@ class MasterEngine:
         except Exception as exc:
             _LOG.warning("%s: could not offload the transformer explicitly (%s); pass 2's VRAM reclaim evicts it", label, exc)
 
-    def _finish_model(self, model, sparse=True, sparsity=None, tst=False):
+    def _finish_model(self, model, sparse=True, sparsity=None, tst=False, pih3=False):
         """Dense attention backend, then TST (pass-1 models only, when on), then optional block-sparse
         attention on top (SLA wraps the override below it as its fall-through, so order matters)."""
         attention_name = {
@@ -974,7 +976,7 @@ class MasterEngine:
         _LOG.info("Sampling attention: %s", self.attention_backend)
         if tst:
             model = self._apply_tst(model)
-        return self._apply_sla(model, sparsity) if sparse else model
+        return self._apply_sla(model, sparsity, pih3=pih3) if sparse else model
 
     # ------------------------------------------------------------------
     # YoYo H3 Temporal State Transport (ComfyUI-YoYo-H3-TST), pass 1 only
@@ -1361,7 +1363,7 @@ class MasterEngine:
             return None
         return self.pass2_sla_sparsity
 
-    def _apply_sla(self, model, sparsity=None):
+    def _apply_sla(self, model, sparsity=None, pih3=False):
         """Block-sparse attention for both passes. On long sequences it roughly
         halves the per-step time (measured 39 -> 22 s/step at 1344x768 / 362
         frames at 90% sparsity).
@@ -1378,15 +1380,20 @@ class MasterEngine:
                          "(needs ComfyUI >= 0.35); continuing dense")
             return model
         method = str(getattr(self, "sparse_method", "sla") or "sla")
+        if pih3:
+            # pi-H3 models (pass 1 in pi-H3 mode, the pi-H3 refine) always run piFlow's own sol-attn recipe, the one its
+            # workflow ships with (founder 2026-11-30); the panel's sparse settings apply to the other engines.
+            method = "sol-attn"
         if sparsity is None:
             sparsity = self.sla_sparsity
         keep_percent = max(0.5, min(95.0, (1.0 - sparsity) * 100.0))
         selection = {"selection": method}
         if method == "sol-attn":
-            selection["tau"] = float(getattr(self, "sparse_tau", 1.3))
+            selection["tau"] = PIH3_SPARSE["tau"] if pih3 else float(getattr(self, "sparse_tau", 1.3))
         else:
             selection["keep_percent"] = keep_percent
-        cfg = self._sparse_settings()
+        cfg = ({"start": PIH3_SPARSE["start"], "dense_blocks": PIH3_SPARSE["dense_blocks"], "sink": PIH3_SPARSE["sink"]}
+               if pih3 else self._sparse_settings())
         try:
             res = native.execute(
                 model, selection=selection,

@@ -414,7 +414,7 @@ class RefineEngine(unittest.TestCase):
                 out = e.initialize_pass2_model()
             self.assertEqual(out, ("final", ("shifted", "withhead")))
             self.assertEqual(loads, [(BASE, AD2, True)])
-            self.assertEqual(seen, [{"sparsity": 0.5}])
+            self.assertEqual(seen, [{"pih3": True}])  # piFlow sol-attn recipe; pass2_sla_sparsity does not apply
             self.assertIs(e.initialize_pass2_model(), out)
         finally:
             NS["_PIH3_CACHE"].clear()
@@ -681,6 +681,14 @@ class Wiring(unittest.TestCase):
         literal = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Dict)
                        and any(getattr(t, "id", "") == "p1_settings" for t in n.targets))
         self.assertNotIn("pih3", [k.value for k in literal.value.keys])
+
+    def test_pih3_models_use_piflows_sol_attn_recipe(self):
+        # founder 2026-11-30: pi-H3 + Sol is the default for the pi-H3 options (piFlow workflows/pi-H3-DWD.json values)
+        self.assertIn('PIH3_SPARSE = {"tau": 1.0, "start": 0.0, "dense_blocks": "0, 1", "sink": "exact_kv_and_rows"}', self.engine)
+        self.assertIn("self.pih3_model = self._finish_model(shifted, tst=True, pih3=True)", self.engine)
+        self.assertIn("self.pih3_refine_model = self._finish_model(self._apply_sigma_shift(patcher), pih3=True)", self.engine)
+        self.assertIn('if pih3:\n            # pi-H3 models', self.engine)
+        self.assertIn('method = "sol-attn"', self.engine)
 
     def test_pass2_off_keeps_the_dwd_head_and_uses_its_pixels(self):
         # issue #21: pass 2 off used to VAE-decode the half-finished pass-1 latent of the DWD adapter

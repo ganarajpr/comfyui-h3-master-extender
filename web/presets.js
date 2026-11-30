@@ -21,6 +21,20 @@ const PIKA_PASS1 = {
     pass2_resolution: "1280x720",
 };
 
+
+// Full pi-H3 (founder 2026-11-30): pi-H3 on BOTH passes with piFlow's sol-attn recipe. Pass 2 runs the SAME adapter as pass 1,
+// so one patched model serves both passes. Sol values = piFlow workflows/pi-H3-DWD.json (the engine forces them for pi-H3 anyway).
+const PIH3_FULL = {
+    accel_mode: "pi-H3 (FL2VA adapter)",
+    pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    pass1_resolution: "608x352 (16:9)",
+    pass2_resolution: "1280x720",
+    pass2_engine: PIH3_REFINE,
+    sla_enabled: true,
+    sparse_method: "sol-attn",
+    sparse_tau: 1,
+};
+
 export const MASTER_PRESETS = [
     {
         id: "standard",
@@ -67,6 +81,18 @@ export const MASTER_PRESETS = [
             pih3_refine_steps: 4,
             pih3_refine_tail: 2,
         },
+    },
+    {
+        id: "pih3_full_2",
+        label: "pi-H3 2-step · both passes + Sol",
+        hint: "pi-H3 2-step DWD adapter on the FL2VA base for pass 1 (608x352) AND the pi-H3 refine for pass 2 (the last step of the same grid, 1280x720); the DWD head outputs the frames, no video VAE decode; piFlow's sol-attn. Demon huntress standard test (2 x 15 s): 145 s vs 164 s for Standard.",
+        values: { ...PIH3_FULL, pih3_steps: 2, pih3_refine_steps: 2, pih3_refine_tail: 1 },
+    },
+    {
+        id: "pih3_full_4",
+        label: "pi-H3 4-step · both passes + Sol",
+        hint: "pi-H3 4-step DWD adapter for pass 1 (608x352) AND the pi-H3 refine for pass 2 (the last 2 steps of the same 4-step grid, from sigma 0.8993, 1280x720); DWD frames, no video VAE decode; piFlow's sol-attn.",
+        values: { ...PIH3_FULL, pih3_steps: 4, pih3_refine_steps: 4, pih3_refine_tail: 2 },
     },
 ];
 
