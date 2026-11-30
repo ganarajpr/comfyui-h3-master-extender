@@ -91,8 +91,8 @@ export const MASTER_PRESETS = [
     {
         id: "pih3_full_4",
         label: "pi-H3 4-step · both passes + Sol",
-        hint: "pi-H3 4-step DWD adapter for pass 1 (608x352) AND the pi-H3 refine for pass 2 (the last 2 steps of the same 4-step grid, from sigma 0.8993, 1280x720); DWD frames, no video VAE decode; piFlow's sol-attn.",
-        values: { ...PIH3_FULL, pih3_steps: 4, pih3_refine_steps: 4, pih3_refine_tail: 2 },
+        hint: "pi-H3 4-step DWD adapter for pass 1 (608x352) AND a ONE-step pi-H3 refine for pass 2 (the last step of the same 4-step grid, sigma 0.6957 -> 0, 1280x720); DWD frames, no video VAE decode; piFlow's sol-attn.",
+        values: { ...PIH3_FULL, pih3_steps: 4, pih3_refine_steps: 4, pih3_refine_tail: 1 },
     },
 ];
 
