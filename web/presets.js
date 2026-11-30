@@ -6,8 +6,9 @@ const DMAD = "h3\\minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors";
 const REDIVERSE = "h3\\rediverse_pika_h3_flex_ft_comfyui.safetensors";
 
 const PIH3_REFINE = "pi-H3 refine (DWD, no VAE decode)";
-// sol-attn on both passes; pi-H3 models get piFlow's own start / dense blocks / sink from the engine.
-const SOL = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1 };
+// sol-attn on both passes, tuned on CHOODI c35 (founder 2026-11-30): tau 1.3 and no dense blocks saved 4.8 s per clip
+// (85.9 -> 81.1 s) with no measurable detail loss vs piFlow's tau 1.0 / dense blocks 0,1. Start / sink stay piFlow's (auto).
+const SOL = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1.3, sparse_dense_blocks: "" };
 // The Standard pass-1 values; the pi-H3 refine presets differ only in the pass-2 engine (the pass-2 LoRA widgets are ignored there).
 const PIKA_PASS1 = {
     accel_mode: "Turbo LoRA",
@@ -96,7 +97,7 @@ export const MASTER_PRESETS = [
     {
         id: "pika_pih3_refine_2",
         label: "Pika + pi-H3 refine 2-step + Sol",
-        hint: "Pika pass 1 as Standard; pass 2 is the last step of the pi-H3 2-step DWD grid, and the DWD head's pixels replace the video VAE decode; sol-attn on both passes (piFlow's recipe on the refine). Founder's pick on CHOODI c35 (2026-11-30): pi-H3's detail without its crunch, ~86 s per 15 s 720p clip, +32% whole-frame detail over Standard.",
+        hint: "Pika pass 1 as Standard; pass 2 is the last step of the pi-H3 2-step DWD grid, and the DWD head's pixels replace the video VAE decode; sol-attn on both passes (piFlow's recipe on the refine). Founder's pick on CHOODI c35 (2026-11-30): pi-H3's detail without its crunch. Sol tau 1.3, no dense blocks: ~81 s per 15 s 720p clip, ~+38% whole-frame detail over Standard.",
         values: {
             ...PIKA_PASS1,
             pass2_engine: PIH3_REFINE,
