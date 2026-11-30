@@ -33,7 +33,9 @@ const PIH3_FULL = {
     pass1_resolution: "608x352 (16:9)",
     pass2_resolution: "1280x720",
     pass2_engine: PIH3_REFINE,
-    ...SOL,
+    sla_enabled: true,
+    sparse_method: "sol-attn",
+    sparse_tau: 1,
 };
 
 export const MASTER_PRESETS = [
@@ -65,7 +67,7 @@ export const MASTER_PRESETS = [
     {
         id: "standard_sol",
         label: "Standard · Pika + DMAD + Sol",
-        hint: "Standard (Pika 6 steps + DMAD refine) with sol-attn on both passes (tau 1.3, no dense blocks: the c35 speed-sweep setting). With tau 1.0 / dense blocks 0,1 it was 83.8 s vs 79.1 s with SLA on CHOODI c35, and the only arm that followed the prompt's quilt beat.",
+        hint: "Standard (Pika 6 steps + DMAD refine) with piFlow's sol-attn on both passes: tau 1.0, no dense start, dense blocks 0,1, exact sink. CHOODI c35: 83.8 s vs 79.1 s with SLA, whole-frame detail 27.4 vs 23.4; the only arm that followed the prompt's quilt beat. (tau 1.3 / no dense blocks / auto start measured 80.2 s but detail 23.5, back to SLA's.)",
         values: {
             accel_mode: "Turbo LoRA",
             turbo_lora: PIKA,
@@ -84,7 +86,12 @@ export const MASTER_PRESETS = [
             pass2_resolution: "1280x720",
             pass2_chunk_frames: 124,
             pass2_engine: "LoRA refine",
-            ...SOL,
+            sla_enabled: true,
+            sparse_method: "sol-attn",
+            sparse_tau: 1,
+            sparse_start_percent: 0,
+            sparse_dense_blocks: "0, 1",
+            sparse_sink: "exact_kv_and_rows",
         },
     },
     {
