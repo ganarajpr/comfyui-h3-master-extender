@@ -5,9 +5,9 @@ import { MASTER_PRESETS, matchPreset } from "../web/presets.js";
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 assert.equal(new Set(MASTER_PRESETS.map(p => p.id)).size, MASTER_PRESETS.length, "unique ids");
-assert.deepEqual(MASTER_PRESETS.map(p => p.id), ["standard", "pika_pih3_refine_2", "pika_pih3_refine_4", "pih3_full_2", "pih3_full_4", "pih3_single_2_720"]);
+assert.deepEqual(MASTER_PRESETS.map(p => p.id), ["standard", "standard_sol", "pika_pih3_refine_2", "pika_pih3_refine_4", "pih3_full_2", "pih3_full_4", "pih3_single_2_720"]);
 assert.equal(MASTER_PRESETS[0].label, "Standard \u00b7 Pika + DMAD", "Standard stays first");
-assert.deepEqual(MASTER_PRESETS.map(p => p.label).slice(1), ["Pika + pi-H3 refine 2-step", "Pika + pi-H3 refine 4-step",
+assert.deepEqual(MASTER_PRESETS.map(p => p.label).slice(1), ["Standard \u00b7 Pika + DMAD + Sol", "Pika + pi-H3 refine 2-step", "Pika + pi-H3 refine 4-step",
     "pi-H3 2-step \u00b7 both passes + Sol", "pi-H3 4-step \u00b7 both passes + Sol",
     "pi-H3 2-step \u00b7 single pass 720p + Sol"]);
 
@@ -18,6 +18,7 @@ for (const p of MASTER_PRESETS) {
         assert(spec, `${p.id}: unknown widget ${name}`);
         if (spec.options) assert(spec.options.includes(value), `${p.id}: ${name}=${JSON.stringify(value)} not an option`);
         else if (spec.type === "BOOLEAN") assert.equal(typeof value, "boolean", `${p.id}: ${name}`);
+        else if (spec.type === "STRING") assert.equal(typeof value, "string", `${p.id}: ${name}`);
         else {
             assert.equal(typeof value, "number", `${p.id}: ${name}`);
             if (spec.min !== undefined) assert(value >= spec.min, `${p.id}: ${name} below min`);
@@ -40,7 +41,8 @@ for (const p of MASTER_PRESETS) {
 assert.equal(matchPreset(() => undefined), null, "missing widgets -> Custom");
 
 // the three presets are told apart, also after "selecting" one onto a node that held another (every listed widget is written)
-const [standard, refine2, refine4] = MASTER_PRESETS;
+const byId = (id) => MASTER_PRESETS.find(p => p.id === id);
+const [standard, refine2, refine4] = ["standard", "pika_pih3_refine_2", "pika_pih3_refine_4"].map(byId);
 assert.equal(standard.values.pass2_engine, "LoRA refine");
 const REFINE = "pi-H3 refine (DWD, no VAE decode)";
 for (const p of [refine2, refine4]) {
