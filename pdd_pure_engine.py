@@ -12,6 +12,7 @@ import inspect
 import math
 import logging
 import os
+import json
 import re
 import sys
 import time
@@ -341,7 +342,62 @@ def _pih3_pack():
     return pack
 
 
-def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False, base_cache=None):
+def parse_pih3_adapter_opts(text):
+    """pih3_adapter_json (experiments, founder 2026-12-01). Empty = the adapter as shipped. Keys:
+    strength (float, scales the adapter's LoRA tensors only; its full 'set' tensors are applied as they are),
+    blocks ("0-24", "0-9,40-49": only these transformer blocks get ANY adapter tensor,
+    the others keep the base model's weights), keep_base_audio_out (bool: drop the adapter's final_layer.audio_out,
+    the only audio-only tensor), keep_base_final_layer (bool: drop all final_layer.* tensors)."""
+    import json as _json
+    if not text or not str(text).strip():
+        return {}
+    o = _json.loads(text)
+    if not isinstance(o, dict):
+        raise ValueError("pih3_adapter_json must be a JSON object")
+    bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer"}
+    if bad:
+        raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
+    out = {}
+    if "strength" in o:
+        out["strength"] = float(o["strength"])
+    if o.get("blocks") not in (None, ""):
+        idx = set()
+        for part in str(o["blocks"]).split(","):
+            part = part.strip()
+            if "-" in part:
+                lo, hi = (int(x) for x in part.split("-"))
+                idx.update(range(lo, hi + 1))
+            elif part:
+                idx.add(int(part))
+        out["blocks"] = sorted(idx)
+    for k in ("keep_base_audio_out", "keep_base_final_layer"):
+        if o.get(k):
+            out[k] = True
+    return out
+
+
+def filter_pih3_adapter_sd(adapter_sd, opts):
+    """Drop adapter tensors per parse_pih3_adapter_opts (the dwd_ head is never touched here). Returns the dropped keys."""
+    dropped = []
+    blocks = set(opts.get("blocks") or [])
+    for k in list(adapter_sd):
+        if k.startswith("dwd_"):
+            continue
+        m = re.match(r"blocks\.(\d+)\.", k)
+        drop = False
+        if m and opts.get("blocks") is not None and int(m.group(1)) not in blocks:
+            drop = True
+        if k.startswith("final_layer.") and opts.get("keep_base_final_layer"):
+            drop = True
+        if k.startswith("final_layer.audio_out.") and opts.get("keep_base_audio_out"):
+            drop = True
+        if drop:
+            del adapter_sd[k]
+            dropped.append(k)
+    return dropped
+
+
+def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False, base_cache=None, opts=None):
     """The pi-H3 ModelPatcher: the FL2VA base with the pi-H3 adapter patched in, as the vendor graph does (UNETLoader ->
     Load LakonLab Adapter, strength 1).
 
@@ -364,12 +420,27 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
     if image_model not in pack.ADAPTER_KEY_RULES:
         raise ValueError(f"pi-H3 adapters are not supported on {image_model} models; pih3_base_file {base_file} must be the "
                          "MiniMax H3 FL2VA base")
-    if keep_dwd:
+    opts = opts or {}
+    strength = float(opts.get("strength", strength))
+    if keep_dwd and not opts:
         patched = pack.LakonLabAdapterLoader().load_adapter(model, adapter_file, float(strength))[0]
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept", base_file, adapter_file)
         return patched
     key_mapping = pack.ADAPTER_KEY_RULES[image_model](unet_config)
     adapter_sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("loras", adapter_file))
+    if opts:
+        dropped = filter_pih3_adapter_sd(adapter_sd, opts)
+        _LOG.info("pi-H3 adapter options %s: LoRA strength %.2f, %d adapter tensors dropped (base weights kept there)",
+                  opts, strength, len(dropped))
+    if keep_dwd:
+        # piFlow's LakonLabAdapterLoader.load_adapter, on the filtered state dict
+        mod = sys.modules[pack.LakonLabAdapterLoader.__module__]
+        dwd_sd = {k: adapter_sd.pop(k) for k in list(adapter_sd) if k.startswith("dwd_")}
+        patched = pack.patch_model_with_adapter(model, adapter_sd, key_mapping, float(strength))
+        if dwd_sd:
+            patched = mod.DWD_HEAD_PATCHES[image_model](patched, dwd_sd, mod.load_adapter_module)
+        _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
+        return patched
     dwd = [k for k in list(adapter_sd) if k.startswith("dwd_")]
     for k in dwd:
         del adapter_sd[k]
@@ -621,6 +692,7 @@ class MasterEngine:
         pass2_engine=PASS2_ENGINE_LORA,
         pih3_refine_steps=PIH3_REFINE_STEPS,
         pih3_refine_tail=1,
+        pih3_adapter_json="",
         handoff_step=HANDOFF_STEP_DEFAULT,
         pass1_cfg=PASS1_CFG_DEFAULT,
         cfg_steps=CFG_STEPS_DEFAULT,
@@ -662,6 +734,8 @@ class MasterEngine:
         self.pih3_refine = str(pass2_engine) == PASS2_ENGINE_PIH3
         self.pih3_refine_steps = check_pih3_steps(pih3_refine_steps)
         self.pih3_refine_tail = check_pih3_tail(pih3_refine_tail, self.pih3_refine_steps)
+        self.pih3_adapter_opts = parse_pih3_adapter_opts(pih3_adapter_json)
+        self.pih3_adapter_key = json.dumps(self.pih3_adapter_opts, sort_keys=True) if self.pih3_adapter_opts else ""
         self.pih3_refine_model = None
         self.pih3_refine_raw = None
         self.dwd_sink = None
@@ -867,9 +941,10 @@ class MasterEngine:
         steps = check_pih3_steps(self.pih3_steps)
         adapter = pih3_adapter_file(steps)
         keep_dwd = bool(keep_head) or (self.pih3_refine and adapter == PIH3_ADAPTER_FILES[self.pih3_refine_steps])
-        key = (self.pih3_base_file, adapter, keep_dwd)
+        key = (self.pih3_base_file, adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))
         patcher, hit = cache_pih3_model(key, lambda: load_pih3_model(
-            pack, self.pih3_base_file, adapter, keep_dwd=keep_dwd, base_cache=_PIH3_BASE_CACHE))
+            pack, self.pih3_base_file, adapter, keep_dwd=keep_dwd, base_cache=_PIH3_BASE_CACHE,
+            opts=getattr(self, "pih3_adapter_opts", None)))
         if hit:
             _LOG.info("pi-H3: %s + %s already loaded, reusing", self.pih3_base_file, adapter)
         else:
@@ -897,9 +972,10 @@ class MasterEngine:
         if not hasattr(pack, "LakonLabAdapterLoader") or not hasattr(pack, "get_dwd_pixels"):
             raise pih3_missing_pack_error()
         adapter = PIH3_ADAPTER_FILES[self.pih3_refine_steps]
-        key = (self.pih3_base_file, adapter, True)
+        key = (self.pih3_base_file, adapter, True, getattr(self, "pih3_adapter_key", ""))
         patcher, hit = cache_pih3_model(key, lambda: load_pih3_model(
-            pack, self.pih3_base_file, adapter, keep_dwd=True, base_cache=_PIH3_BASE_CACHE))
+            pack, self.pih3_base_file, adapter, keep_dwd=True, base_cache=_PIH3_BASE_CACHE,
+            opts=getattr(self, "pih3_adapter_opts", None)))
         _LOG.info("pi-H3 refine: pass 2 on %s + %s (DWD head kept, last %d step(s), euler, cfg 1)%s", self.pih3_base_file, adapter,
                   self.pih3_refine_tail,
                   ", model already loaded" if hit else "")
