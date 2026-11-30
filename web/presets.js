@@ -29,7 +29,9 @@ const PIKA_PASS1 = {
 // so one patched model serves both passes. Sol values = piFlow workflows/pi-H3-DWD.json (the engine forces them for pi-H3 anyway).
 const PIH3_FULL = {
     accel_mode: "pi-H3 (FL2VA adapter)",
-    pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    // hyb25 prism17 base (founder 2026-12-01): single pass 720p on c35 / demon huntress gave saturation 11.2 / 19.6 vs Pika's
+    // 12.0 / 18.8 (stock FL2VA: 14.2 / 21.6), invented fight speech 14 s vs 25 s, more detail, same speed.
+    pih3_base_file: "minimax_h3_hyb25_prism17_int8.safetensors",
     pass1_resolution: "608x352 (16:9)",
     pass2_resolution: "1280x720",
     pass2_engine: PIH3_REFINE,
