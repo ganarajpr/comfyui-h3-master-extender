@@ -2313,6 +2313,13 @@ class MasterEngine:
             if self.pih3_mode and not cached:
                 # The DWD head fired on pass 1's last step: its pixels are the clip (no half-finished VAE decode, #21).
                 self._collect_dwd_pixels(sampled_p1, clip_index)
+            if getattr(self, "audio_refine_steps", 0) > 0 and not cached:
+                # Single pass: re-sample ONLY the audio on the undistilled base model (the UNET input), video frozen
+                # bit-identical, so a distilled pass-1 engine's invented speech can be replaced (founder 2026-12-01). The DWD
+                # frames registered above stay valid: they are keyed by the video latent, which this does not change.
+                if progress_cb:
+                    progress_cb("audio_refine", f"Clip {clip_index + 1} - Audio-only refine ({self.audio_refine_steps} steps)...", 0.85)
+                sampled_p1 = self._refine_audio(sampled_p1, pos_p1, seed, clip_index)
             self.last_draft = None if cached else sampled_p1
             return sampled_p1, None
 
