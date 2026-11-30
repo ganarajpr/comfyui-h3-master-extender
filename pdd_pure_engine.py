@@ -1354,6 +1354,17 @@ class MasterEngine:
             _LOG.info("HyperFlow: sparse attention is OFF (dense recipe)")
         return hf_model, sigmas
 
+    def _pih3_sparse_settings(self):
+        """pi-H3 models with sol-attn: piFlow's start / dense blocks / sink unless the panel sets its own (start >= 0,
+        dense blocks or sink not 'auto'), so they can be swept (founder 2026-11-30)."""
+        start = self.sparse_start_percent
+        start = PIH3_SPARSE["start"] if start is None or float(start) < 0 else float(start)
+        blocks = self.sparse_dense_blocks
+        blocks = PIH3_SPARSE["dense_blocks"] if blocks is None or str(blocks).strip().lower() == "auto" else str(blocks)
+        sink = self.sparse_sink
+        sink = PIH3_SPARSE["sink"] if sink is None or str(sink) == "auto" else str(sink)
+        return {"start": start, "dense_blocks": blocks, "sink": sink}
+
     def _pass2_sla_override(self):
         """Pass-2-only sparsity, or None when pass 2 keeps sla_sparsity (the default, and for sol-attn)."""
         if not self.sla_enabled or self.pass2_sla_sparsity <= 0.0:
@@ -1390,11 +1401,10 @@ class MasterEngine:
         keep_percent = max(0.5, min(95.0, (1.0 - sparsity) * 100.0))
         selection = {"selection": method}
         if method == "sol-attn":
-            selection["tau"] = PIH3_SPARSE["tau"] if pih3 else float(getattr(self, "sparse_tau", 1.3))
+            selection["tau"] = float(getattr(self, "sparse_tau", 1.3))  # pi-H3 presets set piFlow's 1.0
         else:
             selection["keep_percent"] = keep_percent
-        cfg = ({"start": PIH3_SPARSE["start"], "dense_blocks": PIH3_SPARSE["dense_blocks"], "sink": PIH3_SPARSE["sink"]}
-               if pih3 else self._sparse_settings())
+        cfg = self._pih3_sparse_settings() if pih3 else self._sparse_settings()
         try:
             res = native.execute(
                 model, selection=selection,
