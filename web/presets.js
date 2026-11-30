@@ -33,9 +33,7 @@ const PIH3_FULL = {
     pass1_resolution: "608x352 (16:9)",
     pass2_resolution: "1280x720",
     pass2_engine: PIH3_REFINE,
-    sla_enabled: true,
-    sparse_method: "sol-attn",
-    sparse_tau: 1,
+    ...SOL,  // tau 1.3, no dense blocks: c35 2-step both passes 71.9 -> 62.8 s, single pass 720p 74.5 -> 68.2 s, detail held
 };
 
 export const MASTER_PRESETS = [
