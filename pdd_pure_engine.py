@@ -852,17 +852,19 @@ class MasterEngine:
             _LOG.warning("pi-H3: shift_video is %.2f but the pi-H3 adapters are trained for 12.0", self.shift_video)
         return model, pih3_sigmas(scheduler_cls, model, self.pih3_steps).clone().cpu()
 
-    def initialize_pih3_model(self):
+    def initialize_pih3_model(self, keep_head=False):
         """Pass-1 model in pi-H3 mode: the FL2VA base with the adapter patched in (cached across clips and jobs, so clip 2 reuses
         it and the adapter is never patched twice), then SigmaShift, the dense attention backend and sparse attention like
-        for the base model."""
-        if self.pih3_model is not None:
+        for the base model. keep_head=True (pass 2 off): the DWD head is kept and its pixels become the clip's frames; without
+        it the pass-1 latent of a DWD adapter is VAE-decoded half-finished (issue #21)."""
+        if self.pih3_model is not None and getattr(self, "pih3_keep_head", False) == bool(keep_head):
             return self.pih3_model
+        self.pih3_keep_head = bool(keep_head)
         self.initialize_model()
         pack = _pih3_pack()
         steps = check_pih3_steps(self.pih3_steps)
         adapter = pih3_adapter_file(steps)
-        keep_dwd = self.pih3_refine and adapter == PIH3_ADAPTER_FILES[self.pih3_refine_steps]
+        keep_dwd = bool(keep_head) or (self.pih3_refine and adapter == PIH3_ADAPTER_FILES[self.pih3_refine_steps])
         key = (self.pih3_base_file, adapter, keep_dwd)
         patcher, hit = cache_pih3_model(key, lambda: load_pih3_model(
             pack, self.pih3_base_file, adapter, keep_dwd=keep_dwd, base_cache=_PIH3_BASE_CACHE))
@@ -2170,7 +2172,7 @@ class MasterEngine:
                 model = self.initialize_flash_model()
                 sigmas_p1 = self.pass1_sigmas
             elif self.pih3_mode:
-                model = self.initialize_pih3_model()
+                model = self.initialize_pih3_model(keep_head=not pass2_enabled)
                 sigmas_p1 = self.pass1_sigmas
             # Sample Pass 1 with the pass-1 sigmas
             early_stop = self.dual_active and self.pass1_early_stop and pass2_enabled
@@ -2214,6 +2216,9 @@ class MasterEngine:
                 self._unload_pih3()
 
         if not pass2_enabled:
+            if self.pih3_mode and not cached:
+                # The DWD head fired on pass 1's last step: its pixels are the clip (no half-finished VAE decode, #21).
+                self._collect_dwd_pixels(sampled_p1, clip_index)
             self.last_draft = None if cached else sampled_p1
             return sampled_p1, None
 
