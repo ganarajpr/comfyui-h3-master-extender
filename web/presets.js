@@ -103,6 +103,7 @@ export const MASTER_PRESETS = [
             pass2_engine: PIH3_REFINE,
             pih3_refine_steps: 2,
             pih3_refine_tail: 1,
+            pih3_base_file: "minimax_h3_hyb25_prism17_int8.safetensors",  // pinned (founder 2026-12-01); c35: = FL2VA within noise
             ...SOL,
         },
     },
@@ -115,6 +116,7 @@ export const MASTER_PRESETS = [
             pass2_engine: PIH3_REFINE,
             pih3_refine_steps: 4,
             pih3_refine_tail: 2,
+            pih3_base_file: "minimax_h3_hyb25_prism17_int8.safetensors",  // pinned (founder 2026-12-01); c35: = FL2VA within noise
             ...SOL,
         },
     },
