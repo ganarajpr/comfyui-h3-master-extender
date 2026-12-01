@@ -350,14 +350,16 @@ def parse_pih3_adapter_opts(text):
     the only audio-only tensor), keep_base_final_layer (bool: drop all final_layer.* tensors), final_layer_mix (float 0-1:
     1 = the adapter's final_layer as shipped, 0 = the base model's (same as keep_base_final_layer), in between = the linear
     blend m*adapter + (1-m)*base; applies to every final_layer.* tensor except final_layer.audio_out.*, which
-    keep_base_audio_out governs)."""
+    keep_base_audio_out governs), final_layer_mix_parts (list, subset of ["adaln_proj", "norm", "video_out"]: blend only
+    these final_layer parts, the rest keep the adapter's; default all three)."""
     import json as _json
     if not text or not str(text).strip():
         return {}
     o = _json.loads(text)
     if not isinstance(o, dict):
         raise ValueError("pih3_adapter_json must be a JSON object")
-    bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix"}
+    bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
+                    "final_layer_mix_parts"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -378,17 +380,31 @@ def parse_pih3_adapter_opts(text):
             out[k] = True
     if o.get("final_layer_mix") is not None:
         out["final_layer_mix"] = min(1.0, max(0.0, float(o["final_layer_mix"])))
+    if o.get("final_layer_mix_parts") is not None:
+        parts = o["final_layer_mix_parts"]
+        if isinstance(parts, str):
+            parts = [x.strip() for x in parts.split(",") if x.strip()]
+        badp = set(parts) - set(FINAL_LAYER_PARTS)
+        if badp or not parts:
+            raise ValueError(f"pih3_adapter_json: final_layer_mix_parts must be a non-empty subset of {list(FINAL_LAYER_PARTS)}")
+        out["final_layer_mix_parts"] = sorted(set(parts))
     return out
 
 
-def blend_pih3_final_layer(patched, mix):
-    """final_layer_mix: replace the adapter's final_layer.* 'set' tensors (not audio_out) with m*adapter + (1-m)*base."""
+FINAL_LAYER_PARTS = ("adaln_proj", "norm", "video_out")
+
+
+def blend_pih3_final_layer(patched, mix, parts=None):
+    """final_layer_mix: replace the adapter's final_layer.* 'set' tensors (not audio_out) with m*adapter + (1-m)*base.
+    parts (optional): only final_layer.<part>.* for these parts (see FINAL_LAYER_PARTS)."""
     import comfy.utils
     m = float(mix)
     prefix, audio = "diffusion_model.final_layer.", "diffusion_model.final_layer.audio_out."
     n = 0
     for key, plist in patched.patches.items():
         if not isinstance(key, str) or not key.startswith(prefix) or key.startswith(audio):
+            continue
+        if parts and key[len(prefix):].split(".", 1)[0] not in parts:
             continue
         for i, entry in enumerate(plist):
             patch = entry[1]
@@ -471,7 +487,7 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         if dwd_sd:
             patched = mod.DWD_HEAD_PATCHES[image_model](patched, dwd_sd, mod.load_adapter_module)
         if opts.get("final_layer_mix", 1.0) < 1:
-            blend_pih3_final_layer(patched, opts["final_layer_mix"])
+            blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
         return patched
     dwd = [k for k in list(adapter_sd) if k.startswith("dwd_")]
@@ -479,7 +495,7 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         del adapter_sd[k]
     patched = pack.patch_model_with_adapter(model, adapter_sd, key_mapping, float(strength))
     if opts.get("final_layer_mix", 1.0) < 1:
-        blend_pih3_final_layer(patched, opts["final_layer_mix"])
+        blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
     _LOG.info("pi-H3: loaded %s + %s (%d adapter tensors, %d dwd_ head tensors dropped)", base_file, adapter_file,
               len(adapter_sd), len(dwd))
     return patched

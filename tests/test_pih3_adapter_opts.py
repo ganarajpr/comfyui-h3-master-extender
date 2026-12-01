@@ -39,6 +39,13 @@ class Opts(unittest.TestCase):
         with self.assertRaises(ValueError):
             P('{"final_layer_mix": 0.5, "nope": 1}')
 
+    def test_final_layer_mix_parts_parse(self):
+        self.assertEqual(P('{"final_layer_mix": 0.5, "final_layer_mix_parts": ["video_out"]}')["final_layer_mix_parts"], ["video_out"])
+        self.assertEqual(P('{"final_layer_mix_parts": "norm, video_out"}')["final_layer_mix_parts"], ["norm", "video_out"])
+        for bad in ('{"final_layer_mix_parts": ["audio_out"]}', '{"final_layer_mix_parts": []}'):
+            with self.assertRaises(ValueError):
+                P(bad)
+
 
 class FakeT:
     shape = (1,); device = "cpu"; dtype = "bf16"
@@ -67,6 +74,21 @@ class Blend(unittest.TestCase):
         self.assertIs(patched.patches["diffusion_model.final_layer.audio_out.weight"][0][1][1][0], a2)
         self.assertIs(patched.patches["diffusion_model.blocks.0.x.weight"][0][1][1][0], a3)
         self.assertEqual(patched.patches["diffusion_model.final_layer.linear.weight"][0][2:], (1.0, None, None))
+
+    def test_blend_only_the_named_parts(self):
+        base = {"final_layer.video_out.weight": FakeT(0.0), "final_layer.adaln_proj.linear.weight": FakeT(0.0)}
+        comfy = types.ModuleType("comfy"); cu = types.ModuleType("comfy.utils")
+        cu.get_attr = lambda obj, name: base[name]
+        comfy.utils = cu
+        sys.modules["comfy"], sys.modules["comfy.utils"] = comfy, cu
+        v, a = FakeT(2.0), FakeT(2.0)
+        pt = lambda t: [(1.0, ("set", (t,)), 1.0, None, None)]
+        patched = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=object()), patches={
+            "diffusion_model.final_layer.video_out.weight": pt(v),
+            "diffusion_model.final_layer.adaln_proj.linear.weight": pt(a)})
+        NS["blend_pih3_final_layer"](patched, 0.25, ["video_out"])
+        self.assertAlmostEqual(patched.patches["diffusion_model.final_layer.video_out.weight"][0][1][1][0].v, 0.5)
+        self.assertIs(patched.patches["diffusion_model.final_layer.adaln_proj.linear.weight"][0][1][1][0], a)
 
 
 if __name__ == "__main__":
