@@ -420,7 +420,7 @@ def parse_pih3_adapter_opts(text):
         out["block_strength"] = {str(k): bs[k] for k in sorted(bs)}
     if o.get("audio_channel_mix") is not None:
         acm = dict(o["audio_channel_mix"])
-        k = int(acm.get("k", 256)); mix = min(1.0, max(0.0, float(acm.get("mix", 0.0))))
+        k = int(acm.get("k", 256)); mix = min(1.0, max(-1.0, float(acm.get("mix", 0.0))))   # < 0 extrapolates past the base
         if k < 1:
             raise ValueError("pih3_adapter_json: audio_channel_mix.k must be >= 1")
         out["audio_channel_mix"] = {"k": k, "mix": mix, "parts": sorted(set(acm.get("parts", ["shift", "scale"])))}
@@ -429,7 +429,7 @@ def parse_pih3_adapter_opts(text):
         parts = sorted(set(amm.get("parts", ["shift", "scale", "gate"])))
         if set(parts) - {"shift", "scale", "gate"}:
             raise ValueError("pih3_adapter_json: audio_mod_mix.parts must be a subset of shift, scale, gate")
-        out["audio_mod_mix"] = {"blocks": str(amm.get("blocks", "0-49")), "mix": min(1.0, max(0.0, float(amm.get("mix", 0.0)))),
+        out["audio_mod_mix"] = {"blocks": str(amm.get("blocks", "0-49")), "mix": min(1.0, max(-1.0, float(amm.get("mix", 0.0)))),   # < 0 extrapolates past the base
                                 "parts": parts}
     return out
 
