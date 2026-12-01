@@ -69,6 +69,8 @@ class Opts(unittest.TestCase):
     def test_audio_channel_mix_parse(self):
         self.assertEqual(P('{"audio_channel_mix": {"k": 256, "mix": 0}}')["audio_channel_mix"], {"k": 256, "mix": 0.0, "parts": ["scale", "shift"]})
         self.assertEqual(P('{"audio_channel_mix": {"k": 64, "mix": 2, "parts": ["shift"]}}')["audio_channel_mix"]["mix"], 1.0)
+        self.assertEqual(P('{"audio_channel_mix": {"k": 64, "mix": -0.3}}')["audio_channel_mix"]["mix"], -0.3)
+        self.assertEqual(P('{"audio_channel_mix": {"k": 64, "mix": -5}}')["audio_channel_mix"]["mix"], -1.0)
         with self.assertRaises(ValueError):
             P('{"audio_channel_mix": {"k": 0}}')
 
