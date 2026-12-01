@@ -366,7 +366,8 @@ def parse_pih3_adapter_opts(text):
         raise ValueError("pih3_adapter_json must be a JSON object")
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
                     "final_layer_mix_parts", "pre_loras", "block_strength",
-                    "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe"}
+                    "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe",
+                    "audio_neuron_full"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -443,6 +444,12 @@ def parse_pih3_adapter_opts(text):
             raise ValueError("pih3_adapter_json: audio_neuron_mask.top must be in (0, 1]")
         out["audio_neuron_mask"] = {"map": str(anm["map"]), "top": top, "ratio_min": float(anm.get("ratio_min", 4.0)),
                                     "blocks": str(anm.get("blocks", "17-49")), "factor": float(anm.get("factor", 0.0))}
+    if o.get("audio_neuron_full") is not None:
+        anf = dict(o["audio_neuron_full"])
+        if not anf.get("map"):
+            raise ValueError("pih3_adapter_json: audio_neuron_full.map (an activation_probe file name) is required")
+        out["audio_neuron_full"] = {"map": str(anf["map"]), "top": float(anf.get("top", 0.05)), "ratio_min": float(anf.get("ratio_min", 4.0)),
+                                    "blocks": str(anf.get("blocks", "46-49")), "mix": min(1.0, max(-1.0, float(anf.get("mix", 0.0))))}
     if o.get("audio_mod_mix") is not None:
         amm = dict(o["audio_mod_mix"])
         parts = sorted(set(amm.get("parts", ["shift", "scale", "gate"])))
@@ -492,6 +499,50 @@ def select_audio_neurons(audio_mean, video_mean, top, ratio_min, eps=1e-6):
     ratios = [(audio_mean[j] / (video_mean[j] + eps), j) for j in range(n)]
     cand = sorted((r for r in ratios if r[0] >= ratio_min), reverse=True)[:int(top * n)]
     return sorted(j for _, j in cand)
+
+
+def blend_pih3_full_neurons(patched, probe_map, top, ratio_min, blocks, mix):
+    """audio_neuron_full: for blocks where the adapter REPLACES the MLP weights ('set' patches, blocks 46-49 in the 2-step
+    adapter), blend the audio-specialist neurons back toward the base: fc1 rows j and j+ffn, fc2 column j ->
+    mix*adapter + (1-mix)*base. Other neurons keep the adapter's weights."""
+    import comfy.utils, torch
+    sel = set()
+    for part in str(blocks).split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = (int(x) for x in part.split("-")); sel.update(range(lo, hi + 1))
+        elif part:
+            sel.add(int(part))
+    dm = patched.model.diffusion_model; done = {}
+    for n in sorted(sel):
+        bm = probe_map.get("blocks", {}).get(str(n))
+        if not bm:
+            continue
+        idx = select_audio_neurons(bm["audio_mean"], bm["video_mean"], top, ratio_min)
+        if not idx:
+            continue
+        ffn = len(bm["audio_mean"]); touched = 0
+        for layer, axis in (("mlp.fc1.weight", 0), ("mlp.fc2.weight", 1)):
+            key = f"diffusion_model.blocks.{n}.{layer}"
+            for i, entry in enumerate(patched.patches.get(key, [])):
+                p = entry[1]
+                if not (isinstance(p, tuple) and len(p) == 2 and p[0] == "set"):
+                    continue
+                ad = p[1][0]; base = comfy.utils.get_attr(dm, key[len("diffusion_model."):])
+                if hasattr(base, "dequantize"): base = base.dequantize()
+                base = base.float().to(ad.device); new = ad.float().clone()
+                t = torch.tensor(idx, device=ad.device)
+                if axis == 0:
+                    rows = torch.cat([t, t + ffn]) if new.shape[0] == 2 * ffn else t
+                    new[rows] = mix * new[rows] + (1 - mix) * base[rows]
+                else:
+                    new[:, t] = mix * new[:, t] + (1 - mix) * base[:, t]
+                patched.patches[key][i] = (entry[0], ("set", (new.to(ad.dtype),))) + tuple(entry[2:])
+                touched += 1
+        if touched:
+            done[n] = len(idx)
+    _LOG.info("pi-H3: audio_neuron_full blocks %s mix=%.2f neurons per block %s", blocks, mix, done)
+    return done
 
 
 def mask_pih3_audio_neurons(adapter_sd, probe_map, top, ratio_min, blocks, factor):
@@ -914,6 +965,11 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
             blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
         if opts.get("audio_channel_mix"):
             acm = opts["audio_channel_mix"]; blend_pih3_audio_channels(patched, acm["k"], acm["mix"], acm["parts"])
+        if opts.get("audio_neuron_full"):
+            anf = opts["audio_neuron_full"]
+            import json as _jsn
+            with open(os.path.join(__import__("folder_paths").get_output_directory(), "activation_probe", anf["map"])) as _fh:
+                blend_pih3_full_neurons(patched, _jsn.load(_fh), anf["top"], anf["ratio_min"], anf["blocks"], anf["mix"])
         if opts.get("audio_mod_mix"):
             amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
@@ -926,6 +982,11 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
     if opts.get("audio_channel_mix"):
         acm = opts["audio_channel_mix"]; blend_pih3_audio_channels(patched, acm["k"], acm["mix"], acm["parts"])
+    if opts.get("audio_neuron_full"):
+        anf = opts["audio_neuron_full"]
+        import json as _jsn
+        with open(os.path.join(__import__("folder_paths").get_output_directory(), "activation_probe", anf["map"])) as _fh:
+            blend_pih3_full_neurons(patched, _jsn.load(_fh), anf["top"], anf["ratio_min"], anf["blocks"], anf["mix"])
     if opts.get("audio_mod_mix"):
         amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
     _LOG.info("pi-H3: loaded %s + %s (%d adapter tensors, %d dwd_ head tensors dropped)", base_file, adapter_file,
