@@ -1269,7 +1269,11 @@ class MasterEngine:
         refined = sampler.refine(model, positive, positive, latent, seed, steps, 1.0,
                                  "euler", "simple", self.audio_refine_denoise, 0.0)[0]
         out = dict(latent)
-        out["samples"] = refined["samples"].to(comfy.model_management.intermediate_device())
+        video_before = _streams_from_latent(latent, "samples")[0]
+        audio_after = _streams_from_latent(refined, "samples")[1]
+        # The sampler hands back a re-cast video stream; the DWD frames are keyed by the exact pre-refine video latent,
+        # so carry that tensor itself and take only the audio from the refine (#39).
+        out["samples"] = comfy.nested_tensor.NestedTensor((video_before, audio_after.to(video_before.device)))
         return out
 
     def configure_semantic_bridge(self, adapter="none", alpha=0.12, magnitude_match="per_token"):

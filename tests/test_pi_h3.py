@@ -712,5 +712,51 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("pih3", block)
 
 
+class AudioRefineKeepsDwdVideo(unittest.TestCase):
+    """#39: the audio-only refine returns a re-cast video stream; the DWD frames are keyed by the pre-refine video."""
+
+    def _engine(self):
+        ns, cls = _engine_cls("_refine_audio")
+
+        class Nested(tuple):
+            pass
+
+        class Tensor:
+            def __init__(self, v):
+                self.v = v
+                self.device = "cpu"
+
+            def to(self, *_):
+                return self
+
+        class Sampler:
+            def refine(self, model, pos, neg, latent, seed, steps, cfg, sampler, sched, a_dn, v_dn):
+                return ({"samples": Nested((Tensor("RECAST_VIDEO"), Tensor("REFINED_AUDIO")))},)
+        ns["comfy"] = types.SimpleNamespace(
+            nested_tensor=types.SimpleNamespace(NestedTensor=Nested),
+            model_management=types.SimpleNamespace(intermediate_device=lambda: "cpu"))
+        ns["nodes"] = types.SimpleNamespace(NODE_CLASS_MAPPINGS={"H3AudioRefineSampler": Sampler})
+        ns["_streams_from_latent"] = lambda latent, name: tuple(latent["samples"])
+        e = cls()
+        e.audio_refine_steps, e.audio_refine_denoise, e.audio_refine_cache = 2, 0.5, False
+        e.shifted_model = "M"
+        e._finish_model = lambda m, sparse=False: m
+        e._packed_tokens = lambda s: 1
+        e._with_ff_chunking = lambda m, t: m
+        e._reclaim_vram = lambda m, tokens=0: None
+        return e, Tensor
+
+    def test_video_is_the_pre_refine_video_and_only_audio_is_refined(self):
+        e, Tensor = self._engine()
+        video, audio = Tensor("VIDEO"), Tensor("AUDIO")
+        latent = {"samples": (video, audio)}
+        out = e._refine_audio(latent, "pos", 1, 0)
+        out_video, out_audio = tuple(out["samples"])
+        self.assertIs(out_video, video)
+        self.assertEqual(out_audio.v, "REFINED_AUDIO")
+        self.assertIsNot(out_audio, audio)
+        self.assertEqual(latent["samples"], (video, audio))
+
+
 if __name__ == "__main__":
     unittest.main()
