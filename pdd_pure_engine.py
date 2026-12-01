@@ -366,7 +366,7 @@ def parse_pih3_adapter_opts(text):
         raise ValueError("pih3_adapter_json must be a JSON object")
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
                     "final_layer_mix_parts", "pre_loras", "block_strength",
-                    "audio_channel_mix", "audio_mod_mix", "audio_lora_mask"}
+                    "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -429,6 +429,20 @@ def parse_pih3_adapter_opts(text):
         out["audio_lora_mask"] = {"k": int(alm.get("k", 512)), "blocks": str(alm.get("blocks", "17-49")),
                                   "factor": float(alm.get("factor", 0.0)),
                                   "layers": sorted(set(alm.get("layers", ["attn.out_proj", "mlp.fc2"])))}
+    if o.get("activation_probe") is not None:
+        out_name = str(dict(o["activation_probe"]).get("out") or "")
+        if not out_name or out_name != os.path.basename(out_name.replace("\\", "/")) or not out_name.endswith(".json"):
+            raise ValueError("pih3_adapter_json: activation_probe.out must be a plain file name ending in .json")
+        out["activation_probe"] = {"out": out_name}
+    if o.get("audio_neuron_mask") is not None:
+        anm = dict(o["audio_neuron_mask"])
+        if not anm.get("map"):
+            raise ValueError("pih3_adapter_json: audio_neuron_mask.map (an activation_probe file name) is required")
+        top = float(anm.get("top", 0.05))
+        if not 0.0 < top <= 1.0:
+            raise ValueError("pih3_adapter_json: audio_neuron_mask.top must be in (0, 1]")
+        out["audio_neuron_mask"] = {"map": str(anm["map"]), "top": top, "ratio_min": float(anm.get("ratio_min", 4.0)),
+                                    "blocks": str(anm.get("blocks", "17-49")), "factor": float(anm.get("factor", 0.0))}
     if o.get("audio_mod_mix") is not None:
         amm = dict(o["audio_mod_mix"])
         parts = sorted(set(amm.get("parts", ["shift", "scale", "gate"])))
@@ -469,6 +483,115 @@ def mask_pih3_audio_loras(adapter_sd, audio_w, k, blocks, factor, layers):
         w[idx.to(w.device)] *= factor
         adapter_sd[key] = w.to(adapter_sd[key].dtype); n += 1
     return n
+
+
+def select_audio_neurons(audio_mean, video_mean, top, ratio_min, eps=1e-6):
+    """audio_neuron_mask: the fc2-input neurons whose mean |activation| on audio tokens is at least ratio_min x that on video
+    tokens, strongest ratio first, capped at the top `top` fraction of all neurons. Returns the sorted neuron indices."""
+    n = len(audio_mean)
+    ratios = [(audio_mean[j] / (video_mean[j] + eps), j) for j in range(n)]
+    cand = sorted((r for r in ratios if r[0] >= ratio_min), reverse=True)[:int(top * n)]
+    return sorted(j for _, j in cand)
+
+
+def mask_pih3_audio_neurons(adapter_sd, probe_map, top, ratio_min, blocks, factor):
+    """audio_neuron_mask: for each block in `blocks` that carries LoRA tensors (blocks with full 'set' weights are skipped),
+    scale the adapter's LoRA for the audio-dominant MLP neurons by `factor`. The MLP is swiglu: fc1 emits 2*ffn rows (gate
+    j, up j + ffn) and fc2 reads ffn columns, so neuron j is rows j and j+ffn of fc1.lora_B and column j of fc2.lora_A.
+    Returns {block: n_selected}."""
+    sel = set()
+    for part in str(blocks).split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = (int(x) for x in part.split("-")); sel.update(range(lo, hi + 1))
+        elif part:
+            sel.add(int(part))
+    done = {}
+    for n in sorted(sel):
+        pm = probe_map["blocks"].get(str(n))
+        kb, ka = f"blocks.{n}.mlp.fc1.lora_B.weight", f"blocks.{n}.mlp.fc2.lora_A.weight"
+        if pm is None or kb not in adapter_sd or ka not in adapter_sd:
+            continue
+        idx = select_audio_neurons(pm["audio_mean"], pm["video_mean"], top, ratio_min)
+        done[n] = len(idx)
+        if not idx:
+            continue
+        b, a = adapter_sd[kb], adapter_sd[ka]
+        ffn = a.shape[1]
+        if b.shape[0] != 2 * ffn or len(pm["audio_mean"]) != ffn:
+            raise ValueError(f"audio_neuron_mask: block {n} shapes do not match the probe map (fc1.lora_B {tuple(b.shape)}, "
+                             f"fc2.lora_A {tuple(a.shape)}, map {len(pm['audio_mean'])} neurons)")
+        t = b.new_tensor(idx, dtype=b.new_zeros(0, dtype=b.dtype).long().dtype)
+        b2 = b.float().clone(); a2 = a.float().clone()
+        b2[t] *= factor; b2[t + ffn] *= factor; a2[:, t] *= factor
+        adapter_sd[kb] = b2.to(b.dtype); adapter_sd[ka] = a2.to(a.dtype)
+    return done
+
+
+class Pih3ActivationProbe:
+    """activation_probe: per block and MLP neuron j, the mean |silu(gate_j) * up_j| (the input of fc2) over audio tokens and over
+    video tokens, accumulated in fp32 on the GPU across every forward while installed. The token modality is read from the
+    block's mod_segments (mod_row % 3: video 0, text 1, audio 2). Hooks fc1 (the fused swiglu does not call fc2.forward)."""
+
+    def __init__(self):
+        self.sums, self.counts, self.handles, self.tags = {}, {}, [], None
+
+    def install(self, diffusion_model):
+        for n, block in enumerate(diffusion_model.blocks):
+            self.handles.append(block.register_forward_pre_hook(self._pre, with_kwargs=True))
+            self.handles.append(block.mlp.fc1.register_forward_hook(self._fc1(n)))
+
+    def _pre(self, module, args, kwargs):
+        import torch
+        segs = args[2] if len(args) > 2 else kwargs["mod_segments"]
+        x = args[0] if args else kwargs["x"]
+        tags = torch.full((x.shape[0],), 1, dtype=torch.int8, device=x.device)
+        for a, b, row in segs:
+            tags[a:b] = (row % 3).to(torch.int8) if torch.is_tensor(row) else int(row) % 3
+        self.tags = tags
+
+    def _fc1(self, n):
+        def hook(module, inputs, output):
+            import torch
+            y = output.reshape(-1, output.shape[-1])
+            ffn = y.shape[-1] // 2
+            tags = self.tags
+            if tags is None or tags.shape[0] != y.shape[0]:
+                raise RuntimeError(f"activation_probe: block {n} fc1 saw {y.shape[0]} token rows, mod_segments cover "
+                                   f"{None if tags is None else tags.shape[0]} (feed-forward chunking must be off)")
+            if n not in self.sums:
+                self.sums[n] = torch.zeros(2, ffn, dtype=torch.float32, device=y.device)
+                self.counts[n] = torch.zeros(2, dtype=torch.float32, device=y.device)
+            with torch.no_grad():
+                for c in range(0, y.shape[0], 4096):
+                    yc = y[c:c + 4096].float()
+                    act = (torch.nn.functional.silu(yc[:, :ffn]) * yc[:, ffn:]).abs()
+                    tc = tags[c:c + 4096]
+                    oh = torch.stack([(tc == 2), (tc == 0)]).float()
+                    self.sums[n] += oh @ act
+                    self.counts[n] += oh.sum(1)
+        return hook
+
+    def remove(self):
+        for hd in self.handles:
+            hd.remove()
+        self.handles = []
+        self.tags = None
+
+    def write(self, path):
+        """JSON: {"blocks": {"<n>": {"audio_mean": [...], "video_mean": [...], "audio_tokens": N, "video_tokens": N}}}, values
+        rounded to 6 significant digits."""
+        import json as _json
+        out = {}
+        for n in sorted(self.sums):
+            s = self.sums[n].cpu(); c = self.counts[n].cpu().tolist()
+            out[str(n)] = {"audio_mean": [float(f"{v:.6g}") for v in (s[0] / max(c[0], 1)).tolist()],
+                           "video_mean": [float(f"{v:.6g}") for v in (s[1] / max(c[1], 1)).tolist()],
+                           "audio_tokens": int(c[0]), "video_tokens": int(c[1])}
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            _json.dump({"blocks": out}, fh)
+        return len(out)
 
 
 def scale_pih3_block_loras(adapter_sd, block_strength):
@@ -713,6 +836,14 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
             if hasattr(aw, "dequantize"): aw = aw.dequantize()
             _LOG.info("pi-H3: audio_lora_mask %s scaled %d adapter lora_B tensors", alm,
                       mask_pih3_audio_loras(adapter_sd, aw, alm["k"], alm["blocks"], alm["factor"], alm["layers"]))
+        if opts.get("audio_neuron_mask"):
+            anm = opts["audio_neuron_mask"]
+            import json as _json
+            with open(os.path.join(folder_paths.get_output_directory(), "activation_probe", anm["map"])) as fh:
+                probe_map = _json.load(fh)
+            done = mask_pih3_audio_neurons(adapter_sd, probe_map, anm["top"], anm["ratio_min"], anm["blocks"], anm["factor"])
+            _LOG.info("pi-H3: audio_neuron_mask %s selected %d neurons over %d LoRA blocks (factor %.2f); per block %s",
+                      anm, sum(done.values()), len(done), anm["factor"], done)
         if opts.get("block_strength"):
             _LOG.info("pi-H3: block_strength scaled %d adapter LoRA tensors", scale_pih3_block_loras(adapter_sd, opts["block_strength"]))
         if opts.get("pre_loras"):
@@ -1032,6 +1163,8 @@ class MasterEngine:
         self.pih3_refine_steps = check_pih3_steps(pih3_refine_steps)
         self.pih3_refine_tail = check_pih3_tail(pih3_refine_tail, self.pih3_refine_steps)
         self.pih3_adapter_opts = parse_pih3_adapter_opts(pih3_adapter_json)
+        self.pih3_probe_cfg = self.pih3_adapter_opts.pop("activation_probe", None)
+        self.pih3_probe = None
         self.pih3_adapter_key = json.dumps(self.pih3_adapter_opts, sort_keys=True) if self.pih3_adapter_opts else ""
         self.pih3_refine_model = None
         self.pih3_refine_raw = None
@@ -1307,6 +1440,26 @@ class MasterEngine:
     def _unload_flash(self):
         """Evict ONLY the Flash transformer from the GPU, so it and the base model are never resident together."""
         self._unload_pass1_model(self.flash_raw, "HyperFlow Flash")
+
+    @contextlib.contextmanager
+    def _pih3_probe_scope(self, model):
+        """activation_probe (pi-H3 pass 1 only): hooks installed for the sampling, always removed, the map rewritten after each
+        clip (accumulated over the job's clips) to ComfyUI/output/activation_probe/<out>."""
+        cfg = getattr(self, "pih3_probe_cfg", None)
+        if not cfg or not self.pih3_mode:
+            yield
+            return
+        if self.pih3_probe is None:
+            self.pih3_probe = Pih3ActivationProbe()
+        probe = self.pih3_probe
+        import folder_paths
+        probe.install(self.pih3_raw.model.diffusion_model)
+        try:
+            yield
+        finally:
+            probe.remove()
+        path = os.path.join(folder_paths.get_output_directory(), "activation_probe", cfg["out"])
+        _LOG.info("pi-H3: activation_probe wrote %d blocks to %s", probe.write(path), path)
 
     def _unload_pih3(self):
         """Evict ONLY the pi-H3 model from the GPU, so it and the base model are never resident together."""
@@ -1901,6 +2054,8 @@ class MasterEngine:
         negligible cost; the object patches live on a clone so the prepared
         model is untouched. H3_MASTER_FF_CHUNKS forces a count (1 disables)."""
         chunk_cls = nodes.NODE_CLASS_MAPPINGS.get("MiniMaxChunkFeedForward")
+        if getattr(self, "pih3_probe_cfg", None):
+            return model
         if chunk_cls is None or tokens <= self.FF_CHUNK_THRESHOLD:
             return model
         forced = os.environ.get("H3_MASTER_FF_CHUNKS")
@@ -2583,7 +2738,7 @@ class MasterEngine:
                 _LOG.info("Clip %d: dual sampling early stop, pass 1 runs grid[:%d] (%d steps): %s",
                           clip_index + 1, len(sigmas_p1), len(sigmas_p1) - 1,
                           [round(float(x), 4) for x in sigmas_p1])
-            with self._time_gate_scope(model, clip_index, trim_p1):
+            with self._time_gate_scope(model, clip_index, trim_p1), self._pih3_probe_scope(model):
                 if self.handoff_mode:
                     sampled_p1 = self._sample_handoff(model, sigmas_p1, pos_p1, latent_p1, seed)
                 elif self.cfg_handoff_mode:
