@@ -2,10 +2,11 @@
 import json, logging, re, sys, types, unittest
 from pathlib import Path
 SRC = (Path(__file__).resolve().parents[1] / "pdd_pure_engine.py").read_text()
-NS = {"re": re, "json": json, "_LOG": logging.getLogger("t")}
+NS = {"re": re, "json": json, "_LOG": logging.getLogger("t"), "AUDIO_MOD_TAG": 2,
+      "BLOCK_MOD_ORDER": ("shift", "scale", "gate", "shift", "scale", "gate")}
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
 for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer", "scale_pih3_block_loras",
-           "audio_channel_scores", "filter_lora_blocks"):
+           "audio_channel_scores", "filter_lora_blocks", "audio_mod_rows"):
     s = SRC.index(f"def {fn}"); e = SRC.index("\ndef ", s + 5); exec(SRC[s:e], NS)
 P, F = NS["parse_pih3_adapter_opts"], NS["filter_pih3_adapter_sd"]
 
@@ -88,6 +89,14 @@ class Opts(unittest.TestCase):
               "diffusion_model.token_refiner.blocks.20.attn.qkv_proj.lora_A.weight": 3}
         out, n = NS["filter_lora_blocks"](sd, "17-49")
         self.assertEqual(list(out), ["diffusion_model.blocks.20.mlp.fc1.lora_A.weight"])
+
+    def test_audio_mod_rows_are_the_audio_modality_block(self):
+        rows = NS["audio_mod_rows"](18 * 4, 4, ["shift", "scale", "gate"])
+        self.assertEqual(rows, list(range(48, 72)))   # modality 2 of 3, all 6 chunks of hidden=4
+        rows = NS["audio_mod_rows"](18 * 4, 4, ["gate"])
+        self.assertEqual(rows, list(range(56, 60)) + list(range(68, 72)))
+        o = P('{"audio_mod_mix": {"blocks": "17-49", "mix": 0, "parts": ["shift", "scale"]}}')["audio_mod_mix"]
+        self.assertEqual(o, {"blocks": "17-49", "mix": 0.0, "parts": ["scale", "shift"]})
 
 
 class FakeT:
