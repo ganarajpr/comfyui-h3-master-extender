@@ -6,7 +6,7 @@ except ImportError:
     torch = None
 from pathlib import Path
 SRC = (Path(__file__).resolve().parents[1] / "pdd_pure_engine.py").read_text()
-NS = {"os": os, "re": re, "torch": torch, "json": json, "_LOG": logging.getLogger("t"), "AUDIO_MOD_TAG": 2,
+NS = {"contextlib": __import__("contextlib"), "os": os, "re": re, "torch": torch, "json": json, "_LOG": logging.getLogger("t"), "AUDIO_MOD_TAG": 2,
       "BLOCK_MOD_ORDER": ("shift", "scale", "gate", "shift", "scale", "gate")}
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
 for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer", "scale_pih3_block_loras",
@@ -172,6 +172,30 @@ class Opts(unittest.TestCase):
         for got, want in ((out["audio_mean"], a_mean), (out["video_mean"], v_mean)):
             for g, w in zip(got, want): self.assertAlmostEqual(g, w, places=4)
         self.assertEqual((out["audio_tokens"], out["video_tokens"]), (2, 8))
+
+
+    @unittest.skipIf(torch is None, "torch is not installed here; runs with ComfyUI's python on the box")
+    def test_probe_hooks_never_raise_and_disable_themselves(self):
+        import torch.nn as nn
+        ns = dict(NS); s0 = SRC.index("class Pih3ActivationProbe"); e0 = SRC.index("\ndef ", s0)
+        exec(SRC[s0:e0], ns)
+        class MLP(nn.Module):
+            def __init__(self): super().__init__(); self.fc1 = nn.Linear(3, 8, bias=False)
+        class Blk(nn.Module):
+            def __init__(self): super().__init__(); self.mlp = MLP()
+            def forward(self, x, t_emb, mod_segments, rope_freqs): return self.mlp.fc1(x)
+        for rows, segs in ((5, [(0, 99, 0)]), (7, [(0, 3, torch.tensor([0, 1]))])):
+            dm = types.SimpleNamespace(blocks=nn.ModuleList([Blk()]))
+            probe = ns["Pih3ActivationProbe"](); probe.install(dm)
+            out = dm.blocks[0](torch.randn(rows, 3), None, segs, None)
+            self.assertEqual(out.shape[0], rows)
+            self.assertTrue(probe.disabled, segs)
+            probe.remove()
+            self.assertEqual(len(dm.blocks[0]._forward_pre_hooks), 0)
+        dm = types.SimpleNamespace(blocks=nn.ModuleList([Blk()]))
+        probe = ns["Pih3ActivationProbe"](); probe.install(dm)
+        dm.blocks[0].mlp.fc1(torch.randn(4, 3))   # fc1 called with no preceding mod_segments (chunked/other caller)
+        self.assertTrue(probe.disabled); probe.remove()
 
 
 class FakeT:

@@ -531,50 +531,105 @@ def mask_pih3_audio_neurons(adapter_sd, probe_map, top, ratio_min, blocks, facto
 class Pih3ActivationProbe:
     """activation_probe: per block and MLP neuron j, the mean |silu(gate_j) * up_j| (the input of fc2) over audio tokens and over
     video tokens, accumulated in fp32 on the GPU across every forward while installed. The token modality is read from the
-    block's mod_segments (mod_row % 3: video 0, text 1, audio 2). Hooks fc1 (the fused swiglu does not call fc2.forward)."""
+    block's mod_segments (mod_row % 3: video 0, text 1, audio 2). Hooks fc1 (the fused swiglu does not call fc2.forward).
+    A hook never raises: any problem is logged once and the probe switches itself off (its map is then not written), and
+    shapes are checked on the CPU (tensor metadata, no sync) before any GPU indexing."""
+    CHUNK = 2048
+
+    @staticmethod
+    def _outside_malloc_graph():
+        """ComfyUI's dynamic-VRAM loader (comfy-aimdo) records every GPU allocation of a block's forward into a malloc graph and
+        replays it on later steps. Allocations a hook adds there (and accumulators that outlive the block) are not part of the
+        recording, so they must be made with the graph paused, the way comfy_kitchen does it (set_allocation_context)."""
+        try:
+            import comfy.model_prefetch as mp
+            return mp.pause_malloc_graph()
+        except (ImportError, AttributeError):
+            return contextlib.nullcontext()
 
     def __init__(self):
         self.sums, self.counts, self.handles, self.tags = {}, {}, [], None
+        self.disabled = None
 
     def install(self, diffusion_model):
         for n, block in enumerate(diffusion_model.blocks):
             self.handles.append(block.register_forward_pre_hook(self._pre, with_kwargs=True))
             self.handles.append(block.mlp.fc1.register_forward_hook(self._fc1(n)))
 
+    def _fail(self, where, exc):
+        if self.disabled is None:
+            self.disabled = f"{where}: {type(exc).__name__}: {exc}"
+            _LOG.warning("pi-H3 activation_probe disabled for the rest of the clip (%s); sampling continues unprobed", self.disabled)
+
     def _pre(self, module, args, kwargs):
+        if self.disabled:
+            return None
+        try:
+            with self._outside_malloc_graph():
+                self._set_tags(args, kwargs)
+        except Exception as exc:
+            self._fail("mod_segments", exc)
+        return None
+
+    def _set_tags(self, args, kwargs):
         import torch
         segs = args[2] if len(args) > 2 else kwargs["mod_segments"]
         x = args[0] if args else kwargs["x"]
-        tags = torch.full((x.shape[0],), 1, dtype=torch.int8, device=x.device)
+        if x.dim() != 2:
+            raise ValueError(f"expected a 2-D [tokens, hidden] stream, got shape {tuple(x.shape)}")
+        n = int(x.shape[0])
+        plan = []
         for a, b, row in segs:
-            tags[a:b] = (row % 3).to(torch.int8) if torch.is_tensor(row) else int(row) % 3
+            a, b = int(a), int(b)
+            if not 0 <= a <= b <= n:
+                raise ValueError(f"mod segment ({a}, {b}) outside the {n}-token stream")
+            if torch.is_tensor(row):
+                if row.dim() != 1 or int(row.shape[0]) != b - a:
+                    raise ValueError(f"per-token mod rows {tuple(row.shape)} for a {b - a}-token segment")
+                plan.append((a, b, (row % 3).to(torch.int8)))
+            else:
+                plan.append((a, b, int(row) % 3))
+        tags = torch.full((n,), 1, dtype=torch.int8, device=x.device)
+        for a, b, t in plan:
+            tags[a:b] = t
         self.tags = tags
 
     def _fc1(self, n):
         def hook(module, inputs, output):
-            import torch
-            y = output.reshape(-1, output.shape[-1])
-            ffn = y.shape[-1] // 2
-            tags = self.tags
-            if tags is None or tags.shape[0] != y.shape[0]:
-                raise RuntimeError(f"activation_probe: block {n} fc1 saw {y.shape[0]} token rows, mod_segments cover "
-                                   f"{None if tags is None else tags.shape[0]} (feed-forward chunking must be off)")
-            if n not in self.sums:
-                self.sums[n] = torch.zeros(2, ffn, dtype=torch.float32, device=y.device)
-                self.counts[n] = torch.zeros(2, dtype=torch.float32, device=y.device)
-            with torch.no_grad():
-                for c in range(0, y.shape[0], 4096):
-                    yc = y[c:c + 4096].float()
-                    act = (torch.nn.functional.silu(yc[:, :ffn]) * yc[:, ffn:]).abs()
-                    tc = tags[c:c + 4096]
-                    oh = torch.stack([(tc == 2), (tc == 0)]).float()
-                    self.sums[n] += oh @ act
-                    self.counts[n] += oh.sum(1)
+            if self.disabled:
+                return None
+            try:
+                import torch
+                if not torch.is_tensor(output) or type(output) is not torch.Tensor or output.dim() < 2 or output.shape[-1] % 2:
+                    raise ValueError(f"unexpected fc1 output {type(output).__name__} {getattr(output, 'shape', None)}")
+                y = output.reshape(-1, output.shape[-1])
+                ffn = int(y.shape[-1]) // 2
+                tags = self.tags
+                if tags is None or int(tags.shape[0]) != int(y.shape[0]):
+                    raise ValueError(f"block {n}: fc1 saw {int(y.shape[0])} token rows, mod_segments cover "
+                                     f"{None if tags is None else int(tags.shape[0])} (a chunked or repacked MLP call)")
+                with torch.no_grad(), self._outside_malloc_graph():
+                    if n not in self.sums:
+                        self.sums[n] = torch.zeros(2, ffn, dtype=torch.float32, device=y.device)
+                        self.counts[n] = torch.zeros(2, dtype=torch.float32, device=y.device)
+                    for c in range(0, int(y.shape[0]), self.CHUNK):
+                        yc = y[c:c + self.CHUNK].float()
+                        act = (torch.nn.functional.silu(yc[:, :ffn]) * yc[:, ffn:]).abs()
+                        tc = tags[c:c + self.CHUNK]
+                        oh = torch.stack([(tc == 2), (tc == 0)]).float()
+                        self.sums[n] += oh @ act
+                        self.counts[n] += oh.sum(1)
+            except Exception as exc:
+                self._fail(f"block {n} fc1", exc)
+            return None
         return hook
 
     def remove(self):
         for hd in self.handles:
-            hd.remove()
+            try:
+                hd.remove()
+            except Exception as exc:
+                _LOG.warning("pi-H3 activation_probe: could not remove a hook (%s)", exc)
         self.handles = []
         self.tags = None
 
@@ -1453,13 +1508,26 @@ class MasterEngine:
             self.pih3_probe = Pih3ActivationProbe()
         probe = self.pih3_probe
         import folder_paths
-        probe.install(self.pih3_raw.model.diffusion_model)
+        probe.disabled = None
+        installed = False
+        try:
+            probe.install(self.pih3_raw.model.diffusion_model)
+            installed = True
+        except Exception as exc:
+            probe._fail("install", exc)
+            probe.remove()
         try:
             yield
         finally:
             probe.remove()
-        path = os.path.join(folder_paths.get_output_directory(), "activation_probe", cfg["out"])
-        _LOG.info("pi-H3: activation_probe wrote %d blocks to %s", probe.write(path), path)
+        if not installed or probe.disabled or not probe.sums:
+            _LOG.warning("pi-H3: activation_probe wrote nothing (%s)", probe.disabled or "no data")
+            return
+        try:
+            path = os.path.join(folder_paths.get_output_directory(), "activation_probe", cfg["out"])
+            _LOG.info("pi-H3: activation_probe wrote %d blocks to %s", probe.write(path), path)
+        except Exception as exc:
+            _LOG.warning("pi-H3: activation_probe could not write its map (%s)", exc)
 
     def _unload_pih3(self):
         """Evict ONLY the pi-H3 model from the GPU, so it and the base model are never resident together."""
