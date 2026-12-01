@@ -1,12 +1,17 @@
 """pih3_adapter_json: parsing and adapter state-dict filtering (helpers exec'd from the engine source, no ComfyUI)."""
-import json, logging, re, sys, types, unittest
+import json, logging, os, re, sys, types, unittest
+try:
+    import torch
+except ImportError:
+    torch = None
 from pathlib import Path
 SRC = (Path(__file__).resolve().parents[1] / "pdd_pure_engine.py").read_text()
-NS = {"re": re, "json": json, "_LOG": logging.getLogger("t"), "AUDIO_MOD_TAG": 2,
+NS = {"os": os, "re": re, "torch": torch, "json": json, "_LOG": logging.getLogger("t"), "AUDIO_MOD_TAG": 2,
       "BLOCK_MOD_ORDER": ("shift", "scale", "gate", "shift", "scale", "gate")}
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
 for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer", "scale_pih3_block_loras",
-           "audio_channel_scores", "filter_lora_blocks", "audio_mod_rows"):
+           "audio_channel_scores", "filter_lora_blocks", "audio_mod_rows", "select_audio_neurons",
+           "mask_pih3_audio_neurons"):
     s = SRC.index(f"def {fn}"); e = SRC.index("\ndef ", s + 5); exec(SRC[s:e], NS)
 P, F = NS["parse_pih3_adapter_opts"], NS["filter_pih3_adapter_sd"]
 
@@ -103,6 +108,70 @@ class Opts(unittest.TestCase):
     def test_audio_lora_mask_parse(self):
         o = P('{"audio_lora_mask": {"k": 512, "blocks": "17-49", "factor": 0}}')["audio_lora_mask"]
         self.assertEqual(o, {"k": 512, "blocks": "17-49", "factor": 0.0, "layers": ["attn.out_proj", "mlp.fc2"]})
+
+    def test_activation_probe_and_neuron_mask_parse(self):
+        self.assertEqual(P('{"activation_probe": {"out": "m.json"}}'), {"activation_probe": {"out": "m.json"}})
+        for bad in ('{"activation_probe": {}}', '{"activation_probe": {"out": "../m.json"}}', '{"activation_probe": {"out": "m.txt"}}'):
+            with self.assertRaises(ValueError):
+                P(bad)
+        o = P('{"audio_neuron_mask": {"map": "m.json"}}')["audio_neuron_mask"]
+        self.assertEqual(o, {"map": "m.json", "top": 0.05, "ratio_min": 4.0, "blocks": "17-49", "factor": 0.0})
+        with self.assertRaises(ValueError):
+            P('{"audio_neuron_mask": {"top": 0.1}}')
+
+    def test_select_audio_neurons_ratio_and_cap(self):
+        sel = NS["select_audio_neurons"]
+        audio = [8.0, 1.0, 5.0, 100.0, 4.1, 0.0]
+        video = [1.0, 1.0, 1.0, 10.0, 1.0, 1.0]
+        self.assertEqual(sel(audio, video, 1.0, 4.0), [0, 2, 3, 4])
+        self.assertEqual(sel(audio, video, 0.5, 4.0), [0, 2, 3])   # int(0.5*6)=3 strongest ratios: 10, 8, 5
+        self.assertEqual(sel(audio, video, 1.0, 50.0), [])
+
+    @unittest.skipIf(torch is None, "torch is not installed here; runs with ComfyUI's python on the box")
+    def test_mask_scales_fc1_rows_and_fc2_columns(self):
+        ffn, rank, hidden = 6, 2, 3
+        sd = {"blocks.17.mlp.fc1.lora_B.weight": torch.ones(2 * ffn, rank), "blocks.17.mlp.fc2.lora_A.weight": torch.ones(rank, ffn),
+              "blocks.17.mlp.fc1.lora_A.weight": torch.ones(rank, hidden), "blocks.17.mlp.fc2.lora_B.weight": torch.ones(hidden, rank),
+              "blocks.46.mlp.fc1.weight": torch.ones(2 * ffn, hidden)}
+        pm = {"audio_mean": [8.0, 1.0, 5.0, 100.0, 4.1, 0.0], "video_mean": [1.0, 1.0, 1.0, 10.0, 1.0, 1.0]}
+        done = NS["mask_pih3_audio_neurons"](sd, {"blocks": {"17": pm, "46": pm}}, 1.0, 4.0, "17-49", 0.0)
+        self.assertEqual(done, {17: 4})
+        b, a = sd["blocks.17.mlp.fc1.lora_B.weight"], sd["blocks.17.mlp.fc2.lora_A.weight"]
+        for j in range(ffn):
+            f = 0.0 if j in (0, 2, 3, 4) else 1.0
+            self.assertTrue(bool((b[j] == f).all()) and bool((b[j + ffn] == f).all()) and bool((a[:, j] == f).all()), j)
+        self.assertTrue(bool((sd["blocks.17.mlp.fc1.lora_A.weight"] == 1).all()))
+        self.assertTrue(bool((sd["blocks.17.mlp.fc2.lora_B.weight"] == 1).all()))
+        self.assertEqual(b.dtype, torch.float32)
+
+    @unittest.skipIf(torch is None, "torch is not installed here; runs with ComfyUI's python on the box")
+    def test_probe_splits_audio_and_video_tokens(self):
+        import torch.nn as nn
+        ns = dict(NS); s0 = SRC.index("class Pih3ActivationProbe"); e0 = SRC.index("\ndef ", s0)
+        exec(SRC[s0:e0], ns)
+        ffn = 4
+        class MLP(nn.Module):
+            def __init__(self): super().__init__(); self.fc1 = nn.Linear(3, 2 * ffn, bias=False)
+        class Blk(nn.Module):
+            def __init__(self): super().__init__(); self.mlp = MLP()
+            def forward(self, x, t_emb, mod_segments, rope_freqs): return self.mlp.fc1(x)
+        dm = types.SimpleNamespace(blocks=nn.ModuleList([Blk(), Blk()]))
+        probe = ns["Pih3ActivationProbe"](); probe.install(dm)
+        x = torch.randn(7, 3)
+        segs = [(0, 2, 0), (2, 4, 1), (4, 5, 5), (5, 7, torch.tensor([3, 6]))]   # video, text, audio, video(per token)
+        for blk in dm.blocks:
+            blk(x, None, segs, None); blk(x, None, segs, None)
+        probe.remove()
+        self.assertEqual(len(dm.blocks[0]._forward_pre_hooks) + len(dm.blocks[0].mlp.fc1._forward_hooks), 0)
+        y = dm.blocks[0].mlp.fc1(x); act = (torch.nn.functional.silu(y[:, :ffn]) * y[:, ffn:]).abs()
+        self.assertEqual(probe.counts[0].tolist(), [2.0, 8.0])   # audio 1 token, video 4 tokens, x2 forwards
+        a_mean = act[4].tolist(); v_mean = act[[0, 1, 5, 6]].mean(0).tolist()
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "sub", "m.json"); self.assertEqual(probe.write(path), 2)
+        out = json.load(open(path))["blocks"]["0"]
+        for got, want in ((out["audio_mean"], a_mean), (out["video_mean"], v_mean)):
+            for g, w in zip(got, want): self.assertAlmostEqual(g, w, places=4)
+        self.assertEqual((out["audio_tokens"], out["video_tokens"]), (2, 8))
 
 
 class FakeT:
