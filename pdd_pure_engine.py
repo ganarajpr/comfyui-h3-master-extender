@@ -347,14 +347,17 @@ def parse_pih3_adapter_opts(text):
     strength (float, scales the adapter's LoRA tensors only; its full 'set' tensors are applied as they are),
     blocks ("0-24", "0-9,40-49": only these transformer blocks get ANY adapter tensor,
     the others keep the base model's weights), keep_base_audio_out (bool: drop the adapter's final_layer.audio_out,
-    the only audio-only tensor), keep_base_final_layer (bool: drop all final_layer.* tensors)."""
+    the only audio-only tensor), keep_base_final_layer (bool: drop all final_layer.* tensors), final_layer_mix (float 0-1:
+    1 = the adapter's final_layer as shipped, 0 = the base model's (same as keep_base_final_layer), in between = the linear
+    blend m*adapter + (1-m)*base; applies to every final_layer.* tensor except final_layer.audio_out.*, which
+    keep_base_audio_out governs)."""
     import json as _json
     if not text or not str(text).strip():
         return {}
     o = _json.loads(text)
     if not isinstance(o, dict):
         raise ValueError("pih3_adapter_json must be a JSON object")
-    bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer"}
+    bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -373,7 +376,35 @@ def parse_pih3_adapter_opts(text):
     for k in ("keep_base_audio_out", "keep_base_final_layer"):
         if o.get(k):
             out[k] = True
+    if o.get("final_layer_mix") is not None:
+        out["final_layer_mix"] = min(1.0, max(0.0, float(o["final_layer_mix"])))
     return out
+
+
+def blend_pih3_final_layer(patched, mix):
+    """final_layer_mix: replace the adapter's final_layer.* 'set' tensors (not audio_out) with m*adapter + (1-m)*base."""
+    import comfy.utils
+    m = float(mix)
+    prefix, audio = "diffusion_model.final_layer.", "diffusion_model.final_layer.audio_out."
+    n = 0
+    for key, plist in patched.patches.items():
+        if not isinstance(key, str) or not key.startswith(prefix) or key.startswith(audio):
+            continue
+        for i, entry in enumerate(plist):
+            patch = entry[1]
+            if not (isinstance(patch, tuple) and len(patch) == 2 and patch[0] == "set"):
+                continue
+            adapter = patch[1][0]
+            base = comfy.utils.get_attr(patched.model.diffusion_model, key[len("diffusion_model."):])
+            if hasattr(base, "dequantize"):
+                base = base.dequantize()
+            if tuple(base.shape) != tuple(adapter.shape):
+                raise ValueError(f"pi-H3 final_layer_mix: {key} shape {tuple(adapter.shape)} (adapter) != {tuple(base.shape)} (base)")
+            blended = (m * adapter.float() + (1 - m) * base.float().to(adapter.device)).to(adapter.dtype)
+            plist[i] = (entry[0], ("set", (blended,))) + tuple(entry[2:])
+            n += 1
+    _LOG.info("pi-H3: final_layer_mix %.2f blended %d final_layer tensors with the base", m, n)
+    return patched
 
 
 def filter_pih3_adapter_sd(adapter_sd, opts):
@@ -439,12 +470,16 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         patched = pack.patch_model_with_adapter(model, adapter_sd, key_mapping, float(strength))
         if dwd_sd:
             patched = mod.DWD_HEAD_PATCHES[image_model](patched, dwd_sd, mod.load_adapter_module)
+        if opts.get("final_layer_mix", 1.0) < 1:
+            blend_pih3_final_layer(patched, opts["final_layer_mix"])
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
         return patched
     dwd = [k for k in list(adapter_sd) if k.startswith("dwd_")]
     for k in dwd:
         del adapter_sd[k]
     patched = pack.patch_model_with_adapter(model, adapter_sd, key_mapping, float(strength))
+    if opts.get("final_layer_mix", 1.0) < 1:
+        blend_pih3_final_layer(patched, opts["final_layer_mix"])
     _LOG.info("pi-H3: loaded %s + %s (%d adapter tensors, %d dwd_ head tensors dropped)", base_file, adapter_file,
               len(adapter_sd), len(dwd))
     return patched

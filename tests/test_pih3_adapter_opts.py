@@ -1,9 +1,9 @@
 """pih3_adapter_json: parsing and adapter state-dict filtering (helpers exec'd from the engine source, no ComfyUI)."""
-import json, re, unittest
+import json, logging, re, sys, types, unittest
 from pathlib import Path
 SRC = (Path(__file__).resolve().parents[1] / "pdd_pure_engine.py").read_text()
-NS = {"re": re, "json": json}
-for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd"):
+NS = {"re": re, "json": json, "_LOG": logging.getLogger("t")}
+for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer"):
     s = SRC.index(f"def {fn}"); e = SRC.index("\ndef ", s + 5); exec(SRC[s:e], NS)
 P, F = NS["parse_pih3_adapter_opts"], NS["filter_pih3_adapter_sd"]
 
@@ -30,6 +30,43 @@ class Opts(unittest.TestCase):
 
     def test_options_are_part_of_the_model_cache_key(self):
         self.assertEqual(SRC.count('getattr(self, "pih3_adapter_key", "")'), 2)
+
+    def test_final_layer_mix_parse_and_clamp(self):
+        self.assertEqual(P('{"final_layer_mix": 0.25}'), {"final_layer_mix": 0.25})
+        self.assertEqual(P('{"final_layer_mix": 3}')["final_layer_mix"], 1.0)
+        self.assertEqual(P('{"final_layer_mix": -1}')["final_layer_mix"], 0.0)
+        self.assertEqual(P('{"final_layer_mix": 0}'), {"final_layer_mix": 0.0})
+        with self.assertRaises(ValueError):
+            P('{"final_layer_mix": 0.5, "nope": 1}')
+
+
+class FakeT:
+    shape = (1,); device = "cpu"; dtype = "bf16"
+    def __init__(self, v): self.v = v
+    def float(self): return self
+    def to(self, *_): return self
+    def __rmul__(self, k): return FakeT(k * self.v)
+    def __add__(self, o): return FakeT(self.v + o.v)
+
+
+class Blend(unittest.TestCase):
+    def test_blend_final_layer_but_not_audio_out(self):
+        base = {"final_layer.linear.weight": FakeT(0.0), "final_layer.audio_out.weight": FakeT(0.0)}
+        comfy = types.ModuleType("comfy"); cu = types.ModuleType("comfy.utils")
+        cu.get_attr = lambda obj, name: base[name]
+        comfy.utils = cu
+        sys.modules["comfy"], sys.modules["comfy.utils"] = comfy, cu
+        a1, a2, a3 = FakeT(2.0), FakeT(2.0), FakeT(2.0)
+        pt = lambda t: [(1.0, ("set", (t,)), 1.0, None, None)]
+        patched = types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=object()), patches={
+            "diffusion_model.final_layer.linear.weight": pt(a1),
+            "diffusion_model.final_layer.audio_out.weight": pt(a2),
+            "diffusion_model.blocks.0.x.weight": pt(a3)})
+        NS["blend_pih3_final_layer"](patched, 0.25)
+        self.assertAlmostEqual(patched.patches["diffusion_model.final_layer.linear.weight"][0][1][1][0].v, 0.5)
+        self.assertIs(patched.patches["diffusion_model.final_layer.audio_out.weight"][0][1][1][0], a2)
+        self.assertIs(patched.patches["diffusion_model.blocks.0.x.weight"][0][1][1][0], a3)
+        self.assertEqual(patched.patches["diffusion_model.final_layer.linear.weight"][0][2:], (1.0, None, None))
 
 
 if __name__ == "__main__":
