@@ -342,6 +342,9 @@ def _pih3_pack():
     return pack
 
 
+FINAL_LAYER_PARTS = ("adaln_proj", "norm", "video_out")
+
+
 def parse_pih3_adapter_opts(text):
     """pih3_adapter_json (experiments, founder 2026-12-01). Empty = the adapter as shipped. Keys:
     strength (float, scales the adapter's LoRA tensors only; its full 'set' tensors are applied as they are),
@@ -351,7 +354,10 @@ def parse_pih3_adapter_opts(text):
     1 = the adapter's final_layer as shipped, 0 = the base model's (same as keep_base_final_layer), in between = the linear
     blend m*adapter + (1-m)*base; applies to every final_layer.* tensor except final_layer.audio_out.*, which
     keep_base_audio_out governs), final_layer_mix_parts (list, subset of ["adaln_proj", "norm", "video_out"]: blend only
-    these final_layer parts, the rest keep the adapter's; default all three)."""
+    these final_layer parts, the rest keep the adapter's; default all three), pre_loras (list of [lora_file, strength]: LoRAs
+    merged into the BASE model before the pi-H3 adapter is patched on, e.g. [["h3\\pika_h3_flex_ref2va_comfy_bf16.safetensors",
+    0.3]]), block_strength ({"0-24": 0.8, "40-49": 1.1}: extra factor on the adapter's LoRA tensors in those blocks, on
+    top of strength; its full 'set' tensors are untouched)."""
     import json as _json
     if not text or not str(text).strip():
         return {}
@@ -359,7 +365,7 @@ def parse_pih3_adapter_opts(text):
     if not isinstance(o, dict):
         raise ValueError("pih3_adapter_json must be a JSON object")
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
-                    "final_layer_mix_parts"}
+                    "final_layer_mix_parts", "pre_loras", "block_strength"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -388,10 +394,52 @@ def parse_pih3_adapter_opts(text):
         if badp or not parts:
             raise ValueError(f"pih3_adapter_json: final_layer_mix_parts must be a non-empty subset of {list(FINAL_LAYER_PARTS)}")
         out["final_layer_mix_parts"] = sorted(set(parts))
+    if o.get("pre_loras"):
+        pl = []
+        for item in o["pre_loras"]:
+            f, st = (item.get("file"), item.get("strength", 1.0)) if isinstance(item, dict) else (item[0], item[1] if len(item) > 1 else 1.0)
+            if not f:
+                raise ValueError("pih3_adapter_json: pre_loras entries need a LoRA file")
+            pl.append([str(f), float(st)])
+        out["pre_loras"] = pl
+    if o.get("block_strength"):
+        bs = {}
+        for rng, fac in dict(o["block_strength"]).items():
+            for part in str(rng).split(","):
+                part = part.strip()
+                if "-" in part:
+                    lo, hi = (int(x) for x in part.split("-"))
+                    for i in range(lo, hi + 1):
+                        bs[i] = float(fac)
+                elif part:
+                    bs[int(part)] = float(fac)
+        out["block_strength"] = {str(k): bs[k] for k in sorted(bs)}
     return out
 
 
-FINAL_LAYER_PARTS = ("adaln_proj", "norm", "video_out")
+def scale_pih3_block_loras(adapter_sd, block_strength):
+    """block_strength: multiply the adapter's LoRA up-projections (blocks.N.*.lora_B.weight) by the block's factor.
+    Scaling lora_B scales that block's LoRA delta; the full 'set' tensors are not touched. Returns the scaled count."""
+    n = 0
+    for k in list(adapter_sd):
+        m = re.match(r"blocks\.(\d+)\..*\.lora_B\.weight$", k)
+        if m and m.group(1) in block_strength and block_strength[m.group(1)] != 1.0:
+            adapter_sd[k] = adapter_sd[k] * block_strength[m.group(1)]
+            n += 1
+    return n
+
+
+def apply_pih3_pre_loras(model, pre_loras):
+    """pre_loras: merge LoRAs into the pi-H3 base model (a patched clone; the cached base is untouched)."""
+    import comfy.sd
+    import comfy.utils
+    import folder_paths
+    for f, st in pre_loras:
+        lora_sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("loras", f), safe_load=True)
+        model = comfy.sd.load_lora_for_models(model, None, lora_sd, float(st), 0)[0]
+        _LOG.info("pi-H3: merged LoRA %s at %.2f into the base before the adapter", f, st)
+    return model
+
 
 
 def blend_pih3_final_layer(patched, mix, parts=None):
@@ -479,6 +527,10 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         dropped = filter_pih3_adapter_sd(adapter_sd, opts)
         _LOG.info("pi-H3 adapter options %s: LoRA strength %.2f, %d adapter tensors dropped (base weights kept there)",
                   opts, strength, len(dropped))
+        if opts.get("block_strength"):
+            _LOG.info("pi-H3: block_strength scaled %d adapter LoRA tensors", scale_pih3_block_loras(adapter_sd, opts["block_strength"]))
+        if opts.get("pre_loras"):
+            model = apply_pih3_pre_loras(model, opts["pre_loras"])
     if keep_dwd:
         # piFlow's LakonLabAdapterLoader.load_adapter, on the filtered state dict
         mod = sys.modules[pack.LakonLabAdapterLoader.__module__]

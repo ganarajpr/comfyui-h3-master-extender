@@ -3,7 +3,8 @@ import json, logging, re, sys, types, unittest
 from pathlib import Path
 SRC = (Path(__file__).resolve().parents[1] / "pdd_pure_engine.py").read_text()
 NS = {"re": re, "json": json, "_LOG": logging.getLogger("t")}
-for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer"):
+exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
+for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer", "scale_pih3_block_loras"):
     s = SRC.index(f"def {fn}"); e = SRC.index("\ndef ", s + 5); exec(SRC[s:e], NS)
 P, F = NS["parse_pih3_adapter_opts"], NS["filter_pih3_adapter_sd"]
 
@@ -45,6 +46,23 @@ class Opts(unittest.TestCase):
         for bad in ('{"final_layer_mix_parts": ["audio_out"]}', '{"final_layer_mix_parts": []}'):
             with self.assertRaises(ValueError):
                 P(bad)
+
+    def test_pre_loras_and_block_strength_parse(self):
+        o = P('{"pre_loras": [["h3\\\\pika.safetensors", 0.3], {"file": "dmad.safetensors"}], "block_strength": {"0-2": 0.8, "5": 1.1}}')
+        self.assertEqual(o["pre_loras"], [["h3\\pika.safetensors", 0.3], ["dmad.safetensors", 1.0]])
+        self.assertEqual(o["block_strength"], {"0": 0.8, "1": 0.8, "2": 0.8, "5": 1.1})
+        with self.assertRaises(ValueError):
+            P('{"pre_loras": [{"strength": 0.5}]}')
+
+    def test_block_strength_scales_only_lora_B_in_named_blocks(self):
+        sd = {"blocks.0.mlp.fc1.lora_B.weight": 2.0, "blocks.0.mlp.fc1.lora_A.weight": 2.0,
+              "blocks.1.mlp.fc1.lora_B.weight": 2.0, "blocks.0.adaln_proj.linear.weight": 2.0}
+        n = NS["scale_pih3_block_loras"](sd, {"0": 0.5})
+        self.assertEqual(n, 1)
+        self.assertEqual(sd["blocks.0.mlp.fc1.lora_B.weight"], 1.0)
+        self.assertEqual(sd["blocks.0.mlp.fc1.lora_A.weight"], 2.0)
+        self.assertEqual(sd["blocks.1.mlp.fc1.lora_B.weight"], 2.0)
+        self.assertEqual(sd["blocks.0.adaln_proj.linear.weight"], 2.0)
 
 
 class FakeT:
