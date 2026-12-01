@@ -5,7 +5,7 @@ SRC = (Path(__file__).resolve().parents[1] / "pdd_pure_engine.py").read_text()
 NS = {"re": re, "json": json, "_LOG": logging.getLogger("t")}
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
 for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer", "scale_pih3_block_loras",
-           "audio_channel_scores"):
+           "audio_channel_scores", "filter_lora_blocks"):
     s = SRC.index(f"def {fn}"); e = SRC.index("\ndef ", s + 5); exec(SRC[s:e], NS)
 P, F = NS["parse_pih3_adapter_opts"], NS["filter_pih3_adapter_sd"]
 
@@ -80,6 +80,14 @@ class Opts(unittest.TestCase):
         video = torch.ones(3, 4); video[:, 1] = 0.01
         r = NS["audio_channel_scores"](audio, video)
         self.assertEqual(int(r.argmax()), 1)
+
+    def test_pre_lora_block_range(self):
+        o = P('{"pre_loras": [["d.safetensors", 1.0, "17-49"], ["c.safetensors", 0.2]]}')
+        self.assertEqual(o["pre_loras"], [["d.safetensors", 1.0, "17-49"], ["c.safetensors", 0.2]])
+        sd = {"diffusion_model.blocks.3.mlp.fc1.lora_A.weight": 1, "diffusion_model.blocks.20.mlp.fc1.lora_A.weight": 2,
+              "diffusion_model.token_refiner.blocks.20.attn.qkv_proj.lora_A.weight": 3}
+        out, n = NS["filter_lora_blocks"](sd, "17-49")
+        self.assertEqual(list(out), ["diffusion_model.blocks.20.mlp.fc1.lora_A.weight"])
 
 
 class FakeT:

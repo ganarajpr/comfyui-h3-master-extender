@@ -398,10 +398,13 @@ def parse_pih3_adapter_opts(text):
     if o.get("pre_loras"):
         pl = []
         for item in o["pre_loras"]:
-            f, st = (item.get("file"), item.get("strength", 1.0)) if isinstance(item, dict) else (item[0], item[1] if len(item) > 1 else 1.0)
+            if isinstance(item, dict):
+                f, st, br = item.get("file"), item.get("strength", 1.0), item.get("blocks")
+            else:
+                f, st, br = item[0], (item[1] if len(item) > 1 else 1.0), (item[2] if len(item) > 2 else None)
             if not f:
                 raise ValueError("pih3_adapter_json: pre_loras entries need a LoRA file")
-            pl.append([str(f), float(st)])
+            pl.append([str(f), float(st)] + ([str(br)] if br else []))
         out["pre_loras"] = pl
     if o.get("block_strength"):
         bs = {}
@@ -436,13 +439,35 @@ def scale_pih3_block_loras(adapter_sd, block_strength):
     return n
 
 
+def filter_lora_blocks(lora_sd, ranges):
+    """Keep only LoRA tensors of transformer blocks in ranges ("17-49", "0-9,40-49"); everything else (other blocks,
+    token_refiner, non-block layers) is dropped, so the merge leaves those weights at the base. Returns (sd, kept)."""
+    idx = set()
+    for part in str(ranges).split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = (int(x) for x in part.split("-")); idx.update(range(lo, hi + 1))
+        elif part:
+            idx.add(int(part))
+    out = {}
+    for k, v in lora_sd.items():
+        m = re.search(r"(?:^|\.)blocks\.(\d+)\.", k)
+        if m and not re.search(r"token_refiner", k) and int(m.group(1)) in idx:
+            out[k] = v
+    return out, len(out)
+
+
 def apply_pih3_pre_loras(model, pre_loras):
     """pre_loras: merge LoRAs into the pi-H3 base model (a patched clone; the cached base is untouched)."""
     import comfy.sd
     import comfy.utils
     import folder_paths
-    for f, st in pre_loras:
+    for item in pre_loras:
+        f, st = item[0], item[1]
         lora_sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("loras", f), safe_load=True)
+        if len(item) > 2 and item[2]:
+            lora_sd, kept = filter_lora_blocks(lora_sd, item[2])
+            _LOG.info("pi-H3: LoRA %s limited to blocks %s (%d tensors kept)", f, item[2], kept)
         model = comfy.sd.load_lora_for_models(model, None, lora_sd, float(st), 0)[0]
         _LOG.info("pi-H3: merged LoRA %s at %.2f into the base before the adapter", f, st)
     return model
