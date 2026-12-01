@@ -365,7 +365,8 @@ def parse_pih3_adapter_opts(text):
     if not isinstance(o, dict):
         raise ValueError("pih3_adapter_json must be a JSON object")
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
-                    "final_layer_mix_parts", "pre_loras", "block_strength"}
+                    "final_layer_mix_parts", "pre_loras", "block_strength",
+                    "audio_channel_mix"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -414,6 +415,12 @@ def parse_pih3_adapter_opts(text):
                 elif part:
                     bs[int(part)] = float(fac)
         out["block_strength"] = {str(k): bs[k] for k in sorted(bs)}
+    if o.get("audio_channel_mix") is not None:
+        acm = dict(o["audio_channel_mix"])
+        k = int(acm.get("k", 256)); mix = min(1.0, max(0.0, float(acm.get("mix", 0.0))))
+        if k < 1:
+            raise ValueError("pih3_adapter_json: audio_channel_mix.k must be >= 1")
+        out["audio_channel_mix"] = {"k": k, "mix": mix, "parts": sorted(set(acm.get("parts", ["shift", "scale"])))}
     return out
 
 
@@ -440,6 +447,61 @@ def apply_pih3_pre_loras(model, pre_loras):
         _LOG.info("pi-H3: merged LoRA %s at %.2f into the base before the adapter", f, st)
     return model
 
+
+
+def _patch_value(patched, key):
+    """The 'set' patch tensor for key (the adapter's replacement), or None."""
+    for entry in patched.patches.get(key, []):
+        p = entry[1]
+        if isinstance(p, tuple) and len(p) == 2 and p[0] == "set":
+            return p[1][0]
+    return None
+
+
+def audio_channel_scores(audio_w, video_w):
+    """Per hidden channel: share of audio_out weight / share of video_out weight it carries (column norms)."""
+    a = audio_w.float().norm(dim=0); v = video_w.float().norm(dim=0)
+    a = a / a.sum(); v = v / v.sum()
+    return a / (v + 1e-12)
+
+
+def blend_pih3_audio_channels(patched, k, mix, parts=("shift", "scale")):
+    """audio_channel_mix: on the k hidden channels that feed audio_out most and video_out least, set the adapter's
+    final_layer adaln shift/scale rows (weight and bias) to mix*adapter + (1-mix)*base. Other channels keep the adapter's.
+    final_layer adaln output = [shift (hidden) ; scale (hidden)] (comfy/ldm/minimax/model.py: shift, scale = adaln_proj(t))."""
+    import comfy.utils
+    dm = patched.model.diffusion_model
+    audio_w = comfy.utils.get_attr(dm, "final_layer.audio_out.weight")
+    video_w = _patch_value(patched, "diffusion_model.final_layer.video_out.weight")
+    if video_w is None:
+        video_w = comfy.utils.get_attr(dm, "final_layer.video_out.weight")
+    if hasattr(audio_w, "dequantize"): audio_w = audio_w.dequantize()
+    if hasattr(video_w, "dequantize"): video_w = video_w.dequantize()
+    idx = audio_channel_scores(audio_w, video_w.to(audio_w.device)).topk(int(k)).indices
+    n = 0
+    for suffix in ("weight", "bias"):
+        key = "diffusion_model.final_layer.adaln_proj.linear." + suffix
+        plist = patched.patches.get(key)
+        if not plist:
+            continue
+        for i, entry in enumerate(plist):
+            p = entry[1]
+            if not (isinstance(p, tuple) and len(p) == 2 and p[0] == "set"):
+                continue
+            ad = p[1][0]
+            base = comfy.utils.get_attr(dm, key[len("diffusion_model."):])
+            if hasattr(base, "dequantize"): base = base.dequantize()
+            hid = ad.shape[0] // 2
+            rows = []
+            if "shift" in parts: rows.append(idx)
+            if "scale" in parts: rows.append(idx + hid)
+            rows = __import__("torch").cat(rows).to(ad.device)
+            new = ad.float().clone()
+            new[rows] = mix * ad.float()[rows] + (1 - mix) * base.float().to(ad.device)[rows]
+            plist[i] = (entry[0], ("set", (new.to(ad.dtype),))) + tuple(entry[2:])
+            n += 1
+    _LOG.info("pi-H3: audio_channel_mix k=%d mix=%.2f parts=%s on %d final_layer adaln tensors", int(k), mix, list(parts), n)
+    return patched
 
 
 def blend_pih3_final_layer(patched, mix, parts=None):
@@ -540,6 +602,8 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
             patched = mod.DWD_HEAD_PATCHES[image_model](patched, dwd_sd, mod.load_adapter_module)
         if opts.get("final_layer_mix", 1.0) < 1:
             blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
+        if opts.get("audio_channel_mix"):
+            acm = opts["audio_channel_mix"]; blend_pih3_audio_channels(patched, acm["k"], acm["mix"], acm["parts"])
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
         return patched
     dwd = [k for k in list(adapter_sd) if k.startswith("dwd_")]
@@ -548,6 +612,8 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
     patched = pack.patch_model_with_adapter(model, adapter_sd, key_mapping, float(strength))
     if opts.get("final_layer_mix", 1.0) < 1:
         blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
+    if opts.get("audio_channel_mix"):
+        acm = opts["audio_channel_mix"]; blend_pih3_audio_channels(patched, acm["k"], acm["mix"], acm["parts"])
     _LOG.info("pi-H3: loaded %s + %s (%d adapter tensors, %d dwd_ head tensors dropped)", base_file, adapter_file,
               len(adapter_sd), len(dwd))
     return patched

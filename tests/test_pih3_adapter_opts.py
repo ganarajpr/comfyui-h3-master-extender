@@ -4,7 +4,8 @@ from pathlib import Path
 SRC = (Path(__file__).resolve().parents[1] / "pdd_pure_engine.py").read_text()
 NS = {"re": re, "json": json, "_LOG": logging.getLogger("t")}
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
-for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer", "scale_pih3_block_loras"):
+for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer", "scale_pih3_block_loras",
+           "audio_channel_scores"):
     s = SRC.index(f"def {fn}"); e = SRC.index("\ndef ", s + 5); exec(SRC[s:e], NS)
 P, F = NS["parse_pih3_adapter_opts"], NS["filter_pih3_adapter_sd"]
 
@@ -63,6 +64,22 @@ class Opts(unittest.TestCase):
         self.assertEqual(sd["blocks.0.mlp.fc1.lora_A.weight"], 2.0)
         self.assertEqual(sd["blocks.1.mlp.fc1.lora_B.weight"], 2.0)
         self.assertEqual(sd["blocks.0.adaln_proj.linear.weight"], 2.0)
+
+    def test_audio_channel_mix_parse(self):
+        self.assertEqual(P('{"audio_channel_mix": {"k": 256, "mix": 0}}')["audio_channel_mix"], {"k": 256, "mix": 0.0, "parts": ["scale", "shift"]})
+        self.assertEqual(P('{"audio_channel_mix": {"k": 64, "mix": 2, "parts": ["shift"]}}')["audio_channel_mix"]["mix"], 1.0)
+        with self.assertRaises(ValueError):
+            P('{"audio_channel_mix": {"k": 0}}')
+
+    def test_audio_channel_scores_rank_audio_only_channels_first(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed here")
+        audio = torch.zeros(2, 4); audio[:, 1] = 1.0; audio[:, 3] = 0.1
+        video = torch.ones(3, 4); video[:, 1] = 0.01
+        r = NS["audio_channel_scores"](audio, video)
+        self.assertEqual(int(r.argmax()), 1)
 
 
 class FakeT:
