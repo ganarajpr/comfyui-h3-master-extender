@@ -100,6 +100,10 @@ class Opts(unittest.TestCase):
         o = P('{"audio_mod_mix": {"blocks": "17-49", "mix": 0, "parts": ["shift", "scale"]}}')["audio_mod_mix"]
         self.assertEqual(o, {"blocks": "17-49", "mix": 0.0, "parts": ["scale", "shift"]})
 
+    def test_audio_lora_mask_parse(self):
+        o = P('{"audio_lora_mask": {"k": 512, "blocks": "17-49", "factor": 0}}')["audio_lora_mask"]
+        self.assertEqual(o, {"k": 512, "blocks": "17-49", "factor": 0.0, "layers": ["attn.out_proj", "mlp.fc2"]})
+
 
 class FakeT:
     shape = (1,); device = "cpu"; dtype = "bf16"

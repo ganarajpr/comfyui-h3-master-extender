@@ -366,7 +366,7 @@ def parse_pih3_adapter_opts(text):
         raise ValueError("pih3_adapter_json must be a JSON object")
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
                     "final_layer_mix_parts", "pre_loras", "block_strength",
-                    "audio_channel_mix", "audio_mod_mix"}
+                    "audio_channel_mix", "audio_mod_mix", "audio_lora_mask"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -424,6 +424,11 @@ def parse_pih3_adapter_opts(text):
         if k < 1:
             raise ValueError("pih3_adapter_json: audio_channel_mix.k must be >= 1")
         out["audio_channel_mix"] = {"k": k, "mix": mix, "parts": sorted(set(acm.get("parts", ["shift", "scale"])))}
+    if o.get("audio_lora_mask") is not None:
+        alm = dict(o["audio_lora_mask"])
+        out["audio_lora_mask"] = {"k": int(alm.get("k", 512)), "blocks": str(alm.get("blocks", "17-49")),
+                                  "factor": float(alm.get("factor", 0.0)),
+                                  "layers": sorted(set(alm.get("layers", ["attn.out_proj", "mlp.fc2"])))}
     if o.get("audio_mod_mix") is not None:
         amm = dict(o["audio_mod_mix"])
         parts = sorted(set(amm.get("parts", ["shift", "scale", "gate"])))
@@ -432,6 +437,38 @@ def parse_pih3_adapter_opts(text):
         out["audio_mod_mix"] = {"blocks": str(amm.get("blocks", "0-49")), "mix": min(1.0, max(-1.0, float(amm.get("mix", 0.0)))),   # < 0 extrapolates past the base
                                 "parts": parts}
     return out
+
+
+def mask_pih3_audio_loras(adapter_sd, audio_w, k, blocks, factor, layers):
+    """audio_lora_mask: the adapter's LoRA up-projections (lora_B, one row per residual channel) of attn.out_proj / mlp.fc2
+    in the given blocks are scaled by `factor` on the k audio-dominant residual channels (ranked by base audio_out vs the
+    adapter's video_out column norms), so the adapter cannot write its changes into the audio channels there."""
+    import torch
+    vk = [x for x in adapter_sd if x.endswith("final_layer.video_out.weight")]
+    video_w = adapter_sd[vk[0]] if vk else None
+    if video_w is None:
+        raise ValueError("audio_lora_mask: adapter has no final_layer.video_out to rank channels")
+    if hasattr(video_w, "dequantize"): video_w = video_w.dequantize()
+    a = audio_w.float().norm(dim=0); v = video_w.float().to(audio_w.device).norm(dim=0)
+    idx = ((a / a.sum()) / (v / v.sum() + 1e-12)).topk(int(k)).indices
+    sel = set()
+    for part in str(blocks).split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = (int(x) for x in part.split("-")); sel.update(range(lo, hi + 1))
+        elif part:
+            sel.add(int(part))
+    n = 0
+    for key in list(adapter_sd):
+        m = re.match(r"blocks\.(\d+)\.(.+)\.lora_B\.weight$", key)
+        if not m or int(m.group(1)) not in sel or m.group(2) not in layers:
+            continue
+        w = adapter_sd[key].float().clone()
+        if w.shape[0] != a.shape[0]:
+            continue
+        w[idx.to(w.device)] *= factor
+        adapter_sd[key] = w.to(adapter_sd[key].dtype); n += 1
+    return n
 
 
 def scale_pih3_block_loras(adapter_sd, block_strength):
@@ -670,6 +707,12 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         dropped = filter_pih3_adapter_sd(adapter_sd, opts)
         _LOG.info("pi-H3 adapter options %s: LoRA strength %.2f, %d adapter tensors dropped (base weights kept there)",
                   opts, strength, len(dropped))
+        if opts.get("audio_lora_mask"):
+            alm = opts["audio_lora_mask"]
+            aw = comfy.utils.get_attr(model.model.diffusion_model, "final_layer.audio_out.weight")
+            if hasattr(aw, "dequantize"): aw = aw.dequantize()
+            _LOG.info("pi-H3: audio_lora_mask %s scaled %d adapter lora_B tensors", alm,
+                      mask_pih3_audio_loras(adapter_sd, aw, alm["k"], alm["blocks"], alm["factor"], alm["layers"]))
         if opts.get("block_strength"):
             _LOG.info("pi-H3: block_strength scaled %d adapter LoRA tensors", scale_pih3_block_loras(adapter_sd, opts["block_strength"]))
         if opts.get("pre_loras"):
