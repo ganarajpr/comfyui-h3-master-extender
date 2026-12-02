@@ -60,6 +60,23 @@ export const MASTER_PRESETS = [
         },
     },
     {
+        id: "pika_single_720",
+        label: "Pika · single pass 720p",
+        hint: "Pika H3 flex ref2va LoRA straight at 1280x720 (rendered 1280x736), 6 steps, euler / simple, ONE pass: no DMAD refine, no upscaler, standard video VAE decode. Structure, action and detail all from Pika at full size (founder 2026-12-03). The model input is the UNET Pika runs on. ReDiverse stays off unless you pick it in diversity_lora.",
+        values: {
+            accel_mode: "Turbo LoRA",
+            turbo_lora: PIKA,
+            turbo_lora_strength: 1,
+            pdd_nfe: "6",
+            turbo_sampler: "euler",
+            turbo_scheduler: "simple",
+            pass1_resolution: "1280x720 (16:9)",
+            pass2_resolution: "off (pass 1 only)",
+            pass2_engine: "LoRA refine",
+            sparse_method: "sla",
+        },
+    },
+    {
         id: "standard_sol",
         label: "Standard · Pika + DMAD + Sol",
         hint: "Standard (Pika 6 steps + DMAD refine) with piFlow's sol-attn on both passes: tau 1.0, no dense start, dense blocks 0,1, exact sink. CHOODI c35: 83.8 s vs 79.1 s with SLA, whole-frame detail 27.4 vs 23.4; the only arm that followed the prompt's quilt beat. (tau 1.3 / no dense blocks / auto start measured 80.2 s but detail 23.5, back to SLA's.)",
