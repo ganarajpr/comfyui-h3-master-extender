@@ -413,7 +413,7 @@ def parse_pih3_adapter_opts(text):
         ab = o["adapter_blend"]
         if not isinstance(ab, dict) or not str(ab.get("file") or "").strip():
             raise ValueError("pih3_adapter_json: adapter_blend needs an object with a 'file' (the other pi-H3 adapter in the loras folder)")
-        badb = set(ab) - {"file", "mix", "blocks", "nonblock"}
+        badb = set(ab) - {"file", "mix", "blocks", "nonblock", "modules"}
         if badb:
             raise ValueError(f"pih3_adapter_json: adapter_blend unknown keys {sorted(badb)}")
         mix = float(ab.get("mix", 0.0))
@@ -429,8 +429,11 @@ def parse_pih3_adapter_opts(text):
                 idx.add(int(part))
         if not idx or min(idx) < 0 or max(idx) > 49:
             raise ValueError("pih3_adapter_json: adapter_blend.blocks must name blocks within 0-49")
+        mods = sorted(set(str(x) for x in (ab.get("modules") or [])))
         out["adapter_blend"] = {"file": str(ab["file"]).strip(), "mix": mix, "blocks": sorted(idx),
                                 "nonblock": bool(ab.get("nonblock")) or idx == set(range(50))}
+        if mods:
+            out["adapter_blend"]["modules"] = mods   # substrings of the layer name, e.g. ["mlp.fc1", "attn.qkv_proj"]
     if o.get("block_strength"):
         bs = {}
         for rng, fac in dict(o["block_strength"]).items():
@@ -739,7 +742,7 @@ class Pih3ActivationProbe:
         return len(out)
 
 
-def blend_pih3_adapters(sd, other, mix, blocks, nonblock):
+def blend_pih3_adapters(sd, other, mix, blocks, nonblock, modules=None):
     """adapter_blend: edit `sd` in place so it holds (1-mix)*sd + mix*other for every tensor present in both, restricted to
     transformer blocks in `blocks` (non-block tensors, i.e. final_layer.*, only when `nonblock`). dwd_ head tensors are never touched.
     LoRA pairs (R.lora_A.weight / R.lora_B.weight, optional R.alpha) are blended by rank concatenation, so the result
@@ -749,6 +752,8 @@ def blend_pih3_adapters(sd, other, mix, blocks, nonblock):
     through comfy_kitchen and stored as float (the patch path takes a dense 'set' weight). Layers/keys in only one adapter, or
     LoRA in one and full weights in the other, keep sd's. Returns (lora_pairs, full_tensors, skipped)."""
     def in_range(k):
+        if modules and not any(md in k for md in modules):
+            return False
         m = re.match(r"blocks\.(\d+)\.", k)
         return (int(m.group(1)) in blocks) if m else bool(nonblock)
 
@@ -1101,7 +1106,7 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
     if opts.get("adapter_blend"):
         ab = opts["adapter_blend"]
         other_sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("loras", ab["file"]))
-        n_pairs, n_full, n_skip = blend_pih3_adapters(adapter_sd, other_sd, ab["mix"], set(ab["blocks"]), ab["nonblock"])
+        n_pairs, n_full, n_skip = blend_pih3_adapters(adapter_sd, other_sd, ab["mix"], set(ab["blocks"]), ab["nonblock"], ab.get("modules"))
         del other_sd
         _LOG.info("pi-H3: adapter_blend %s mix=%.3f blocks=%s : %d lora pairs rank-concat, %d full tensors blended, %d skipped",
                   ab["file"], ab["mix"], ab["blocks"], n_pairs, n_full, n_skip)
