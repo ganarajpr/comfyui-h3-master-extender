@@ -369,7 +369,7 @@ def parse_pih3_adapter_opts(text):
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
                     "final_layer_mix_parts", "pre_loras", "block_strength",
                     "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
-                    "audio_neuron_full", "adapter_blend"}
+                    "audio_neuron_full", "adapter_blend", "audio_out_gain"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -409,6 +409,11 @@ def parse_pih3_adapter_opts(text):
                 raise ValueError("pih3_adapter_json: pre_loras entries need a LoRA file")
             pl.append([str(f), float(st)] + ([str(br)] if br else []))
         out["pre_loras"] = pl
+    if o.get("audio_out_gain") is not None:
+        g = float(o["audio_out_gain"])
+        if not 0.1 <= g <= 10.0:
+            raise ValueError("pih3_adapter_json: audio_out_gain must be in [0.1, 10]")
+        out["audio_out_gain"] = g
     if o.get("adapter_blend") is not None:
         ab = o["adapter_blend"]
         if not isinstance(ab, dict) or not str(ab.get("file") or "").strip():
@@ -1103,6 +1108,33 @@ def blend_pih3_audio_modality(patched, blocks, mix, parts):
     return patched
 
 
+def scale_pih3_audio_out(patched, gain):
+    """audio_out_gain: multiply final_layer.audio_out (weight and bias), the layer that writes ONLY the audio latent, by `gain`.
+    Uses the adapter's 'set' tensor when the adapter patches it, else the base model's. Pure weight edit, audio-only."""
+    import comfy.utils
+    dm = patched.model.diffusion_model; n = 0
+    for suf in ("weight", "bias"):
+        key = f"diffusion_model.final_layer.audio_out.{suf}"
+        try:
+            base = comfy.utils.get_attr(dm, f"final_layer.audio_out.{suf}")
+        except AttributeError:
+            continue
+        if base is None:
+            continue
+        plist = patched.patches.get(key) or []
+        done = False
+        for i, entry in enumerate(plist):
+            p = entry[1]
+            if isinstance(p, tuple) and len(p) == 2 and p[0] == "set":
+                plist[i] = (entry[0], ("set", ((p[1][0].float() * gain).to(p[1][0].dtype),))) + tuple(entry[2:]); done = True
+        if not done:
+            if hasattr(base, "dequantize"): base = base.dequantize()
+            patched.add_patches({key: ("set", ((base.float() * gain).to(base.dtype),))}, 1.0, 1.0)
+        n += 1
+    _LOG.info("pi-H3: audio_out_gain %.3f on %d final_layer.audio_out tensors", gain, n)
+    return patched
+
+
 def blend_pih3_final_layer(patched, mix, parts=None):
     """final_layer_mix: replace the adapter's final_layer.* 'set' tensors (not audio_out) with m*adapter + (1-m)*base.
     parts (optional): only final_layer.<part>.* for these parts (see FINAL_LAYER_PARTS)."""
@@ -1234,6 +1266,8 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
             amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
         for ed in opts.get("mod_edits") or []:
             edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"])
+        if opts.get("audio_out_gain") is not None:
+            scale_pih3_audio_out(patched, opts["audio_out_gain"])
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
         return patched
     dwd = [k for k in list(adapter_sd) if k.startswith("dwd_")]
@@ -1253,6 +1287,8 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
     for ed in opts.get("mod_edits") or []:
         edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"])
+    if opts.get("audio_out_gain") is not None:
+        scale_pih3_audio_out(patched, opts["audio_out_gain"])
     _LOG.info("pi-H3: loaded %s + %s (%d adapter tensors, %d dwd_ head tensors dropped)", base_file, adapter_file,
               len(adapter_sd), len(dwd))
     return patched
