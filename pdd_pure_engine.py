@@ -369,7 +369,7 @@ def parse_pih3_adapter_opts(text):
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
                     "final_layer_mix_parts", "pre_loras", "block_strength",
                     "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
-                    "audio_neuron_full", "adapter_blend", "audio_out_gain"}
+                    "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -515,6 +515,8 @@ def parse_pih3_adapter_opts(text):
                          "mix": min(1.0, max(-1.0, float(ed.get("mix", 1.0)))),   # 1 = adapter, 0 = base, < 0 past the base
                          "gain": max(0.0, min(4.0, float(ed.get("gain", 1.0))))})  # multiplies the selected rows after the blend
         out["mod_edits"] = outl
+    if "raw_context" in o:
+        out["raw_context"] = bool(o["raw_context"])
     return out
 
 
@@ -1580,6 +1582,7 @@ class MasterEngine:
         self.pih3_refine_tail = check_pih3_tail(pih3_refine_tail, self.pih3_refine_steps)
         self.pih3_adapter_opts = parse_pih3_adapter_opts(pih3_adapter_json)
         self.pih3_probe_cfg = self.pih3_adapter_opts.pop("activation_probe", None)
+        self.pih3_raw_context = bool(self.pih3_adapter_opts.pop("raw_context", False))
         self.pih3_probe = None
         self.pih3_adapter_key = json.dumps(self.pih3_adapter_opts, sort_keys=True) if self.pih3_adapter_opts else ""
         self.pih3_refine_model = None
@@ -3129,7 +3132,7 @@ class MasterEngine:
         self.last_draft = None
         self.memory_pick = None
         if not cached and clip_index > 0 and previous_draft is not None:
-            if self.pih3_mode and not pass2_enabled:
+            if self.pih3_mode and not pass2_enabled and not self.pih3_raw_context:
                 previous_draft = self._pih3_clean_context(previous_draft, clip_index)
             _LOG.info(f"Clip {clip_index + 1}: Applying Pass 1 motion context ({context_length}f video)")
             pos_p1, trim_p1, _, _, _ = self.motion_ram.apply(
