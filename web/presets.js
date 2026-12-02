@@ -138,6 +138,12 @@ export const MASTER_PRESETS = [
         hint: "Pure piFlow: ONE pass, the pi-H3 2-step DWD adapter on the FL2VA base straight at 1280x720 (rendered 1280x736), no pass 2 / no refine; the DWD head outputs the frames, no video VAE decode; piFlow's sol-attn.",
         values: { ...PIH3_FULL, pih3_steps: 2, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine" },
     },
+    {
+        id: "pih3_single_4_720",
+        label: "pi-H3 4-step · single pass 720p + Sol",
+        hint: "ONE pass, the pi-H3 4-step DWD adapter straight at 1280x720 (rendered 1280x736), no pass 2; DWD frames, no video VAE decode; sol-attn. The base model is NOT set by this preset: pick it in pih3_base_file (FL2VA pruned int8 = founder's stock-4 pick, 2026-12-02). For the audio fix, connect a 'MiniMax H3 pi-H3 Recipe' node to pih3_adapter_json.",
+        values: { accel_mode: "pi-H3 (FL2VA adapter)", pih3_steps: 4, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine", ...SOL },
+    },
 ];
 
 export const CUSTOM_PRESET_ID = "custom";
