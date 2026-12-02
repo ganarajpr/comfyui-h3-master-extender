@@ -357,7 +357,9 @@ def parse_pih3_adapter_opts(text):
     these final_layer parts, the rest keep the adapter's; default all three), pre_loras (list of [lora_file, strength]: LoRAs
     merged into the BASE model before the pi-H3 adapter is patched on, e.g. [["h3\\pika_h3_flex_ref2va_comfy_bf16.safetensors",
     0.3]]), block_strength ({"0-24": 0.8, "40-49": 1.1}: extra factor on the adapter's LoRA tensors in those blocks, on
-    top of strength; its full 'set' tensors are untouched)."""
+    top of strength; its full 'set' tensors are untouched), adapter_blend ({"file": "<other pi-H3 adapter>", "mix": 0-1,
+    "blocks": "0-49", "nonblock": false}: the loaded adapter's weights become (1-mix)*this + mix*file, see blend_pih3_adapters;
+    applied first, before the other options)."""
     import json as _json
     if not text or not str(text).strip():
         return {}
@@ -367,7 +369,7 @@ def parse_pih3_adapter_opts(text):
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
                     "final_layer_mix_parts", "pre_loras", "block_strength",
                     "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
-                    "audio_neuron_full"}
+                    "audio_neuron_full", "adapter_blend"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -407,6 +409,28 @@ def parse_pih3_adapter_opts(text):
                 raise ValueError("pih3_adapter_json: pre_loras entries need a LoRA file")
             pl.append([str(f), float(st)] + ([str(br)] if br else []))
         out["pre_loras"] = pl
+    if o.get("adapter_blend") is not None:
+        ab = o["adapter_blend"]
+        if not isinstance(ab, dict) or not str(ab.get("file") or "").strip():
+            raise ValueError("pih3_adapter_json: adapter_blend needs an object with a 'file' (the other pi-H3 adapter in the loras folder)")
+        badb = set(ab) - {"file", "mix", "blocks", "nonblock"}
+        if badb:
+            raise ValueError(f"pih3_adapter_json: adapter_blend unknown keys {sorted(badb)}")
+        mix = float(ab.get("mix", 0.0))
+        if not 0.0 <= mix <= 1.0:
+            raise ValueError("pih3_adapter_json: adapter_blend.mix must be in [0, 1]")
+        idx = set()
+        for part in str(ab.get("blocks") or "0-49").split(","):
+            part = part.strip()
+            if "-" in part:
+                lo, hi = (int(x) for x in part.split("-"))
+                idx.update(range(lo, hi + 1))
+            elif part:
+                idx.add(int(part))
+        if not idx or min(idx) < 0 or max(idx) > 49:
+            raise ValueError("pih3_adapter_json: adapter_blend.blocks must name blocks within 0-49")
+        out["adapter_blend"] = {"file": str(ab["file"]).strip(), "mix": mix, "blocks": sorted(idx),
+                                "nonblock": bool(ab.get("nonblock")) or idx == set(range(50))}
     if o.get("block_strength"):
         bs = {}
         for rng, fac in dict(o["block_strength"]).items():
@@ -715,6 +739,84 @@ class Pih3ActivationProbe:
         return len(out)
 
 
+def blend_pih3_adapters(sd, other, mix, blocks, nonblock):
+    """adapter_blend: edit `sd` in place so it holds (1-mix)*sd + mix*other for every tensor present in both, restricted to
+    transformer blocks in `blocks` (non-block tensors, i.e. final_layer.*, only when `nonblock`). dwd_ head tensors are never touched.
+    LoRA pairs (R.lora_A.weight / R.lora_B.weight, optional R.alpha) are blended by rank concatenation, so the result
+    represents (1-mix)*dW_sd + mix*dW_other exactly: ComfyUI applies a LoRA as (alpha/rank) * B @ A with scale 1 when there is no
+    alpha, so each side's scale is folded into its B, B_new = [(1-mix)*s1*B1 | mix*s2*B2], A_new = [A1; A2], and R.alpha is removed
+    (scale 1). Full tensors are blended in float32; int8 ConvRot weights (weight + weight_scale + comfy_quant) are dequantized
+    through comfy_kitchen and stored as float (the patch path takes a dense 'set' weight). Layers/keys in only one adapter, or
+    LoRA in one and full weights in the other, keep sd's. Returns (lora_pairs, full_tensors, skipped)."""
+    def in_range(k):
+        m = re.match(r"blocks\.(\d+)\.", k)
+        return (int(m.group(1)) in blocks) if m else bool(nonblock)
+
+    def scale_of(d, root, rank):
+        return float(d[root + ".alpha"].float().reshape(-1)[0]) / rank if root + ".alpha" in d else 1.0
+
+    def dense(d, k):
+        layer = k[:-len(".weight")] if k.endswith(".weight") else None
+        if layer is not None and layer + ".comfy_quant" in d:
+            from comfy_kitchen.tensor.int8 import TensorWiseINT8Layout as L
+            conf = json.loads(bytes(d[layer + ".comfy_quant"].tolist()).decode())
+            q = d[k]
+            p = L.Params(scale=d[layer + ".weight_scale"], orig_dtype=torch.float32, orig_shape=tuple(q.shape),
+                         is_weight=True, convrot=bool(conf.get("convrot", True)), convrot_groupsize=conf.get("convrot_groupsize", 256))
+            return L.dequantize(q, p).float()
+        return d[k].float()
+
+    if mix <= 0.0:
+        return 0, 0, 0
+    pairs = full = skipped = 0
+    lora_suffixes = (".lora_A.weight", ".lora_B.weight", ".alpha")
+    roots = [k[:-len(".lora_A.weight")] for k in sd if k.endswith(".lora_A.weight")]
+    lora_keys = set()
+    for r in roots:
+        lora_keys.update(r + s for s in lora_suffixes)
+        if not in_range(r + ".lora_A.weight"):
+            continue
+        if not all(r + s in other for s in (".lora_A.weight", ".lora_B.weight")) or r + ".lora_B.weight" not in sd:
+            skipped += 1
+            continue
+        a1, b1, a2, b2 = sd[r + ".lora_A.weight"], sd[r + ".lora_B.weight"], other[r + ".lora_A.weight"], other[r + ".lora_B.weight"]
+        if a1.shape[1] != a2.shape[1] or b1.shape[0] != b2.shape[0]:
+            raise ValueError(f"adapter_blend: {r} LoRA shapes differ between the adapters")
+        s1, s2 = scale_of(sd, r, a1.shape[0]), scale_of(other, r, a2.shape[0])
+        if mix >= 1.0:
+            nb, na = b2.float() * s2, a2.float()
+        else:
+            nb = torch.cat([(1.0 - mix) * s1 * b1.float(), mix * s2 * b2.float()], dim=1)
+            na = torch.cat([a1.float(), a2.float()], dim=0)
+        sd.pop(r + ".alpha", None)
+        sd[r + ".lora_B.weight"] = nb.to(b1.dtype)
+        sd[r + ".lora_A.weight"] = na.to(a1.dtype)
+        pairs += 1
+    skip_keys = lora_keys | {k for k in list(sd) + list(other) if k.endswith((".lora_A.weight", ".lora_B.weight", ".alpha"))}
+    done = set()
+    for k in list(sd):
+        if k.startswith("dwd_") or k in skip_keys or k in done:
+            continue
+        if k.endswith((".weight_scale", ".comfy_quant")):
+            continue
+        if not in_range(k):
+            continue
+        if k not in other or (k.endswith(".weight") and k[:-7] + ".lora_A.weight" in other):
+            skipped += 1
+            continue
+        t1, t2 = dense(sd, k), dense(other, k)
+        if t1.shape != t2.shape:
+            raise ValueError(f"adapter_blend: {k} shapes differ between the adapters {tuple(t1.shape)} vs {tuple(t2.shape)}")
+        layer = k[:-len(".weight")] if k.endswith(".weight") else None
+        was_q = layer is not None and layer + ".comfy_quant" in sd
+        dt = torch.float16 if was_q else sd[k].dtype
+        sd[k] = ((1.0 - mix) * t1 + mix * t2).to(dt)
+        if was_q:
+            sd.pop(layer + ".weight_scale", None); sd.pop(layer + ".comfy_quant", None)
+        done.add(k); full += 1
+    return pairs, full, skipped
+
+
 def scale_pih3_block_loras(adapter_sd, block_strength):
     """block_strength: multiply the adapter's LoRA up-projections (blocks.N.*.lora_B.weight) by the block's factor.
     Scaling lora_B scales that block's LoRA delta; the full 'set' tensors are not touched. Returns the scaled count."""
@@ -996,6 +1098,13 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         return patched
     key_mapping = pack.ADAPTER_KEY_RULES[image_model](unet_config)
     adapter_sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("loras", adapter_file))
+    if opts.get("adapter_blend"):
+        ab = opts["adapter_blend"]
+        other_sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("loras", ab["file"]))
+        n_pairs, n_full, n_skip = blend_pih3_adapters(adapter_sd, other_sd, ab["mix"], set(ab["blocks"]), ab["nonblock"])
+        del other_sd
+        _LOG.info("pi-H3: adapter_blend %s mix=%.3f blocks=%s : %d lora pairs rank-concat, %d full tensors blended, %d skipped",
+                  ab["file"], ab["mix"], ab["blocks"], n_pairs, n_full, n_skip)
     if opts:
         dropped = filter_pih3_adapter_sd(adapter_sd, opts)
         _LOG.info("pi-H3 adapter options %s: LoRA strength %.2f, %d adapter tensors dropped (base weights kept there)",

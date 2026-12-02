@@ -11,7 +11,7 @@ NS = {"contextlib": __import__("contextlib"), "os": os, "re": re, "torch": torch
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
 for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer", "scale_pih3_block_loras",
            "audio_channel_scores", "filter_lora_blocks", "audio_mod_rows", "select_audio_neurons",
-           "mask_pih3_audio_neurons"):
+           "mask_pih3_audio_neurons", "blend_pih3_adapters"):
     s = SRC.index(f"def {fn}"); e = SRC.index("\ndef ", s + 5); exec(SRC[s:e], NS)
 P, F = NS["parse_pih3_adapter_opts"], NS["filter_pih3_adapter_sd"]
 
@@ -252,6 +252,68 @@ class Blend(unittest.TestCase):
         NS["blend_pih3_final_layer"](patched, 0.25, ["video_out"])
         self.assertAlmostEqual(patched.patches["diffusion_model.final_layer.video_out.weight"][0][1][1][0].v, 0.5)
         self.assertIs(patched.patches["diffusion_model.final_layer.adaln_proj.linear.weight"][0][1][1][0], a)
+
+
+@unittest.skipIf(torch is None, "torch not installed")
+class AdapterBlend(unittest.TestCase):
+    def lora(self, root, rank, alpha=None, seed=0):
+        g = torch.Generator().manual_seed(seed)
+        d = {root + ".lora_A.weight": torch.randn(rank, 8, generator=g), root + ".lora_B.weight": torch.randn(6, rank, generator=g)}
+        if alpha is not None:
+            d[root + ".alpha"] = torch.tensor(float(alpha))
+        return d
+
+    def dw(self, d, root):
+        a, b = d[root + ".lora_A.weight"], d[root + ".lora_B.weight"]
+        sc = float(d[root + ".alpha"]) / a.shape[0] if root + ".alpha" in d else 1.0
+        return sc * (b @ a)
+
+    def test_parse(self):
+        ab = P('{"adapter_blend": {"file": "x.safetensors", "mix": 0.3, "blocks": "0-16,30-34"}}')["adapter_blend"]
+        self.assertEqual((ab["file"], ab["mix"], ab["nonblock"]), ("x.safetensors", 0.3, False))
+        self.assertEqual(ab["blocks"], list(range(17)) + list(range(30, 35)))
+        self.assertTrue(P('{"adapter_blend": {"file": "x", "mix": 1}}')["adapter_blend"]["nonblock"])
+        self.assertTrue(P('{"adapter_blend": {"file": "x", "mix": 0.5, "blocks": "3", "nonblock": true}}')["adapter_blend"]["nonblock"])
+        for bad in ('{"adapter_blend": {"mix": 0.5}}', '{"adapter_blend": {"file": "x", "mix": 1.5}}',
+                    '{"adapter_blend": {"file": "x", "mix": 0.5, "blocks": "0-50"}}', '{"adapter_blend": {"file": "x", "oops": 1}}'):
+            with self.assertRaises(ValueError):
+                P(bad)
+
+    def test_lora_rank_concat_is_the_exact_blend(self):
+        B = NS["blend_pih3_adapters"]
+        sd = {**self.lora("blocks.1.mlp.fc1", 3, alpha=6, seed=1), **self.lora("blocks.2.mlp.fc1", 3, seed=2)}
+        other = {**self.lora("blocks.1.mlp.fc1", 5, alpha=2.5, seed=3), **self.lora("blocks.2.mlp.fc1", 5, seed=4)}
+        w1, w2 = self.dw(sd, "blocks.1.mlp.fc1"), self.dw(other, "blocks.1.mlp.fc1")
+        keep2 = self.dw(sd, "blocks.2.mlp.fc1")
+        m = 0.3
+        pairs, full, skipped = B(sd, other, m, {0, 1}, False)
+        self.assertEqual((pairs, full), (1, 0))
+        self.assertNotIn("blocks.1.mlp.fc1.alpha", sd)
+        self.assertEqual(tuple(sd["blocks.1.mlp.fc1.lora_A.weight"].shape), (8, 8))
+        self.assertTrue(torch.allclose(self.dw(sd, "blocks.1.mlp.fc1"), (1 - m) * w1 + m * w2, atol=1e-4))
+        self.assertTrue(torch.allclose(self.dw(sd, "blocks.2.mlp.fc1"), keep2))
+
+    def test_full_tensors_nonblock_and_dwd(self):
+        B = NS["blend_pih3_adapters"]
+        sd = {"blocks.0.adaln_proj.linear.weight": torch.zeros(2, 2), "final_layer.video_out.weight": torch.zeros(2),
+              "dwd_x.weight": torch.zeros(2), "blocks.0.only_here.weight": torch.ones(1)}
+        other = {"blocks.0.adaln_proj.linear.weight": torch.ones(2, 2), "final_layer.video_out.weight": torch.ones(2),
+                 "dwd_x.weight": torch.ones(2)}
+        pairs, full, skipped = B(sd, other, 0.25, {0}, False)
+        self.assertEqual((pairs, full, skipped), (0, 1, 1))
+        self.assertTrue(torch.allclose(sd["blocks.0.adaln_proj.linear.weight"], torch.full((2, 2), 0.25)))
+        self.assertEqual(float(sd["final_layer.video_out.weight"].sum()), 0.0)
+        self.assertEqual(float(sd["dwd_x.weight"].sum()), 0.0)
+        B(sd, other, 0.25, {0}, True)
+        self.assertTrue(torch.allclose(sd["final_layer.video_out.weight"], torch.full((2,), 0.25)))
+        self.assertEqual(float(sd["dwd_x.weight"].sum()), 0.0)
+
+    def test_mix_one_takes_the_other_lora_with_its_scale(self):
+        B = NS["blend_pih3_adapters"]
+        sd = self.lora("blocks.0.mlp.fc2", 2, seed=1); other = self.lora("blocks.0.mlp.fc2", 4, alpha=2, seed=2)
+        w2 = self.dw(other, "blocks.0.mlp.fc2")
+        B(sd, other, 1.0, {0}, False)
+        self.assertTrue(torch.allclose(self.dw(sd, "blocks.0.mlp.fc2"), w2, atol=1e-5))
 
 
 if __name__ == "__main__":
