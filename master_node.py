@@ -462,6 +462,7 @@ class MiniMaxH3MasterExtender:
                 "run_mode": (["clip_by_clip", "full_batch", "prompts_only"], {"default": "clip_by_clip", "tooltip": "clip_by_clip renders 1 clip then pauses for validation; full_batch renders all pending clips; prompts_only imports clips_in, plans and rewrites the prompts, writes them to the panel and the saved metadata, and stops before H3 is loaded (nothing is rendered; cache and last_frame are blocked so a Final Decode after it simply does not run)."}),
                 "pass1_resolution": (
                     ["608x352 (16:9)", "352x608 (9:16)", "512x512 (1:1)", "704x384", "896x576",
+                     "256x128 (audio screen)", "128x64 (audio screen)", "64x32 (audio screen)", "32x32 (audio screen)",
                      "1056x608 (16:9)", "608x1056 (9:16)", "864x480 (16:9)", "480x864 (9:16)",
                      "736x416 (16:9)", "416x736 (9:16)", "1280x720 (16:9)", "720x1280 (9:16)"],
                     {"default": "608x352 (16:9)", "tooltip": "Stage 1 (Pass 1) draft generation resolution. 1280x720 / 720x1280 are for a SINGLE pass (pass2_resolution off), e.g. the pure pi-H3 720p preset; rendered at 1280x736 like pass 2."},
