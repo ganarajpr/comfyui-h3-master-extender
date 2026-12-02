@@ -413,7 +413,7 @@ def parse_pih3_adapter_opts(text):
         ab = o["adapter_blend"]
         if not isinstance(ab, dict) or not str(ab.get("file") or "").strip():
             raise ValueError("pih3_adapter_json: adapter_blend needs an object with a 'file' (the other pi-H3 adapter in the loras folder)")
-        badb = set(ab) - {"file", "mix", "blocks", "nonblock", "modules"}
+        badb = set(ab) - {"file", "mix", "blocks", "nonblock", "modules", "audio_rows", "row_parts"}
         if badb:
             raise ValueError(f"pih3_adapter_json: adapter_blend unknown keys {sorted(badb)}")
         mix = float(ab.get("mix", 0.0))
@@ -434,6 +434,11 @@ def parse_pih3_adapter_opts(text):
                                 "nonblock": bool(ab.get("nonblock")) or idx == set(range(50))}
         if mods:
             out["adapter_blend"]["modules"] = mods   # substrings of the layer name, e.g. ["mlp.fc1", "attn.qkv_proj"]
+        if ab.get("audio_rows"):
+            rp = sorted(set(ab.get("row_parts") or ["shift", "scale", "gate"]))
+            if not set(rp) <= {"shift", "scale", "gate"}:
+                raise ValueError("pih3_adapter_json: adapter_blend.row_parts must be a subset of shift, scale, gate")
+            out["adapter_blend"]["audio_rows"] = rp   # blend ONLY the audio-modality rows of block adaln_proj; nothing else
     if o.get("block_strength"):
         bs = {}
         for rng, fac in dict(o["block_strength"]).items():
@@ -742,7 +747,7 @@ class Pih3ActivationProbe:
         return len(out)
 
 
-def blend_pih3_adapters(sd, other, mix, blocks, nonblock, modules=None):
+def blend_pih3_adapters(sd, other, mix, blocks, nonblock, modules=None, audio_rows=None):
     """adapter_blend: edit `sd` in place so it holds (1-mix)*sd + mix*other for every tensor present in both, restricted to
     transformer blocks in `blocks` (non-block tensors, i.e. final_layer.*, only when `nonblock`). dwd_ head tensors are never touched.
     LoRA pairs (R.lora_A.weight / R.lora_B.weight, optional R.alpha) are blended by rank concatenation, so the result
@@ -773,6 +778,30 @@ def blend_pih3_adapters(sd, other, mix, blocks, nonblock, modules=None):
 
     if mix <= 0.0:
         return 0, 0, 0
+    if audio_rows:
+        # audio-only blend: block adaln_proj.linear weight/bias, audio-modality rows (parts in audio_rows) only.
+        # LoRA layers, video/text rows and everything else keep sd's values.
+        full = skipped = 0
+        for k in list(sd):
+            mm = re.match(r"blocks\.(\d+)\.adaln_proj\.linear\.(weight|bias)$", k)
+            if not mm or int(mm.group(1)) not in blocks:
+                continue
+            if k not in other:
+                skipped += 1
+                continue
+            t1, t2 = dense(sd, k), dense(other, k)
+            if t1.shape != t2.shape:
+                raise ValueError(f"adapter_blend: {k} shapes differ between the adapters")
+            rows = torch.tensor(mod_rows(t1.shape[0], t1.shape[0] // 18, set(audio_rows), MOD_TAGS["audio"]))
+            new = t1.clone()
+            new[rows] = (1.0 - mix) * t1[rows] + mix * t2[rows]
+            layer = k[:-len(".weight")] if k.endswith(".weight") else None
+            was_q = layer is not None and layer + ".comfy_quant" in sd
+            sd[k] = new.to(torch.float16 if was_q else sd[k].dtype)
+            if was_q:
+                sd.pop(layer + ".weight_scale", None); sd.pop(layer + ".comfy_quant", None)
+            full += 1
+        return 0, full, skipped
     pairs = full = skipped = 0
     lora_suffixes = (".lora_A.weight", ".lora_B.weight", ".alpha")
     roots = [k[:-len(".lora_A.weight")] for k in sd if k.endswith(".lora_A.weight")]
@@ -1106,7 +1135,7 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
     if opts.get("adapter_blend"):
         ab = opts["adapter_blend"]
         other_sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("loras", ab["file"]))
-        n_pairs, n_full, n_skip = blend_pih3_adapters(adapter_sd, other_sd, ab["mix"], set(ab["blocks"]), ab["nonblock"], ab.get("modules"))
+        n_pairs, n_full, n_skip = blend_pih3_adapters(adapter_sd, other_sd, ab["mix"], set(ab["blocks"]), ab["nonblock"], ab.get("modules"), ab.get("audio_rows"))
         del other_sd
         _LOG.info("pi-H3: adapter_blend %s mix=%.3f blocks=%s : %d lora pairs rank-concat, %d full tensors blended, %d skipped",
                   ab["file"], ab["mix"], ab["blocks"], n_pairs, n_full, n_skip)
