@@ -3270,8 +3270,13 @@ class MasterEngine:
         # Separate AV latent
         video_p1, audio_p1 = _streams_from_latent(sampled_p1, "samples")
 
-        # 3D Latent Upscaling on video stream
-        video_upscaled = self._run_3d_upscaler(video_p1, w2, h2)
+        # 3D Latent Upscaling on video stream. When pass 1 already rendered at the pass-2 size (e.g. Pika 720p pass 1 +
+        # pi-H3 refine 720p: structure from pass 1, detail from the refine), the latent is used as is - no upscaler.
+        if tuple(int(x) for x in video_p1.shape[-2:]) == (h2 // 16, w2 // 16):
+            _LOG.info(f"Clip {clip_index + 1}: pass 1 is already {w2}x{h2}; skipping the 3D latent upscaler (same-size refine)")
+            video_upscaled = video_p1
+        else:
+            video_upscaled = self._run_3d_upscaler(video_p1, w2, h2)
 
         actual_hw = tuple(int(x) for x in video_upscaled.shape[-2:])
         if actual_hw != (h2 // 16, w2 // 16):

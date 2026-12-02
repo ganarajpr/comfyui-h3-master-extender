@@ -465,7 +465,7 @@ class MiniMaxH3MasterExtender:
                      "256x128 (audio screen)", "128x64 (audio screen)", "64x32 (audio screen)", "32x32 (audio screen)",
                      "1056x608 (16:9)", "608x1056 (9:16)", "864x480 (16:9)", "480x864 (9:16)",
                      "736x416 (16:9)", "416x736 (9:16)", "1280x720 (16:9)", "720x1280 (9:16)"],
-                    {"default": "608x352 (16:9)", "tooltip": "Stage 1 (Pass 1) draft generation resolution. 1280x720 / 720x1280 are for a SINGLE pass (pass2_resolution off), e.g. the pure pi-H3 720p preset; rendered at 1280x736 like pass 2."},
+                    {"default": "608x352 (16:9)", "tooltip": "Stage 1 (Pass 1) draft generation resolution. 1280x720 / 720x1280: a SINGLE pass (pass2_resolution off), e.g. the pure pi-H3 720p preset, OR a same-size refine (pass2_resolution 1280x720): pass 2 then refines pass 1's latent directly, no upscaler. Rendered at 1280x736 like pass 2."},
                 ),
                 "pass2_resolution": (
                     ["1056x608 (16:9)", "608x1056 (9:16)",

@@ -121,6 +121,21 @@ export const MASTER_PRESETS = [
         },
     },
     {
+        id: "pika720_pih3_refine_4_same",
+        label: "Pika 720p + pi-H3 refine 4-step · no upscale + Sol",
+        hint: "Structure from Pika, detail from pi-H3, no upscaling anywhere (founder 2026-12-02). Pass 1 = Pika straight at 1280x720; pass 2 = the LAST step of the pi-H3 4-step DWD grid (sigma 0.6957 -> 0) on the SAME 720p latent: the 3D latent upscaler is skipped because the sizes match. Frames from the DWD head. Raise pih3_refine_tail to 2 (sigma 0.8993) for more pi-H3 detail at more risk to faces/edges. Base for the refine = pih3_base_file (prism17 hybrid pinned).",
+        values: {
+            ...PIKA_PASS1,
+            pass1_resolution: "1280x720 (16:9)",
+            pass2_resolution: "1280x720",
+            pass2_engine: PIH3_REFINE,
+            pih3_refine_steps: 4,
+            pih3_refine_tail: 1,
+            pih3_base_file: "minimax_h3_hyb25_prism17_int8.safetensors",
+            ...SOL,
+        },
+    },
+    {
         id: "pih3_full_2",
         label: "pi-H3 2-step · both passes + Sol",
         hint: "pi-H3 2-step DWD adapter on the FL2VA base for pass 1 (608x352) AND the pi-H3 refine for pass 2 (the last step of the same grid, 1280x720); the DWD head outputs the frames, no video VAE decode; piFlow's sol-attn. Demon huntress standard test (2 x 15 s): 145 s vs 164 s for Standard.",
