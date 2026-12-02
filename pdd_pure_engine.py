@@ -319,6 +319,25 @@ def pih3_tail_sigmas(grid, tail):
     return grid[-(int(tail) + 1):]
 
 
+def pih3_raw_ts(steps):
+    """The pi-Flow grid's raw times (the scheduler's own linspace, before the model's time shift), one per step."""
+    min_raw_t, max_raw_t, final_scale = PIH3_SCHEDULE[check_pih3_steps(steps)]
+    steps = int(steps)
+    return torch.linspace(max_raw_t, (max_raw_t - min_raw_t) * final_scale / (steps - 1 + final_scale) + min_raw_t,
+                          steps).tolist()
+
+
+def handover_pika_sigmas(model_sampling, handover_sigma, handover_raw_t, n):
+    """Pika's schedule for the mid-run hand-over: `n` steps from sigma 1.0 that end EXACTLY at `handover_sigma`. The steps are
+    evenly spaced in the model's raw time (1.0 -> handover_raw_t, the time the pi-Flow grid point handover_sigma comes from) and
+    mapped through the model's own time shift, as the pi-Flow scheduler maps its grid; the last point is set to `handover_sigma`."""
+    n = int(n)
+    ts = [1.0 + (float(handover_raw_t) - 1.0) * k / n for k in range(n + 1)]
+    sigmas = [float(model_sampling.percent_to_sigma(1.0 - t)) for t in ts]
+    sigmas[-1] = float(handover_sigma)
+    return sigmas
+
+
 def pih3_adapter_file(steps):
     return PIH3_ADAPTER_FILES[check_pih3_steps(steps)]
 
@@ -1583,6 +1602,8 @@ class MasterEngine:
         self.pih3_adapter_opts = parse_pih3_adapter_opts(pih3_adapter_json)
         self.pih3_probe_cfg = self.pih3_adapter_opts.pop("activation_probe", None)
         self.pih3_raw_context = bool(self.pih3_adapter_opts.pop("raw_context", False))
+        self.handover_steps = 0
+        self.handover_sigma = None
         self.pih3_probe = None
         self.pih3_adapter_key = json.dumps(self.pih3_adapter_opts, sort_keys=True) if self.pih3_adapter_opts else ""
         self.pih3_refine_model = None
@@ -2105,6 +2126,22 @@ class MasterEngine:
                                  torch.tensor(div_seg, dtype=torch.float32), seed)
         return self._sample_euler(turbo_model, positive, mid, torch.tensor(turbo_seg, dtype=torch.float32), seed,
                                   add_noise=False)
+
+    def configure_handover(self, steps=0, pass2_enabled=True):
+        """Opt-in mid-run hand-over: Pika (Turbo LoRA) runs `steps` steps from sigma 1.0 to the first sigma of the pi-H3 refine's
+        tail, stops there without decoding or cleaning, and the pi-H3 refine continues from that noisy joint latent with no
+        re-noising and no upscaler. 0 = off (nothing changes). Needs plain Turbo LoRA pass 1, the pi-H3 refine as pass 2."""
+        self.handover_steps = 0
+        steps = int(steps or 0)
+        if steps <= 0:
+            return
+        plain_turbo = (self.accel_mode.lower().startswith("turbo") and not self.handoff_mode and not self.cfg_mode
+                       and not self.cfg_handoff_mode)
+        if not (plain_turbo and self.pih3_refine and pass2_enabled):
+            _LOG.warning("handover_pass1_steps=%d ignored: it needs Turbo LoRA pass 1 (%s here) with the pi-H3 refine as pass 2", steps,
+                         self.accel_mode)
+            return
+        self.handover_steps = steps
 
     def configure_pass1_steps(self, steps=0):
         """Opt-in: stop HyperFlow's pass 1 after `steps` of its 8 steps and hand the model's clean x0 estimate to the
@@ -2719,6 +2756,24 @@ class MasterEngine:
             _LOG.exception("x0 debug dump: setup failed, rendering without it")
             return None
 
+    def _handover_sigmas(self, pika_model, clip_index):
+        """Pika's pass-1 sigmas in handover mode (see handover_pika_sigmas), and the sigma pi-H3 takes over at."""
+        scheduler_cls = nodes.NODE_CLASS_MAPPINGS.get("pi-Flow Scheduler")
+        if scheduler_cls is None:
+            raise pih3_missing_pack_error()
+        steps, tail, n = self.pih3_refine_steps, self.pih3_refine_tail, self.handover_steps
+        grid = pih3_sigmas(scheduler_cls, pika_model, steps)
+        handover_sigma = float(pih3_tail_sigmas(grid, tail)[0])
+        raw_t = pih3_raw_ts(steps)[steps - tail]
+        ms = pika_model.get_model_object("model_sampling")
+        sigmas = handover_pika_sigmas(ms, handover_sigma, raw_t, n)
+        self.handover_sigma = handover_sigma
+        _LOG.info("Clip %d: handover: Pika %d steps sigma 1.0 -> %.4f, pi-H3 last %d steps %.4f -> 0 "
+                  "(model shift %s / audio %s, Pika sigmas %s, pi-H3 grid %s)", clip_index + 1, n, handover_sigma, tail,
+                  handover_sigma, getattr(ms, "shift", None), getattr(ms, "audio_shift", None),
+                  [round(x, 4) for x in sigmas], [round(float(x), 4) for x in grid])
+        return torch.tensor(sigmas, dtype=torch.float32)
+
     def _sample_handoff(self, pika_model, pika_sigmas, positive, latent, seed):
         """Pass 1 as an expert hand-off: Pika samples steps 1..k of its schedule (composition, pose, anatomy), then Flash
         finishes from the noise level Pika stopped at (materials, texture). Flash gets no new noise (_sample_euler add_noise)."""
@@ -3134,6 +3189,10 @@ class MasterEngine:
         if not cached and clip_index > 0 and previous_draft is not None:
             if self.pih3_mode and not pass2_enabled and not self.pih3_raw_context:
                 previous_draft = self._pih3_clean_context(previous_draft, clip_index)
+            elif self.handover_steps > 0 and not self.pih3_raw_context and previous_latent is not None:
+                # The stored draft is a noisy half-denoised latent: the previous clip's finished latent (its DWD pixels
+                # re-encoded) is the only clean context there is, at the same size.
+                previous_draft = self._pih3_clean_context(previous_latent, clip_index)
             _LOG.info(f"Clip {clip_index + 1}: Applying Pass 1 motion context ({context_length}f video)")
             pos_p1, trim_p1, _, _, _ = self.motion_ram.apply(
                 pos_p1,
@@ -3177,10 +3236,13 @@ class MasterEngine:
             pos_p2 = self._bridge(_safe_get_output(out_p2, 0, "positive"), "pass 2")
             latent_p2 = _safe_get_output(out_p2, 1, "latent")
             if clip_index > 0 and previous_latent is not None:
+                context_p2 = previous_latent
+                if self.pih3_refine and not self.pih3_raw_context:
+                    context_p2 = self._pih3_clean_context(previous_latent, clip_index)
                 pos_p2, trim_p2, _, _, _ = self.motion_ram.apply(
                     pos_p2,
                     latent_p2,
-                    previous_latent,
+                    context_p2,
                     str(context_length),
                     int(audio_context_length),
                 )
@@ -3214,6 +3276,8 @@ class MasterEngine:
                 _LOG.info("Clip %d: dual sampling early stop, pass 1 runs grid[:%d] (%d steps): %s",
                           clip_index + 1, len(sigmas_p1), len(sigmas_p1) - 1,
                           [round(float(x), 4) for x in sigmas_p1])
+            if self.handover_steps > 0 and pass2_enabled:
+                sigmas_p1 = self._handover_sigmas(model, clip_index)
             with self._time_gate_scope(model, clip_index, trim_p1), self._pih3_probe_scope(model):
                 if self.handoff_mode:
                     sampled_p1 = self._sample_handoff(model, sigmas_p1, pos_p1, latent_p1, seed)
@@ -3255,7 +3319,9 @@ class MasterEngine:
             self.last_draft = None if cached else sampled_p1
             return sampled_p1, None
 
-        if getattr(self, "chain_memory_pick", False):
+        if getattr(self, "chain_memory_pick", False) and self.handover_steps > 0:
+            _LOG.warning("Clip %d: chain memory picture skipped in handover mode (the pass-1 latent is still noisy)", clip_index + 1)
+        elif getattr(self, "chain_memory_pick", False):
             self.memory_pick = self._start_memory_pick(sampled_p1, self.last_trim_frames, clip_index)
 
         # =====================================================================
@@ -3272,6 +3338,8 @@ class MasterEngine:
 
         # 3D Latent Upscaling on video stream. When pass 1 already rendered at the pass-2 size (e.g. Pika 720p pass 1 +
         # pi-H3 refine 720p: structure from pass 1, detail from the refine), the latent is used as is - no upscaler.
+        if self.handover_steps > 0 and tuple(int(x) for x in video_p1.shape[-2:]) != (h2 // 16, w2 // 16):
+            raise ValueError(f"handover needs pass 1 at the pass-2 size ({w2}x{h2}); the 3D upscaler cannot run on a noisy latent")
         if tuple(int(x) for x in video_p1.shape[-2:]) == (h2 // 16, w2 // 16):
             _LOG.info(f"Clip {clip_index + 1}: pass 1 is already {w2}x{h2}; skipping the 3D latent upscaler (same-size refine)")
             video_upscaled = video_p1
@@ -3309,6 +3377,13 @@ class MasterEngine:
         # Sample Pass 2 (High-Res Refine): whole clip, or overlapping temporal
         # windows when the clip is longer than pass2_chunk_frames.
         pass2_started = time.time()
+        handover = self.handover_steps > 0
+        if handover:
+            if abs(float(sigmas_p2[0]) - float(self.handover_sigma)) > 1e-5:
+                _LOG.warning("Clip %d: handover: pass-1 stopped at sigma %.6f but the refine grid starts at %.6f",
+                             clip_index + 1, float(self.handover_sigma), float(sigmas_p2[0]))
+            if self._pass2_chunking_active(frame_count, w2, h2):
+                raise ValueError("handover cannot run with windowed pass 2 (the noisy latent is handed over whole)")
         if self._pass2_chunking_active(frame_count, w2, h2):
             final_sampled = self._sample_pass2_chunked(
                 model=model_p2,
@@ -3324,6 +3399,7 @@ class MasterEngine:
                 latent_image=rejoined_latent,
                 sigmas=sigmas_p2,
                 seed=seed,
+                add_noise=not handover,
             )
         _LOG.info("Clip %d: pass 2 sampling %.1f s", clip_index + 1, time.time() - pass2_started)
         if self.pih3_refine:
