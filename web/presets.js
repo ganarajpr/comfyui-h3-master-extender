@@ -3,7 +3,8 @@
 const PIKA = "h3\\pika_h3_flex_ref2va_comfy_bf16.safetensors";
 const DMAD = "h3\\minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors";
 
-const REDIVERSE = "h3\\rediverse_pika_h3_flex_ft_comfyui.safetensors";
+// ReDiverse (first-step diversity LoRA) is OPT-IN (founder 2026-12-03): no preset sets it, so diversity_lora keeps whatever
+// the user chose (default "none"). Pick h3\\rediverse_pika_h3_flex_ft_comfyui.safetensors in diversity_lora to turn it on.
 
 const PIH3_REFINE = "pi-H3 refine (DWD, no VAE decode)";
 // sol-attn on both passes, tuned on CHOODI c35 (founder 2026-11-30): tau 1.3 and no dense blocks saved 4.8 s per clip
@@ -14,9 +15,6 @@ const PIKA_PASS1 = {
     accel_mode: "Turbo LoRA",
     turbo_lora: PIKA,
     turbo_lora_strength: 1,
-    diversity_lora: REDIVERSE,
-    diversity_lora_strength: 1,
-    diversity_steps: 1,
     pdd_nfe: "6",
     turbo_sampler: "euler",
     turbo_scheduler: "simple",
@@ -47,9 +45,6 @@ export const MASTER_PRESETS = [
             accel_mode: "Turbo LoRA",
             turbo_lora: PIKA,
             turbo_lora_strength: 1,
-            diversity_lora: REDIVERSE,
-            diversity_lora_strength: 1,
-            diversity_steps: 1,
             pdd_nfe: "6",
             turbo_sampler: "euler",
             turbo_scheduler: "simple",
@@ -72,9 +67,6 @@ export const MASTER_PRESETS = [
             accel_mode: "Turbo LoRA",
             turbo_lora: PIKA,
             turbo_lora_strength: 1,
-            diversity_lora: REDIVERSE,
-            diversity_lora_strength: 1,
-            diversity_steps: 1,
             pdd_nfe: "6",
             turbo_sampler: "euler",
             turbo_scheduler: "simple",
