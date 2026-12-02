@@ -136,6 +136,22 @@ export const MASTER_PRESETS = [
         },
     },
     {
+        id: "pika2_pih3_2_handover_720",
+        label: "Pika 2 + pi-H3 2 \u00b7 handover 720p + Sol",
+        hint: "Mid-run handover (founder 2026-12-03): Pika runs only its first 2 steps (sigma 1.0 -> 0.8993), is NOT decoded or cleaned, and its noisy video+audio latent goes straight into the pi-H3 4-step adapter, which runs the last 2 steps of its grid (0.8993 -> 0.6957 -> 0) from exactly that noise level. No re-noising, no upscaler, 1280x720 throughout; frames from the DWD head. Structure (layout, motion, action) from Pika, detail from pi-H3.",
+        values: {
+            ...PIKA_PASS1,
+            pass1_resolution: "1280x720 (16:9)",
+            pass2_resolution: "1280x720",
+            pass2_engine: PIH3_REFINE,
+            pih3_refine_steps: 4,
+            pih3_refine_tail: 2,
+            handover_pass1_steps: 2,
+            pih3_base_file: "minimax_h3_hyb25_prism17_int8.safetensors",
+            ...SOL,
+        },
+    },
+    {
         id: "pih3_full_2",
         label: "pi-H3 2-step · both passes + Sol",
         hint: "pi-H3 2-step DWD adapter on the FL2VA base for pass 1 (608x352) AND the pi-H3 refine for pass 2 (the last step of the same grid, 1280x720); the DWD head outputs the frames, no video VAE decode; piFlow's sol-attn. Demon huntress standard test (2 x 15 s): 145 s vs 164 s for Standard.",

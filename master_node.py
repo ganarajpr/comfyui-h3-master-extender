@@ -615,6 +615,7 @@ class MiniMaxH3MasterExtender:
                 "diversity_steps": ("INT", {"default": 1, "min": 1, "max": 7, "step": 1, "tooltip": "How many of the first pass-1 steps run with the diversity LoRA on top of the turbo LoRA (clamped to the turbo step count - 1). 1 is the author's recipe: sigma 1.0 -> 0.973 of the 6-step Pika grid."}),
                 # --- Clip caching (appended after diversity_steps, before the time_gate_json socket) ---
                 "cache_clips": ("BOOLEAN", {"default": False, "label_on": "Cache clips: ON", "label_off": "Cache clips: OFF", "tooltip": "Cache clips: keep rendered clips on disk (output/MasterExtender_cache) and reuse them on the next run when the inputs match (validated clips, re-rolls, BUST). OFF (default): nothing is reused or kept across runs; the run chains through a scratch folder that is wiped at the start of every run. Read once when the run starts; set it before queueing."}),
+                "handover_pass1_steps": ("INT", {"default": 0, "min": 0, "max": 8, "step": 1, "tooltip": "Mid-run handover (Turbo LoRA pass 1 + pi-H3 refine only). 0 = off. N = pass 1 (Pika) runs N steps from sigma 1.0 and stops at the first sigma of pih3_refine_tail's grid (tail 2 of the 4-step grid -> 0.8993, tail 1 -> 0.6957) WITHOUT decoding or cleaning; the pi-H3 refine continues from that still-noisy video+audio latent for the last pih3_refine_tail steps (no re-noising). Pass 1 must be at the pass-2 size (no upscaler). Structure from Pika, detail from pi-H3. Clips chain from the previous clip's DWD pixels re-encoded by the VAE (never the noisy latent). Part of the pass-1 cache key when on."}),
                 "time_gate_json": ("STRING", {"default": "", "forceInput": True, "tooltip": "Per-frame time-gated LoRA on pass 1 only. Empty = off. {\"lora\": \"h3\\\\action\\\\X.safetensors\", \"other_tokens\": 1.0, \"clips\": {\"0\": [[start_s, end_s, strength], ...]}}: clip index (0-based, clips_json order), spans in that clip's own seconds (0 = first new frame), strength per span. Clips not listed render without the LoRA. other_tokens = the LoRA scale on text and reference tokens; motion-context tokens get 0."}),
                 # --- Clips from the H3 Shot Writer (appended last; a socket, so it adds no widget value) ---
                 "pih3_adapter_json": ("STRING", {"default": "", "forceInput": True, "tooltip": "pi-H3 adapter experiments (socket, empty = the adapter as shipped). JSON: strength (scales the adapter's LoRA tensors), blocks (\"0-24\" / \"0-9,40-49\": only these transformer blocks get adapter weights, the rest keep the base model's), keep_base_audio_out (keep the base model's audio output layer), keep_base_final_layer, final_layer_mix (0-1: 1 = the adapter's final_layer as shipped, 0 = the base's, between = blend; audio_out excluded), final_layer_mix_parts (subset of adaln_proj, norm, video_out; default all), pre_loras ([[lora, strength], ...] merged into the base before the adapter), block_strength ({'0-24': 0.8}: factor on the adapter LoRA in those blocks), audio_channel_mix ({'k': 256, 'mix': 0}: on the k final-layer channels that feed audio most and video least, blend the adapter's adaln shift/scale toward the base), audio_mod_mix ({'blocks': '0-49', 'mix': 0, 'parts': ['shift','scale','gate']}: blend the adapter's AUDIO-modality block adaln rows toward the base), activation_probe ({'out': 'map.json'}: record per-block mean MLP activations on audio vs video tokens to ComfyUI/output/activation_probe/, pi-H3 pass 1 only, feed-forward chunking off), audio_neuron_mask ({'map': 'map.json', 'top': 0.05, 'ratio_min': 4, 'blocks': '17-49', 'factor': 0}: scale the adapter's LoRA on the audio-dominant MLP neurons of that probe map). Applies to the pi-H3 pass 1 and the pi-H3 refine."}),
@@ -1132,6 +1133,7 @@ class MiniMaxH3MasterExtender:
         dual_split = _legacy_int(kwargs.get("dual_split_step"), 2)
         engine.configure_dual_sampling(dual_requested, dual_split, bool(kwargs.get("pass1_early_stop", False)))
         engine.configure_pass1_steps(_legacy_int(kwargs.get("pass1_steps"), 0) if pass2_enabled else 0)
+        engine.configure_handover(_legacy_int(kwargs.get("handover_pass1_steps"), 0), pass2_enabled)
         engine.configure_pass2_extras(
             kwargs.get("pass2_scheduler", "same as pass 1"),
             kwargs.get("pass2_audio", "pass 2 (refined)"),
@@ -1229,6 +1231,9 @@ class MiniMaxH3MasterExtender:
         p1_settings = with_dual_p1_settings(
             p1_settings, dual_active and pass2_enabled, dual_split, bool(kwargs.get("pass1_early_stop", False)))
         p1_settings = with_pass1_steps_p1_settings(p1_settings, engine.pass1_steps)
+        if engine.handover_steps > 0:
+            # A handover pass-1 latent is still noisy: it must never match a clean pass-1 cache entry (or a different split).
+            p1_settings["handover"] = [engine.handover_steps, refine_steps, refine_tail, pih3_base]
 
         def clip_p1_settings(index):
             if chain_memory_on and index > 0:

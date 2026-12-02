@@ -1072,6 +1072,11 @@
   "min": 1,
   "max": 4
  },
+ "handover_pass1_steps": {
+  "type": "INT",
+  "min": 0,
+  "max": 8
+ },
  "diversity_lora": {
   "options": [
    "none",
