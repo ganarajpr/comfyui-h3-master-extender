@@ -413,7 +413,7 @@ def parse_pih3_adapter_opts(text):
         ab = o["adapter_blend"]
         if not isinstance(ab, dict) or not str(ab.get("file") or "").strip():
             raise ValueError("pih3_adapter_json: adapter_blend needs an object with a 'file' (the other pi-H3 adapter in the loras folder)")
-        badb = set(ab) - {"file", "mix", "blocks", "nonblock", "modules", "audio_rows", "row_parts"}
+        badb = set(ab) - {"file", "mix", "blocks", "nonblock", "modules", "audio_rows", "row_parts", "neurons"}
         if badb:
             raise ValueError(f"pih3_adapter_json: adapter_blend unknown keys {sorted(badb)}")
         mix = float(ab.get("mix", 0.0))
@@ -434,6 +434,12 @@ def parse_pih3_adapter_opts(text):
                                 "nonblock": bool(ab.get("nonblock")) or idx == set(range(50))}
         if mods:
             out["adapter_blend"]["modules"] = mods   # substrings of the layer name, e.g. ["mlp.fc1", "attn.qkv_proj"]
+        if ab.get("neurons"):
+            nn = dict(ab["neurons"])
+            if not nn.get("map"):
+                raise ValueError("pih3_adapter_json: adapter_blend.neurons.map (an activation_probe file name) is required")
+            out["adapter_blend"]["neurons"] = {"map": str(nn["map"]), "top": float(nn.get("top", 0.05)),
+                                               "ratio_min": float(nn.get("ratio_min", 4.0))}
         if ab.get("audio_rows"):
             rp = sorted(set(ab.get("row_parts") or ["shift", "scale", "gate"]))
             if not set(rp) <= {"shift", "scale", "gate"}:
@@ -747,7 +753,15 @@ class Pih3ActivationProbe:
         return len(out)
 
 
-def blend_pih3_adapters(sd, other, mix, blocks, nonblock, modules=None, audio_rows=None):
+def _load_blend_neurons(nn):
+    if not nn:
+        return None
+    import folder_paths
+    with open(os.path.join(folder_paths.get_output_directory(), "activation_probe", nn["map"])) as fh:
+        return json.load(fh), nn["top"], nn["ratio_min"]
+
+
+def blend_pih3_adapters(sd, other, mix, blocks, nonblock, modules=None, audio_rows=None, neurons=None):
     """adapter_blend: edit `sd` in place so it holds (1-mix)*sd + mix*other for every tensor present in both, restricted to
     transformer blocks in `blocks` (non-block tensors, i.e. final_layer.*, only when `nonblock`). dwd_ head tensors are never touched.
     LoRA pairs (R.lora_A.weight / R.lora_B.weight, optional R.alpha) are blended by rank concatenation, so the result
@@ -778,6 +792,44 @@ def blend_pih3_adapters(sd, other, mix, blocks, nonblock, modules=None, audio_ro
 
     if mix <= 0.0:
         return 0, 0, 0
+    if neurons is not None:
+        # neuron-level blend: per block, only the audio-dominant MLP neurons (probe map) take the other adapter's LoRA delta.
+        # fc1 (swiglu): neuron j = output rows j and j+ffn; fc2: input column j. Rank concat keeps it exact:
+        # delta = sum_i B_i diag(w_i) A_i style masks, with w = mix on selected neurons, 0 elsewhere for `other`.
+        probe_map, top, ratio_min = neurons
+        n_sel = {}
+        for n in sorted(blocks):
+            pm = probe_map["blocks"].get(str(n))
+            if pm is None:
+                continue
+            idx = select_audio_neurons(pm["audio_mean"], pm["video_mean"], top, ratio_min)
+            if not idx:
+                continue
+            for lay in ("mlp.fc1", "mlp.fc2"):
+                r = f"blocks.{n}.{lay}"
+                if not all(r + x in sd and r + x in other for x in (".lora_A.weight", ".lora_B.weight")):
+                    continue
+                a1, b1, a2, b2 = sd[r + ".lora_A.weight"], sd[r + ".lora_B.weight"], other[r + ".lora_A.weight"], other[r + ".lora_B.weight"]
+                s1, s2 = scale_of(sd, r, a1.shape[0]), scale_of(other, r, a2.shape[0])
+                ffn = len(pm["audio_mean"])
+                t = torch.tensor(idx, dtype=torch.long)
+                if lay == "mlp.fc1":
+                    if b1.shape[0] != 2 * ffn:
+                        raise ValueError(f"adapter_blend.neurons: {r} has {b1.shape[0]} rows, map has {ffn} neurons")
+                    w = torch.zeros(b1.shape[0]); w[t] = mix; w[t + ffn] = mix
+                    nb = torch.cat([b1.float() * s1 * (1 - w)[:, None], b2.float() * s2 * w[:, None]], dim=1)
+                    na = torch.cat([a1.float(), a2.float()], dim=0)
+                else:
+                    if a1.shape[1] != ffn:
+                        raise ValueError(f"adapter_blend.neurons: {r} has {a1.shape[1]} inputs, map has {ffn} neurons")
+                    w = torch.zeros(a1.shape[1]); w[t] = mix
+                    na = torch.cat([a1.float() * (1 - w)[None, :], a2.float() * w[None, :]], dim=0)
+                    nb = torch.cat([b1.float() * s1, b2.float() * s2], dim=1)
+                sd.pop(r + ".alpha", None)
+                sd[r + ".lora_B.weight"] = nb.to(b1.dtype); sd[r + ".lora_A.weight"] = na.to(a1.dtype)
+            n_sel[n] = len(idx)
+        _LOG.info("pi-H3: adapter_blend neurons: audio-dominant neurons per block %s", n_sel)
+        return len(n_sel), 0, 0
     if audio_rows:
         # audio-only blend: block adaln_proj.linear weight/bias, audio-modality rows (parts in audio_rows) only.
         # LoRA layers, video/text rows and everything else keep sd's values.
@@ -1135,7 +1187,8 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
     if opts.get("adapter_blend"):
         ab = opts["adapter_blend"]
         other_sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("loras", ab["file"]))
-        n_pairs, n_full, n_skip = blend_pih3_adapters(adapter_sd, other_sd, ab["mix"], set(ab["blocks"]), ab["nonblock"], ab.get("modules"), ab.get("audio_rows"))
+        n_pairs, n_full, n_skip = blend_pih3_adapters(adapter_sd, other_sd, ab["mix"], set(ab["blocks"]), ab["nonblock"], ab.get("modules"), ab.get("audio_rows"),
+                                                        _load_blend_neurons(ab.get("neurons")))
         del other_sd
         _LOG.info("pi-H3: adapter_blend %s mix=%.3f blocks=%s : %d lora pairs rank-concat, %d full tensors blended, %d skipped",
                   ab["file"], ab["mix"], ab["blocks"], n_pairs, n_full, n_skip)
