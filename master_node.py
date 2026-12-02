@@ -1133,7 +1133,14 @@ class MiniMaxH3MasterExtender:
         dual_split = _legacy_int(kwargs.get("dual_split_step"), 2)
         engine.configure_dual_sampling(dual_requested, dual_split, bool(kwargs.get("pass1_early_stop", False)))
         engine.configure_pass1_steps(_legacy_int(kwargs.get("pass1_steps"), 0) if pass2_enabled else 0)
-        engine.configure_handover(_legacy_int(kwargs.get("handover_pass1_steps"), 0), pass2_enabled)
+        _ho = _legacy_int(kwargs.get("handover_pass1_steps"), 0)
+        if _ho > 0 and (w1, h1) != (w2, h2):
+            # A handover hands a NOISY latent to pass 2, so both passes must be the same size (no upscaler on noise).
+            # A preset/workflow that left handover_pass1_steps on with a smaller pass 1 runs normally instead of failing.
+            _LOG.warning(f"handover_pass1_steps={_ho} ignored: pass 1 {w1}x{h1} differs from pass 2 {w2}x{h2} "
+                         "(a handover needs both at the same size); running pass 1 + pass 2 normally")
+            _ho = 0
+        engine.configure_handover(_ho, pass2_enabled)
         engine.configure_pass2_extras(
             kwargs.get("pass2_scheduler", "same as pass 1"),
             kwargs.get("pass2_audio", "pass 2 (refined)"),
