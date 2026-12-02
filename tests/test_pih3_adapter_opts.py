@@ -197,6 +197,12 @@ class Opts(unittest.TestCase):
         dm.blocks[0].mlp.fc1(torch.randn(4, 3))   # fc1 called with no preceding mod_segments (chunked/other caller)
         self.assertTrue(probe.disabled); probe.remove()
 
+    def test_mod_edits_parse(self):
+        o = P('{"mod_edits": [{"modality": "text", "blocks": "0-19", "parts": ["scale"], "gain": 1.3}]}')["mod_edits"]
+        self.assertEqual(o, [{"modality": "text", "blocks": "0-19", "parts": ["scale"], "mix": 1.0, "gain": 1.3}])
+        with self.assertRaises(ValueError):
+            P('{"mod_edits": [{"modality": "music"}]}')
+
     def test_audio_neuron_full_parse(self):
         o = P('{"audio_neuron_full": {"map": "m.json", "top": 0.05, "blocks": "46-49", "mix": -0.3}}')["audio_neuron_full"]
         self.assertEqual(o, {"map": "m.json", "top": 0.05, "ratio_min": 4.0, "blocks": "46-49", "mix": -0.3})

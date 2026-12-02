@@ -366,7 +366,7 @@ def parse_pih3_adapter_opts(text):
         raise ValueError("pih3_adapter_json must be a JSON object")
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
                     "final_layer_mix_parts", "pre_loras", "block_strength",
-                    "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe",
+                    "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
                     "audio_neuron_full"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
@@ -457,6 +457,21 @@ def parse_pih3_adapter_opts(text):
             raise ValueError("pih3_adapter_json: audio_mod_mix.parts must be a subset of shift, scale, gate")
         out["audio_mod_mix"] = {"blocks": str(amm.get("blocks", "0-49")), "mix": min(1.0, max(-1.0, float(amm.get("mix", 0.0)))),   # < 0 extrapolates past the base
                                 "parts": parts}
+    if o.get("mod_edits") is not None:
+        eds = o["mod_edits"] if isinstance(o["mod_edits"], list) else [o["mod_edits"]]
+        outl = []
+        for ed in eds:
+            ed = dict(ed)
+            modality = str(ed.get("modality", "text"))
+            if modality not in MOD_TAGS:
+                raise ValueError("pih3_adapter_json: mod_edits.modality must be one of video, text, audio")
+            parts = sorted(set(ed.get("parts", ["shift", "scale", "gate"])))
+            if set(parts) - {"shift", "scale", "gate"}:
+                raise ValueError("pih3_adapter_json: mod_edits.parts must be a subset of shift, scale, gate")
+            outl.append({"modality": modality, "blocks": str(ed.get("blocks", "0-49")), "parts": parts,
+                         "mix": min(1.0, max(-1.0, float(ed.get("mix", 1.0)))),   # 1 = adapter, 0 = base, < 0 past the base
+                         "gain": max(0.0, min(4.0, float(ed.get("gain", 1.0))))})  # multiplies the selected rows after the blend
+        out["mod_edits"] = outl
     return out
 
 
@@ -818,6 +833,55 @@ def audio_mod_rows(n_out, hidden, parts, modalities=3, expand=6):
     return rows
 
 
+MOD_TAGS = {"video": 0, "text": 1, "audio": 2}   # comfy/ldm/minimax/model.py SEG_TAG
+
+
+def mod_rows(n_out, hidden, parts, tag, modalities=3, expand=6):
+    """Output rows of a block adaln_proj.linear that modulate tokens of modality `tag` (0 video, 1 text, 2 audio)."""
+    assert n_out == modalities * expand * hidden, (n_out, hidden)
+    base = tag * expand * hidden
+    rows = []
+    for e, kind in enumerate(BLOCK_MOD_ORDER):
+        if kind in parts:
+            rows.extend(range(base + e * hidden, base + (e + 1) * hidden))
+    return rows
+
+
+def edit_pih3_modality(patched, modality, blocks, parts, mix, gain):
+    """mod_edits: in the given blocks, for ONE modality's adaln rows (video / text / audio; shift/scale/gate parts):
+    rows = gain * (mix*adapter + (1-mix)*base). Example: {"modality": "text", "blocks": "0-19", "parts": ["scale"],
+    "gain": 1.3} makes text tokens' modulation 30% stronger in the early (text-grounding) blocks. Pure weight edit."""
+    import comfy.utils, torch
+    sel = set()
+    for part in str(blocks).split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = (int(x) for x in part.split("-")); sel.update(range(lo, hi + 1))
+        elif part:
+            sel.add(int(part))
+    dm = patched.model.diffusion_model; n = 0
+    hidden = comfy.utils.get_attr(dm, "final_layer.audio_out.weight").shape[1]
+    for key, plist in patched.patches.items():
+        m = re.match(r"diffusion_model\.blocks\.(\d+)\.adaln_proj\.linear\.(weight|bias)$", key) if isinstance(key, str) else None
+        if not m or int(m.group(1)) not in sel:
+            continue
+        for i, entry in enumerate(plist):
+            p = entry[1]
+            if not (isinstance(p, tuple) and len(p) == 2 and p[0] == "set"):
+                continue
+            ad = p[1][0]; base = comfy.utils.get_attr(dm, key[len("diffusion_model."):])
+            if hasattr(base, "dequantize"): base = base.dequantize()
+            rows = torch.tensor(mod_rows(ad.shape[0], hidden, parts, MOD_TAGS[modality]), device=ad.device)
+            new = ad.float().clone()
+            new[rows] = gain * (mix * ad.float()[rows] + (1 - mix) * base.float().to(ad.device)[rows])
+            plist[i] = (entry[0], ("set", (new.to(ad.dtype),))) + tuple(entry[2:])
+            n += 1
+    if n == 0:
+        _LOG.warning("pi-H3: mod_edits %s blocks %s touched NO adaln tensors (no 'set' patches there)", modality, blocks)
+    _LOG.info("pi-H3: mod_edits %s blocks %s parts=%s mix=%.2f gain=%.2f on %d block adaln tensors", modality, blocks, list(parts), mix, gain, n)
+    return patched
+
+
 def blend_pih3_audio_modality(patched, blocks, mix, parts):
     """audio_mod_mix: in the given blocks, set the adapter's AUDIO-modality adaln rows (weight and bias) to
     mix*adapter + (1-mix)*base. Video and text modulation rows keep the adapter's, so video tokens are not modulated
@@ -972,6 +1036,8 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
                 blend_pih3_full_neurons(patched, _jsn.load(_fh), anf["top"], anf["ratio_min"], anf["blocks"], anf["mix"])
         if opts.get("audio_mod_mix"):
             amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
+        for ed in opts.get("mod_edits") or []:
+            edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"])
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
         return patched
     dwd = [k for k in list(adapter_sd) if k.startswith("dwd_")]
@@ -989,6 +1055,8 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
             blend_pih3_full_neurons(patched, _jsn.load(_fh), anf["top"], anf["ratio_min"], anf["blocks"], anf["mix"])
     if opts.get("audio_mod_mix"):
         amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
+    for ed in opts.get("mod_edits") or []:
+        edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"])
     _LOG.info("pi-H3: loaded %s + %s (%d adapter tensors, %d dwd_ head tensors dropped)", base_file, adapter_file,
               len(adapter_sd), len(dwd))
     return patched
