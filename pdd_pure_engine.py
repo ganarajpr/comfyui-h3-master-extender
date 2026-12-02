@@ -1846,6 +1846,48 @@ class MasterEngine:
             from .motion_context_disk import register_dwd_frames as sink
         return bool(sink(video, pixels))
 
+    def _pih3_clean_context(self, previous_draft, clip_index):
+        """Single-pass pi-H3: the stored clip latent is what the DWD adapter's sampler left, not a clean VAE latent (the head
+        decodes the pixels from the hidden states; issue #21), so conditioning the next clip on its tail makes that clip grainy.
+        Re-encode the DWD pixels of the tail with the video VAE and use those latents as the motion context instead. Unchanged
+        when the previous clip has no registered DWD tail (e.g. a cached clip, or chain-memory context truncation)."""
+        from . import motion_context_disk as mcd
+        video, audio = _streams_from_latent(previous_draft, "previous_draft")
+        tail = mcd._dwd_tail(video)
+        if tail is None or self.vae is None:
+            _LOG.info("Clip %d: pi-H3 context: no DWD pixels for the previous clip, using its stored latent", clip_index + 1)
+            return previous_draft
+        frames = int(tail.shape[0])
+        steps = 0
+        covered = 0
+        while covered < frames:
+            covered += (1, 4, 4, 4, 4)[steps % 5]
+            steps += 1
+        if covered != frames or steps > int(video.shape[2]) or (int(video.shape[2]) - steps) % 5 != 0:
+            _LOG.warning("Clip %d: pi-H3 context: DWD tail of %d frames does not fit the latent; using its stored latent", clip_index + 1, frames)
+            return previous_draft
+        pixels = tail.float().clamp(0.0, 1.0)
+        enc = self.vae.encode(pixels)
+        if enc.ndim == 4:
+            enc = enc.unsqueeze(0)
+        if tuple(enc.shape[2:]) != (steps,) + tuple(video.shape[3:]):
+            _LOG.warning("Clip %d: pi-H3 context: re-encoded tail is %s, expected %s; using its stored latent", clip_index + 1,
+                         tuple(enc.shape), (video.shape[0], video.shape[1], steps) + tuple(video.shape[3:]))
+            return previous_draft
+        new_video = video.clone()
+        new_video[:, :, -steps:] = enc.to(device=new_video.device, dtype=new_video.dtype)
+        samples = previous_draft["samples"]
+        parts = [new_video, audio]
+        if getattr(samples, "is_nested", False):
+            new_samples = comfy.nested_tensor.NestedTensor(tuple(parts))
+        else:
+            new_samples = type(samples)(parts)
+        out = {k: previous_draft[k] for k in previous_draft.keys() if k != "samples"}
+        out["samples"] = new_samples
+        _LOG.info("Clip %d: pi-H3 context: the last %d latent steps of the previous clip are re-encoded from its DWD pixels (%d frames)",
+                  clip_index + 1, steps, frames)
+        return out
+
     def _discard_dwd_stash(self):
         """Pass 1 on the shared DWD model: its head fired on pass 1's last step; drop those pixels."""
         try:
@@ -3087,6 +3129,8 @@ class MasterEngine:
         self.last_draft = None
         self.memory_pick = None
         if not cached and clip_index > 0 and previous_draft is not None:
+            if self.pih3_mode and not pass2_enabled:
+                previous_draft = self._pih3_clean_context(previous_draft, clip_index)
             _LOG.info(f"Clip {clip_index + 1}: Applying Pass 1 motion context ({context_length}f video)")
             pos_p1, trim_p1, _, _, _ = self.motion_ram.apply(
                 pos_p1,
