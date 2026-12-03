@@ -558,7 +558,7 @@ def parse_pih3_adapter_opts(text):
             out["colour_neurons"].append({"map": str(c["map"]), "dirs": str(c.get("dirs", "colour_dirs3.json")),
                                           "dir": str(c.get("dir", "chroma")), "sign": 1.0 if float(c.get("sign", 1)) >= 0 else -1.0,
                                           "top": min(1.0, max(0.0, float(c.get("top", 0.02)))), "blocks": str(c.get("blocks", "30-49")),
-                                          "mix": max(-4.0, min(1.0, float(c.get("mix", 0.0)))), "factor": max(-4.0, min(1.0, float(c.get("factor", 0.0)))),
+                                          "mix": max(-4.0, min(4.0, float(c.get("mix", 0.0)))), "factor": max(-4.0, min(4.0, float(c.get("factor", 0.0)))),
                                           "weight": str(c.get("weight", "video")),
                                           "video_ratio_min": float(c.get("video_ratio_min", 2.0))})
     if o.get("audio_mod_mix") is not None:
