@@ -416,7 +416,8 @@ def parse_pih3_adapter_opts(text):
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
                     "final_layer_mix_parts", "pre_loras", "block_strength",
                     "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
-                    "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context", "colour_neurons"}
+                    "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context", "colour_neurons",
+                    "audio_token_mlp", "audio_final_adaln"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -584,6 +585,43 @@ def parse_pih3_adapter_opts(text):
                          "gain": max(0.0, min(4.0, float(ed.get("gain", 1.0)))),  # multiplies the selected rows after the blend
                          "chroma": _parse_chroma(ed.get("chroma"))})
         out["mod_edits"] = outl
+    if o.get("audio_token_mlp") is not None:
+        atm = dict(o["audio_token_mlp"])
+        bad_atm = set(atm) - {"blocks", "mix", "sigma_max"}
+        if bad_atm:
+            raise ValueError(f"pih3_adapter_json: audio_token_mlp unknown keys {sorted(bad_atm)}")
+        blk_str = str(atm.get("blocks", "46-49"))
+        idx = set()
+        for part in blk_str.split(","):
+            part = part.strip()
+            if "-" in part:
+                lo, hi = (int(x) for x in part.split("-"))
+                idx.update(range(lo, hi + 1))
+            elif part:
+                idx.add(int(part))
+        if not idx or min(idx) < 0 or max(idx) > 49:
+            raise ValueError("pih3_adapter_json: audio_token_mlp.blocks must name blocks within 0-49")
+        mix = min(1.0, max(-2.0, float(atm.get("mix", 0.0))))
+        sigma_max = float(atm.get("sigma_max", 1.0))
+        if not 0.0 < sigma_max <= 1.0:
+            raise ValueError("pih3_adapter_json: audio_token_mlp.sigma_max must be in (0, 1]")
+        out["audio_token_mlp"] = {"blocks": blk_str, "mix": mix, "sigma_max": sigma_max}
+    if o.get("audio_final_adaln") is not None:
+        afa = dict(o["audio_final_adaln"])
+        bad_afa = set(afa) - {"mix", "parts", "sigma_max"}
+        if bad_afa:
+            raise ValueError(f"pih3_adapter_json: audio_final_adaln unknown keys {sorted(bad_afa)}")
+        mix = min(1.0, max(-2.0, float(afa.get("mix", 0.0))))
+        parts = afa.get("parts", ["shift", "scale"])
+        if isinstance(parts, str):
+            parts = [x.strip() for x in parts.split(",") if x.strip()]
+        badp = set(parts) - {"shift", "scale"}
+        if badp or not parts:
+            raise ValueError("pih3_adapter_json: audio_final_adaln.parts must be a non-empty subset of ['shift', 'scale']")
+        sigma_max = float(afa.get("sigma_max", 1.0))
+        if not 0.0 < sigma_max <= 1.0:
+            raise ValueError("pih3_adapter_json: audio_final_adaln.sigma_max must be in (0, 1]")
+        out["audio_final_adaln"] = {"mix": mix, "parts": sorted(set(parts)), "sigma_max": sigma_max}
     if "raw_context" in o:
         out["raw_context"] = bool(o["raw_context"])
     return out
@@ -1358,7 +1396,6 @@ def edit_pih3_modality(patched, modality, blocks, parts, mix, gain, chroma=None)
             sel.add(int(part))
     dm = patched.model.diffusion_model; n = 0
     hidden = comfy.utils.get_attr(dm, "final_layer.audio_out.weight").shape[1]
-    chans = set(chroma_channels(patched, chroma)) if chroma else None
     for key, plist in patched.patches.items():
         m = re.match(r"diffusion_model\.blocks\.(\d+)\.adaln_proj\.linear\.(weight|bias)$", key) if isinstance(key, str) else None
         if not m or int(m.group(1)) not in sel:
@@ -1397,7 +1434,6 @@ def blend_pih3_audio_modality(patched, blocks, mix, parts):
             sel.add(int(part))
     dm = patched.model.diffusion_model; n = 0
     hidden = comfy.utils.get_attr(dm, "final_layer.audio_out.weight").shape[1]
-    chans = set(chroma_channels(patched, chroma)) if chroma else None
     for key, plist in patched.patches.items():
         m = re.match(r"diffusion_model\.blocks\.(\d+)\.adaln_proj\.linear\.(weight|bias)$", key) if isinstance(key, str) else None
         if not m or int(m.group(1)) not in sel:
@@ -1470,6 +1506,246 @@ def blend_pih3_final_layer(patched, mix, parts=None):
             plist[i] = (entry[0], ("set", (blended,))) + tuple(entry[2:])
             n += 1
     _LOG.info("pi-H3: final_layer_mix %.2f blended %d final_layer tensors with the base", m, n)
+    return patched
+
+
+def _pih3_outside_malloc_graph():
+    try:
+        import comfy.model_prefetch as mp
+        return mp.pause_malloc_graph()
+    except (ImportError, AttributeError):
+        return contextlib.nullcontext()
+
+
+def _pih3_get_attr(obj, attr):
+    try:
+        import comfy.utils
+        return comfy.utils.get_attr(obj, attr)
+    except ImportError:
+        cur = obj
+        for part in attr.split("."):
+            cur = cur[int(part)] if part.isdigit() else getattr(cur, part)
+        return cur
+
+
+def _pih3_base_tensor(dm, rel_key):
+    """Return the unpatched base tensor for `diffusion_model.<rel_key>`, checking active sibling patchers'
+    backup dicts first so reusing a cached base model never captures an adapter-patched weight."""
+    full_key = f"diffusion_model.{rel_key}"
+    try:
+        import comfy.model_management as mm
+        for lm in getattr(mm, "current_loaded_models", ()):
+            m = getattr(lm, "model", None)
+            if m is not None and getattr(getattr(m, "model", None), "diffusion_model", None) is dm:
+                bk = getattr(m, "backup", None)
+                if bk and full_key in bk:
+                    w = bk[full_key].weight
+                    return w.dequantize() if hasattr(w, "dequantize") else w
+    except Exception:
+        pass
+    w = _pih3_get_attr(dm, rel_key)
+    return w.dequantize() if hasattr(w, "dequantize") else w
+
+
+def _pih3_step_sigma(transformer_options):
+    if not isinstance(transformer_options, dict):
+        return None
+    s = transformer_options.get("sigmas")
+    if s is None:
+        return None
+    if hasattr(s, "flatten"):
+        return float(s.flatten()[0])
+    return float(s)
+
+
+def _pih3_audio_spans(mod_segments):
+    """Extract (start, stop, bool_mask_or_None) spans for audio tokens (mod_row % 3 == 2)."""
+    import torch
+    spans = []
+    for a, b, row in mod_segments:
+        a, b = int(a), int(b)
+        if b <= a:
+            continue
+        if torch.is_tensor(row):
+            m = (row % 3) == AUDIO_MOD_TAG
+            if bool(m.any()):
+                spans.append((a, b, m))
+        elif int(row) % 3 == AUDIO_MOD_TAG:
+            spans.append((a, b, None))
+    return spans
+
+
+def _pih3_minimax_helpers():
+    try:
+        import comfy.ldm.minimax.model as mm_mod
+        return mm_mod._mod_scale_shift, mm_mod._mod_gate, mm_mod._pdd_head
+    except ImportError:
+        def _mod_row(vecs, row, dtype):
+            return vecs[row].to(dtype)
+
+        def _mod_scale_shift(h, shift, scale, segments):
+            for a, b, row in segments:
+                h[a:b].mul_(1.0 + _mod_row(scale, row, h.dtype)).add_(_mod_row(shift, row, h.dtype))
+            return h
+
+        def _mod_gate(x, gate, other, segments):
+            for a, b, row in segments:
+                x[a:b].addcmul_(other[a:b], _mod_row(gate, row, x.dtype))
+            return x
+
+        def _pdd_head(head, h, grid, start, stop):
+            return head(h)
+
+        return _mod_scale_shift, _mod_gate, _pdd_head
+
+
+def patch_pih3_audio_token_mlp(patched, blocks, mix, sigma_max=1.0):
+    """audio_token_mlp: wrap diffusion_model.blocks.{n}.forward via ModelPatcher.add_object_patch so ONLY audio tokens
+    (mod_row % 3 == 2) blend their MLP output with the unpatched base FL2VA MLP: mix*adapter + (1-mix)*base.
+    Video and text tokens in block n are bit-for-bit untouched."""
+    import torch
+    import torch.nn.functional as F
+    _mod_scale_shift, _mod_gate, _ = _pih3_minimax_helpers()
+    dm = patched.model.diffusion_model
+    sel = sorted(_parse_block_set(blocks))
+    n_blocks = len(dm.blocks)
+    n_patched = 0
+    for n in sel:
+        if not 0 <= n < n_blocks:
+            continue
+        blk = dm.blocks[n]
+        base_fc1 = _pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.weight").detach().to(device="cpu", dtype=torch.float16).contiguous()
+        base_fc2 = _pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.weight").detach().to(device="cpu", dtype=torch.float16).contiguous()
+        b1_attr = getattr(blk.mlp.fc1, "bias", None)
+        b2_attr = getattr(blk.mlp.fc2, "bias", None)
+        base_b1 = (_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.bias").detach().to(device="cpu", dtype=torch.float16).contiguous()
+                   if b1_attr is not None else None)
+        base_b2 = (_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.bias").detach().to(device="cpu", dtype=torch.float16).contiguous()
+                   if b2_attr is not None else None)
+
+        def _make_forward(block, fc1_w, fc2_w, fc1_b, fc2_b):
+            def _audio_mlp_forward(x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
+                attn_fn = block.attn if attention is None else attention
+                shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
+                h = _mod_scale_shift(block.norm1(x), shift_msa, scale_msa, mod_segments)
+                x = _mod_gate(x, gate_msa, attn_fn(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
+                h = _mod_scale_shift(block.norm2(x), shift_mlp, scale_mlp, mod_segments)
+                mlp_out = block.mlp(h)
+
+                sig = _pih3_step_sigma(transformer_options)
+                if sig is None or sig <= sigma_max:
+                    with _pih3_outside_malloc_graph():
+                        spans = _pih3_audio_spans(mod_segments)
+                        if spans:
+                            dev = h.device
+                            cdtype = h.dtype if h.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float16
+                            if len(spans) == 1 and spans[0][2] is None:
+                                a, b, _ = spans[0]
+                                h_aud = h[a:b].to(cdtype)
+                            else:
+                                h_aud = torch.cat([h[a:b] if m is None else h[a:b][m] for a, b, m in spans], dim=0).to(cdtype)
+                            w1 = fc1_w.to(device=dev, dtype=cdtype)
+                            b1 = fc1_b.to(device=dev, dtype=cdtype) if fc1_b is not None else None
+                            y = F.linear(h_aud, w1, b1)
+                            del w1, b1, h_aud
+                            gate, up = y.chunk(2, dim=-1)
+                            act = F.silu(gate).mul_(up)
+                            del y, gate, up
+                            w2 = fc2_w.to(device=dev, dtype=cdtype)
+                            b2 = fc2_b.to(device=dev, dtype=cdtype) if fc2_b is not None else None
+                            base_out = F.linear(act, w2, b2)
+                            del w2, b2, act
+
+                            if len(spans) == 1 and spans[0][2] is None:
+                                a, b, _ = spans[0]
+                                blended = (mix * mlp_out[a:b].float() + (1.0 - mix) * base_out.float()).to(mlp_out.dtype)
+                                mlp_out[a:b].copy_(blended)
+                                del blended
+                            else:
+                                off = 0
+                                for a, b, m in spans:
+                                    seg_out = mlp_out[a:b]
+                                    if m is None:
+                                        k = b - a
+                                        blended = (mix * seg_out.float() + (1.0 - mix) * base_out[off:off + k].float()).to(mlp_out.dtype)
+                                        seg_out.copy_(blended)
+                                        del blended
+                                        off += k
+                                    else:
+                                        idx_t = torch.nonzero(m, as_tuple=False).squeeze(-1)
+                                        k = int(idx_t.numel())
+                                        blended = (mix * seg_out[idx_t].float() + (1.0 - mix) * base_out[off:off + k].float()).to(mlp_out.dtype)
+                                        seg_out[idx_t] = blended
+                                        del blended, idx_t
+                                        off += k
+                            del base_out
+                return _mod_gate(x, gate_mlp, mlp_out, mod_segments)
+            return _audio_mlp_forward
+
+        patched.add_object_patch(f"diffusion_model.blocks.{n}.forward",
+                                 _make_forward(blk, base_fc1, base_fc2, base_b1, base_b2))
+        n_patched += 1
+    _LOG.info("pi-H3: audio_token_mlp blocks=%s mix=%.2f sigma_max=%.3f patched %d blocks (audio tokens only)",
+              blocks, mix, sigma_max, n_patched)
+    return patched
+
+
+def patch_pih3_audio_final_adaln(patched, mix, parts=("shift", "scale"), sigma_max=1.0):
+    """audio_final_adaln: wrap diffusion_model.final_layer.forward via ModelPatcher.add_object_patch so video_seg keeps
+    the adapter's exact final_layer.adaln_proj (shift, scale), while audio_seg blends selected parts with the unpatched
+    base FL2VA final_layer.adaln_proj: mix*adapter + (1-mix)*base."""
+    import torch
+    import torch.nn.functional as F
+    _, _, _pdd_head = _pih3_minimax_helpers()
+    dm = patched.model.diffusion_model
+    fl = dm.final_layer
+    base_w = _pih3_base_tensor(dm, "final_layer.adaln_proj.linear.weight").detach().to(device="cpu", dtype=torch.float32).contiguous()
+    b_attr = getattr(fl.adaln_proj.linear, "bias", None)
+    base_b = (_pih3_base_tensor(dm, "final_layer.adaln_proj.linear.bias").detach().to(device="cpu", dtype=torch.float32).contiguous()
+              if b_attr is not None else None)
+    part_set = set(parts)
+
+    def _audio_final_forward(x, t_emb, video_seg, audio_seg, sigma, sample_sigmas, grids):
+        shift, scale = fl.adaln_proj(t_emb)
+        n = fl.pdd_steps
+        if n > 1:
+            if sample_sigmas is None:
+                raise ValueError("MiniMax H3 PDD heads need the sampler's sigma schedule")
+            i = int((sample_sigmas - sigma).abs().argmin())
+            sigma_next = sample_sigmas[min(i + 1, sample_sigmas.shape[0] - 1)]
+            start, stop = (min(range(n + 1), key=lambda k: abs(grids[0][k] - float(s))) for s in (sigma, sigma_next))
+            start = min(start, n - 1)
+            stop = max(stop, start + 1)
+
+        a_shift, a_scale = shift, scale
+        sig_val = float(sigma.flatten()[0]) if hasattr(sigma, "flatten") else float(sigma)
+        if audio_seg is not None and fl.audio_out is not None and sig_val <= sigma_max:
+            with _pih3_outside_malloc_graph():
+                dev = t_emb.device
+                cdtype = t_emb.dtype
+                t_in = F.silu(t_emb) if getattr(fl.adaln_proj, "apply_silu", True) else t_emb
+                bw = base_w.to(device=dev, dtype=cdtype)
+                bb = base_b.to(device=dev, dtype=cdtype) if base_b is not None else None
+                bx = F.linear(t_in, bw, bb)
+                del bw, bb
+                bx = bx.view(bx.shape[0] * fl.adaln_proj.modalities, fl.adaln_proj.expand * fl.adaln_proj.hidden)
+                b_shift, b_scale = bx.chunk(fl.adaln_proj.expand, dim=-1)
+                if "shift" in part_set:
+                    a_shift = (mix * shift.float() + (1.0 - mix) * b_shift.float()).to(shift.dtype)
+                if "scale" in part_set:
+                    a_scale = (mix * scale.float() + (1.0 - mix) * b_scale.float()).to(scale.dtype)
+                del bx, b_shift, b_scale
+
+        out = []
+        for idx_stream, (head, seg, grid) in enumerate(zip((fl.video_out, fl.audio_out), (video_seg, audio_seg), grids)):
+            sh, sc = (a_shift, a_scale) if idx_stream == 1 else (shift, scale)
+            h = fl._modulate(x, sh, sc, seg)
+            out.append(head(h) if n == 1 else _pdd_head(head, h, grid, start, stop))
+        return out
+
+    patched.add_object_patch("diffusion_model.final_layer.forward", _audio_final_forward)
+    _LOG.info("pi-H3: audio_final_adaln mix=%.2f parts=%s sigma_max=%.3f patched final_layer.forward (audio stream only)",
+              mix, sorted(part_set), sigma_max)
     return patched
 
 
@@ -1574,55 +1850,21 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         patched = pack.patch_model_with_adapter(model, adapter_sd, key_mapping, float(strength))
         if dwd_sd:
             patched = mod.DWD_HEAD_PATCHES[image_model](patched, dwd_sd, mod.load_adapter_module)
-        if opts.get("final_layer_mix", 1.0) < 1:
-            blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
-        if opts.get("audio_channel_mix"):
-            acm = opts["audio_channel_mix"]; blend_pih3_audio_channels(patched, acm["k"], acm["mix"], acm["parts"])
-        if opts.get("audio_neuron_full"):
-            anf = opts["audio_neuron_full"]
-            import json as _jsn
-            with open(os.path.join(__import__("folder_paths").get_output_directory(), "activation_probe", anf["map"])) as _fh:
-                blend_pih3_full_neurons(patched, _jsn.load(_fh), anf["top"], anf["ratio_min"], anf["blocks"], anf["mix"],
-                                        anf.get("colour_drop"))
-        for _cn in opts.get("colour_neurons") or []:
-            colour_neurons_full(patched, _cn)
-        if opts.get("audio_mod_mix"):
-            amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
-        for ed in opts.get("mod_edits") or []:
-            edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"], ed.get("chroma"))
-        if opts.get("audio_out_gain") is not None:
-            scale_pih3_audio_out(patched, opts["audio_out_gain"])
+        _apply_pih3_post_opts(patched, opts)
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
         return patched
     dwd = [k for k in list(adapter_sd) if k.startswith("dwd_")]
     for k in dwd:
         del adapter_sd[k]
     patched = pack.patch_model_with_adapter(model, adapter_sd, key_mapping, float(strength))
-    if opts.get("final_layer_mix", 1.0) < 1:
-        blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
-    if opts.get("audio_channel_mix"):
-        acm = opts["audio_channel_mix"]; blend_pih3_audio_channels(patched, acm["k"], acm["mix"], acm["parts"])
-    if opts.get("audio_neuron_full"):
-        anf = opts["audio_neuron_full"]
-        import json as _jsn
-        with open(os.path.join(__import__("folder_paths").get_output_directory(), "activation_probe", anf["map"])) as _fh:
-            blend_pih3_full_neurons(patched, _jsn.load(_fh), anf["top"], anf["ratio_min"], anf["blocks"], anf["mix"],
-                                        anf.get("colour_drop"))
-    for _cn in opts.get("colour_neurons") or []:
-        colour_neurons_full(patched, _cn)
-    if opts.get("audio_mod_mix"):
-        amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
-    for ed in opts.get("mod_edits") or []:
-        edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"], ed.get("chroma"))
-    if opts.get("audio_out_gain") is not None:
-        scale_pih3_audio_out(patched, opts["audio_out_gain"])
+    _apply_pih3_post_opts(patched, opts)
     _LOG.info("pi-H3: loaded %s + %s (%d adapter tensors, %d dwd_ head tensors dropped)", base_file, adapter_file,
               len(adapter_sd), len(dwd))
     return patched
 
 
 def _apply_pih3_post_opts(patched, opts):
-    """The adapter options that edit the PATCHED model (final layer / audio edits), for the ComfyUI-LoRA versions."""
+    """The adapter options that edit the PATCHED model (final layer / audio edits / token-gated hooks)."""
     if opts.get("final_layer_mix", 1.0) < 1:
         blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
     if opts.get("audio_channel_mix"):
@@ -1641,6 +1883,12 @@ def _apply_pih3_post_opts(patched, opts):
         edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"], ed.get("chroma"))
     if opts.get("audio_out_gain") is not None:
         scale_pih3_audio_out(patched, opts["audio_out_gain"])
+    if opts.get("audio_token_mlp"):
+        atm = opts["audio_token_mlp"]
+        patch_pih3_audio_token_mlp(patched, atm["blocks"], atm["mix"], atm.get("sigma_max", 1.0))
+    if opts.get("audio_final_adaln"):
+        afa = opts["audio_final_adaln"]
+        patch_pih3_audio_final_adaln(patched, afa["mix"], afa.get("parts", ["shift", "scale"]), afa.get("sigma_max", 1.0))
 
 
 def pih3_dwd_module(pack):
