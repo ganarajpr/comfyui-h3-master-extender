@@ -559,7 +559,8 @@ def parse_pih3_adapter_opts(text):
                                           "dir": str(c.get("dir", "chroma")), "sign": 1.0 if float(c.get("sign", 1)) >= 0 else -1.0,
                                           "top": min(1.0, max(0.0, float(c.get("top", 0.02)))), "blocks": str(c.get("blocks", "30-49")),
                                           "mix": max(-4.0, min(1.0, float(c.get("mix", 0.0)))), "factor": max(-4.0, min(1.0, float(c.get("factor", 0.0)))),
-                                          "weight": str(c.get("weight", "video"))})
+                                          "weight": str(c.get("weight", "video")),
+                                          "video_ratio_min": float(c.get("video_ratio_min", 2.0))})
     if o.get("audio_mod_mix") is not None:
         amm = dict(o["audio_mod_mix"])
         parts = sorted(set(amm.get("parts", ["shift", "scale", "gate"])))
@@ -753,13 +754,19 @@ def _colour_vector(video_out_w, norm_w, dirs, which):
     return v @ U
 
 
-def _colour_scores(delta, cv, video_mean, cfg):
+def _colour_scores(delta, cv, video_mean, cfg, audio_mean=None):
     """colour_neurons score per neuron j: sign x (cv . delta_j) x video_mean_j (weight 'video') or without the weight ('none').
     Positive = the adapter's change to neuron j's output pushes along sign x the direction."""
     import torch
     score = cfg["sign"] * (cv.unsqueeze(1) * delta).sum(0)
     if cfg["weight"] == "video":
         score = score * torch.tensor(video_mean, dtype=torch.float32)
+    r = cfg.get("video_ratio_min", 0.0)
+    if audio_mean is not None and r > 0:
+        # video-specialist neurons only: a neuron that also fires on audio tokens carries sound (editing those invented speech,
+        # founder 2026-12-03 on kunoichi)
+        vm = torch.tensor(video_mean, dtype=torch.float32); am = torch.tensor(audio_mean, dtype=torch.float32)
+        score = torch.where(vm >= r * am, score, torch.full_like(score, -1e30))
     return score
 
 
@@ -800,7 +807,7 @@ def colour_neurons_lora(adapter_sd, model, cfg):
         b, a = adapter_sd[kb].float().cpu(), adapter_sd[ka].float().cpu()
         if a.shape[1] != len(pm["video_mean"]):
             raise ValueError(f"colour_neurons: block {n} fc2.lora_A {tuple(a.shape)} does not match the probe map")
-        idx = _pick_colour_neurons(_colour_scores(b @ a, cv, pm["video_mean"], cfg), cfg["top"])
+        idx = _pick_colour_neurons(_colour_scores(b @ a, cv, pm["video_mean"], cfg, pm.get("audio_mean")), cfg["top"])
         done[n] = len(idx)
         if idx:
             a0 = adapter_sd[ka]; a2 = a0.float().clone()
@@ -832,7 +839,7 @@ def colour_neurons_full(patched, cfg):
             ad = p[1][0]; base = comfy.utils.get_attr(dm, key[len("diffusion_model."):])
             if hasattr(base, "dequantize"): base = base.dequantize()
             base = base.float().to(ad.device); new = ad.float().clone()
-            idx = _pick_colour_neurons(_colour_scores((new - base).cpu(), cv, pm["video_mean"], cfg), cfg["top"])
+            idx = _pick_colour_neurons(_colour_scores((new - base).cpu(), cv, pm["video_mean"], cfg, pm.get("audio_mean")), cfg["top"])
             done[n] = len(idx)
             if idx:
                 t = torch.tensor(idx, device=new.device)
