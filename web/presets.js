@@ -193,6 +193,12 @@ export const MASTER_PRESETS = [
         values: { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", accel_mode: "pi-H3 (FL2VA adapter)", pih3_steps: 4, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine", ...SOL },
     },
     {
+        id: "pih3_15_dwd_single_4_720",
+        label: "pi-H3 1.5 DWD 4-step · single pass 720p + Sol",
+        hint: "ONE pass at 1280x720 (rendered 1280x736), pi-H3 1.5 4-step DWD adapter on the FL2VA base; DWD frames, no video VAE decode; sol-attn. Pick the base in pih3_base_file (FL2VA pruned int8). Connect a 'MiniMax H3 pi-H3 Recipe' node ('opt_v2, recommended') to pih3_adapter_json for clean audio + balanced look.",
+        values: { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.5 DWD", accel_mode: "pi-H3 (FL2VA adapter)", pih3_steps: 4, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine", ...SOL },
+    },
+    {
         id: "pih3_15_lora_single_4_720",
         label: "pi-H3 1.5 4-step LoRA (Kijai) · single pass 720p + Sol",
         hint: "ONE pass at 1280x720, Kijai's ComfyUI LoRA of Lakonik's NON-DWD pi-H3 1.5 4-step adapter on the FL2VA base; the video VAE decodes the clip (no DWD head, so chained clips condition on a clean latent). 1.5 schedule 1.0, 0.968, 0.900, 0.667, 0. Pick the base in pih3_base_file.",

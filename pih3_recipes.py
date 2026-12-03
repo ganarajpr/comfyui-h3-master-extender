@@ -22,8 +22,16 @@ PIH3_RECIPES = {
     # also drive colour (+16% saturation) - don't.
     "1.5 DWD 4-step audio (d15a4m1, stronger)": '{"audio_neuron_full": {"map": "p15_kun.json", "top": 0.2, "ratio_min": 4.0, "blocks": "0-49", "mix": -1.0}, "audio_neuron_mask": {"map": "p15_kun.json", "top": 0.05, "ratio_min": 4.0, "blocks": "17-49", "factor": 0.0}}',
     # d15a4m1 with the 25% most colour-moving neurons left unedited (colour_drop, PR #75). 720p music-N/A range kunoichi 22.3 /
-    # demon 22.9 dB (82/84% of Pika); demon picture = bare on every axis, kunoichi sat +3.9% (was +7%). The recommended 1.5 audio fix.
+    # demon 22.9 dB (82/84% of Pika); demon picture = bare on every axis, kunoichi sat +3.9% (was +7%).
     "1.5 DWD 4-step audio (d15a4m1 + colour drop 25%)": '{"audio_neuron_full": {"map": "p15_kun.json", "top": 0.2, "ratio_min": 4.0, "blocks": "0-49", "mix": -1.0, "colour_drop": {"dirs": "colour_dirs3.json", "frac": 0.25, "weight": "video"}}, "audio_neuron_mask": {"map": "p15_kun.json", "top": 0.05, "ratio_min": 4.0, "blocks": "17-49", "factor": 0.0}}',
+    # pi-H3 1.5 DWD 4-step TOKEN-GATED (2026-12-03, opt_v2_balanced, founder-approved): zero probe maps, zero audio->video leak.
+    # Audio: audio_token_mlp b46-49 mix -0.40 + audio_final_adaln 0.35 + base audio_out. Visual: step-4 video_token_mlp b40-49
+    # mix 0.50 (slashes 59-70% of excess edge ringing) + pre-clamp dwd_rgb_fold (contrast 0.94, lift -0.012, sat 0.93).
+    # 720p eval: Egyptian range 38.3 dB / hiss -55.2 / 29/30w, kunoichi 27.8 dB (Pika 26.9), 30s demon 32.1 dB (c1 34.3 / c2 28.0);
+    # OKLab C & L5 match Pika within 0.002. Use with pih3_version "1.5 DWD", pi-H3 4-step on FL2VA.
+    "1.5 DWD 4-step clean audio + balanced look (opt_v2, recommended)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.4}, "audio_final_adaln": {"mix": 0.35, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
+    # Runner-up (opt_v1_clean): pure token-gated trunk without RGB fold (keeps raw FL2VA teacher chroma & 30/30w Egyptian recall).
+    "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "audio_final_adaln": {"mix": 0.45, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}}',
 }
 
 
