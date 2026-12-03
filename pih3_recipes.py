@@ -17,6 +17,10 @@ PIH3_RECIPES = {
     # 13.2 -> 22.9 dB, kunoichi 7.0 -> 9.2, demon 8.0 -> 10.7 (Pika+DMAD 40.2 / 17.1 / 23.2); picture and chained grain unchanged.
     # Use with pih3_version "1.5 DWD", pi-H3 4-step. The 1.0 recipes above do NOT transfer to 1.5 (they flatten fights).
     "1.5 DWD 4-step audio-only (d15a)": '{"audio_neuron_full": {"map": "p15_kun.json", "top": 0.2, "ratio_min": 4.0, "blocks": "0-49", "mix": 0.0}, "audio_neuron_mask": {"map": "p15_kun.json", "top": 0.05, "ratio_min": 4.0, "blocks": "17-49", "factor": 0.0}}',
+    # Stronger (d15a4m1): same neurons, full-weight edit pushed past base (mix -1). 720p range 32.1 / 12.9 / 14.5 dB (80/75/63% of
+    # Pika); kunoichi saturation +5%, chained grain 1.14 (Pika 1.13). Loosening ratio_min below 4 gets more audio but the extra neurons
+    # also drive colour (+16% saturation) - don't.
+    "1.5 DWD 4-step audio (d15a4m1, stronger)": '{"audio_neuron_full": {"map": "p15_kun.json", "top": 0.2, "ratio_min": 4.0, "blocks": "0-49", "mix": -1.0}, "audio_neuron_mask": {"map": "p15_kun.json", "top": 0.05, "ratio_min": 4.0, "blocks": "17-49", "factor": 0.0}}',
 }
 
 
