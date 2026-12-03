@@ -559,7 +559,7 @@ def parse_pih3_adapter_opts(text):
             if set(parts) - {"shift", "scale", "gate"}:
                 raise ValueError("pih3_adapter_json: mod_edits.parts must be a subset of shift, scale, gate")
             outl.append({"modality": modality, "blocks": str(ed.get("blocks", "0-49")), "parts": parts,
-                         "mix": min(1.0, max(-1.0, float(ed.get("mix", 1.0)))),   # 1 = adapter, 0 = base, < 0 past the base
+                         "mix": min(1.0, max(-4.0, float(ed.get("mix", 1.0)))),   # 1 = adapter, 0 = base, < 0 past the base (to -4)
                          "gain": max(0.0, min(4.0, float(ed.get("gain", 1.0)))),  # multiplies the selected rows after the blend
                          "chroma": _parse_chroma(ed.get("chroma"))})
         out["mod_edits"] = outl
