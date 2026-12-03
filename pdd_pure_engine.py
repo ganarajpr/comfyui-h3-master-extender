@@ -649,6 +649,8 @@ def _drop_colour_neurons(patched, key, idx, mix, video_mean, cv, cfg, n):
             score = (cv.unsqueeze(1) * delta).sum(0).abs()
             if cfg["weight"] == "video":
                 score = score * torch.tensor([video_mean[j] for j in idx], dtype=torch.float32)
+            elif cfg["weight"] == "random":  # control: drop the same fraction at random (seeded per block)
+                score = torch.rand(len(idx), generator=torch.Generator().manual_seed(1000 + n))
             k = int(round(cfg["frac"] * len(idx)))
             order = torch.argsort(score, descending=True)
             drop = set(int(t[i]) for i in order[:k])
