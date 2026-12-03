@@ -1614,13 +1614,13 @@ def patch_pih3_audio_token_mlp(patched, blocks, mix, sigma_max=1.0):
         if not 0 <= n < n_blocks:
             continue
         blk = dm.blocks[n]
-        base_fc1 = _pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.weight").detach().to(device="cpu", dtype=torch.float16).contiguous()
-        base_fc2 = _pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.weight").detach().to(device="cpu", dtype=torch.float16).contiguous()
+        base_fc1 = _pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.weight").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
+        base_fc2 = _pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.weight").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
         b1_attr = getattr(blk.mlp.fc1, "bias", None)
         b2_attr = getattr(blk.mlp.fc2, "bias", None)
-        base_b1 = (_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.bias").detach().to(device="cpu", dtype=torch.float16).contiguous()
+        base_b1 = (_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.bias").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
                    if b1_attr is not None else None)
-        base_b2 = (_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.bias").detach().to(device="cpu", dtype=torch.float16).contiguous()
+        base_b2 = (_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.bias").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
                    if b2_attr is not None else None)
 
         def _make_forward(block, fc1_w, fc2_w, fc1_b, fc2_b):
@@ -1699,9 +1699,9 @@ def patch_pih3_audio_final_adaln(patched, mix, parts=("shift", "scale"), sigma_m
     _, _, _pdd_head = _pih3_minimax_helpers()
     dm = patched.model.diffusion_model
     fl = dm.final_layer
-    base_w = _pih3_base_tensor(dm, "final_layer.adaln_proj.linear.weight").detach().to(device="cpu", dtype=torch.float32).contiguous()
+    base_w = _pih3_base_tensor(dm, "final_layer.adaln_proj.linear.weight").detach().to(device="cpu", dtype=torch.float32, copy=True).contiguous()
     b_attr = getattr(fl.adaln_proj.linear, "bias", None)
-    base_b = (_pih3_base_tensor(dm, "final_layer.adaln_proj.linear.bias").detach().to(device="cpu", dtype=torch.float32).contiguous()
+    base_b = (_pih3_base_tensor(dm, "final_layer.adaln_proj.linear.bias").detach().to(device="cpu", dtype=torch.float32, copy=True).contiguous()
               if b_attr is not None else None)
     part_set = set(parts)
 
