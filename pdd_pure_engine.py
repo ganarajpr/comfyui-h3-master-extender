@@ -416,7 +416,7 @@ def parse_pih3_adapter_opts(text):
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
                     "final_layer_mix_parts", "pre_loras", "block_strength",
                     "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
-                    "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context"}
+                    "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context", "colour_neurons"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -545,6 +545,21 @@ def parse_pih3_adapter_opts(text):
             out["audio_neuron_full"]["colour_drop"] = {"dirs": str(cd.get("dirs", "colour_dirs3.json")),
                                                        "frac": min(1.0, max(0.0, float(cd.get("frac", 0.25)))),
                                                        "weight": str(cd.get("weight", "video"))}
+    if o.get("colour_neurons") is not None:
+        cn = o["colour_neurons"]
+        cn = cn if isinstance(cn, list) else [cn]
+        out["colour_neurons"] = []
+        for c in cn:
+            c = dict(c)
+            if not c.get("map"):
+                raise ValueError("pih3_adapter_json: colour_neurons.map (an activation_probe file name) is required")
+            if c.get("dir", "chroma") not in ("chroma", "dark", "sat"):
+                raise ValueError("pih3_adapter_json: colour_neurons.dir must be chroma, dark or sat")
+            out["colour_neurons"].append({"map": str(c["map"]), "dirs": str(c.get("dirs", "colour_dirs3.json")),
+                                          "dir": str(c.get("dir", "chroma")), "sign": 1.0 if float(c.get("sign", 1)) >= 0 else -1.0,
+                                          "top": min(1.0, max(0.0, float(c.get("top", 0.02)))), "blocks": str(c.get("blocks", "30-49")),
+                                          "mix": max(-4.0, min(1.0, float(c.get("mix", 0.0)))), "factor": max(-4.0, min(1.0, float(c.get("factor", 0.0)))),
+                                          "weight": str(c.get("weight", "video"))})
     if o.get("audio_mod_mix") is not None:
         amm = dict(o["audio_mod_mix"])
         parts = sorted(set(amm.get("parts", ["shift", "scale", "gate"])))
@@ -709,6 +724,121 @@ def blend_pih3_full_neurons(patched, probe_map, top, ratio_min, blocks, mix, col
         if touched:
             done[n] = len(idx)
     _LOG.info("pi-H3: audio_neuron_full blocks %s mix=%.2f neurons per block %s", blocks, mix, done)
+    return done
+
+
+def _parse_block_set(blocks):
+    sel = set()
+    for part in str(blocks).split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = (int(x) for x in part.split("-")); sel.update(range(lo, hi + 1))
+        elif part:
+            sel.add(int(part))
+    return sel
+
+
+def _colour_vector(video_out_w, norm_w, dirs, which):
+    """Per hidden channel, the signed push of a unit hidden value along a latent colour direction through the final layer:
+    d . U, U = video_out columns summed over the 2x2 patch x final RMSNorm gain. which: chroma (desaturate, brightness removed),
+    sat (desaturate), dark (darken); all from colour_dirs.py, as (edited - original) so +d = LESS saturated / darker."""
+    import json as _json
+    import torch
+    import folder_paths
+    with open(os.path.join(folder_paths.get_output_directory(), "activation_probe", dirs)) as fh:
+        d = _json.load(fh)
+    v = torch.tensor(d["d_" + which], dtype=torch.float32); v = v / v.norm()
+    c = v.numel()
+    U = video_out_w.float().cpu()[: c * 4].reshape(c, 4, -1).sum(1) * norm_w.float().cpu().unsqueeze(0)
+    return v @ U
+
+
+def _colour_scores(delta, cv, video_mean, cfg):
+    """colour_neurons score per neuron j: sign x (cv . delta_j) x video_mean_j (weight 'video') or without the weight ('none').
+    Positive = the adapter's change to neuron j's output pushes along sign x the direction."""
+    import torch
+    score = cfg["sign"] * (cv.unsqueeze(1) * delta).sum(0)
+    if cfg["weight"] == "video":
+        score = score * torch.tensor(video_mean, dtype=torch.float32)
+    return score
+
+
+def _pick_colour_neurons(score, top):
+    import torch
+    k = int(round(top * score.numel()))
+    if k <= 0:
+        return []
+    order = torch.argsort(score, descending=True)[:k]
+    return sorted(int(j) for j in order if float(score[j]) > 0)
+
+
+def colour_neurons_lora(adapter_sd, model, cfg):
+    """colour_neurons, LoRA blocks (founder 2026-12-03, 1.5 saturation/contrast): per block, score each MLP neuron by how much
+    the adapter's LoRA change to its fc2 output column (lora_B @ lora_A[:, j]) pushes the video latent along the chosen colour
+    direction (final layer from the adapter when it ships one), weighted by its mean video activation; scale the top fraction's
+    fc2.lora_A column by `factor` (0 = that neuron's output keeps the base's weights). Returns {block: n}."""
+    import json as _json
+    import comfy.utils
+    import folder_paths
+    with open(os.path.join(folder_paths.get_output_directory(), "activation_probe", cfg["map"])) as fh:
+        pm_all = _json.load(fh)["blocks"]
+    vo = adapter_sd.get("final_layer.video_out.weight"); nw = adapter_sd.get("final_layer.norm.weight")
+    dm = model.model.diffusion_model
+    if vo is None:
+        vo = comfy.utils.get_attr(dm, "final_layer.video_out.weight")
+    if nw is None:
+        nw = comfy.utils.get_attr(dm, "final_layer.norm.weight")
+    vo = vo.dequantize() if hasattr(vo, "dequantize") else vo
+    nw = nw.dequantize() if hasattr(nw, "dequantize") else nw
+    cv = _colour_vector(vo, nw, cfg["dirs"], cfg["dir"])
+    done = {}
+    for n in sorted(_parse_block_set(cfg["blocks"])):
+        kb, ka = f"blocks.{n}.mlp.fc2.lora_B.weight", f"blocks.{n}.mlp.fc2.lora_A.weight"
+        pm = pm_all.get(str(n))
+        if pm is None or kb not in adapter_sd or ka not in adapter_sd:
+            continue
+        b, a = adapter_sd[kb].float().cpu(), adapter_sd[ka].float().cpu()
+        if a.shape[1] != len(pm["video_mean"]):
+            raise ValueError(f"colour_neurons: block {n} fc2.lora_A {tuple(a.shape)} does not match the probe map")
+        idx = _pick_colour_neurons(_colour_scores(b @ a, cv, pm["video_mean"], cfg), cfg["top"])
+        done[n] = len(idx)
+        if idx:
+            a0 = adapter_sd[ka]; a2 = a0.float().clone()
+            a2[:, a2.new_tensor(idx).long()] *= cfg["factor"]
+            adapter_sd[ka] = a2.to(a0.dtype)
+    _LOG.info("pi-H3: colour_neurons (LoRA blocks) %s: per block %s", cfg, done)
+    return done
+
+
+def colour_neurons_full(patched, cfg):
+    """colour_neurons, full-weight blocks (the adapter's 'set' fc2, blocks 46-49 in 1.5): same score with delta = adapter -
+    base fc2 column; the top fraction's fc2 column -> mix*adapter + (1-mix)*base (fc1 untouched). Returns {block: n}."""
+    import json as _json
+    import comfy.utils, torch
+    import folder_paths
+    with open(os.path.join(folder_paths.get_output_directory(), "activation_probe", cfg["map"])) as fh:
+        pm_all = _json.load(fh)["blocks"]
+    cv = _colour_vector(_effective_weight(patched, "diffusion_model.final_layer.video_out.weight"),
+                        _effective_weight(patched, "diffusion_model.final_layer.norm.weight"), cfg["dirs"], cfg["dir"])
+    dm = patched.model.diffusion_model; done = {}
+    for n in sorted(_parse_block_set(cfg["blocks"])):
+        key = f"diffusion_model.blocks.{n}.mlp.fc2.weight"; pm = pm_all.get(str(n))
+        if pm is None:
+            continue
+        for i, entry in enumerate(patched.patches.get(key, [])):
+            p = entry[1]
+            if not (isinstance(p, tuple) and len(p) == 2 and p[0] == "set"):
+                continue
+            ad = p[1][0]; base = comfy.utils.get_attr(dm, key[len("diffusion_model."):])
+            if hasattr(base, "dequantize"): base = base.dequantize()
+            base = base.float().to(ad.device); new = ad.float().clone()
+            idx = _pick_colour_neurons(_colour_scores((new - base).cpu(), cv, pm["video_mean"], cfg), cfg["top"])
+            done[n] = len(idx)
+            if idx:
+                t = torch.tensor(idx, device=new.device)
+                new[:, t] = cfg["mix"] * new[:, t] + (1 - cfg["mix"]) * base[:, t]
+                patched.patches[key][i] = (entry[0], ("set", (new.to(ad.dtype),))) + tuple(entry[2:])
+    _LOG.info("pi-H3: colour_neurons (full blocks) %s: per block %s", cfg, done)
     return done
 
 
@@ -1424,6 +1554,8 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
             done = mask_pih3_audio_neurons(adapter_sd, probe_map, anm["top"], anm["ratio_min"], anm["blocks"], anm["factor"])
             _LOG.info("pi-H3: audio_neuron_mask %s selected %d neurons over %d LoRA blocks (factor %.2f); per block %s",
                       anm, sum(done.values()), len(done), anm["factor"], done)
+        for cn in opts.get("colour_neurons") or []:
+            colour_neurons_lora(adapter_sd, model, cn)
         if opts.get("block_strength"):
             _LOG.info("pi-H3: block_strength scaled %d adapter LoRA tensors", scale_pih3_block_loras(adapter_sd, opts["block_strength"]))
         if opts.get("pre_loras"):
@@ -1445,6 +1577,8 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
             with open(os.path.join(__import__("folder_paths").get_output_directory(), "activation_probe", anf["map"])) as _fh:
                 blend_pih3_full_neurons(patched, _jsn.load(_fh), anf["top"], anf["ratio_min"], anf["blocks"], anf["mix"],
                                         anf.get("colour_drop"))
+        for _cn in opts.get("colour_neurons") or []:
+            colour_neurons_full(patched, _cn)
         if opts.get("audio_mod_mix"):
             amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
         for ed in opts.get("mod_edits") or []:
@@ -1467,6 +1601,8 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         with open(os.path.join(__import__("folder_paths").get_output_directory(), "activation_probe", anf["map"])) as _fh:
             blend_pih3_full_neurons(patched, _jsn.load(_fh), anf["top"], anf["ratio_min"], anf["blocks"], anf["mix"],
                                         anf.get("colour_drop"))
+    for _cn in opts.get("colour_neurons") or []:
+        colour_neurons_full(patched, _cn)
     if opts.get("audio_mod_mix"):
         amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
     for ed in opts.get("mod_edits") or []:
@@ -1490,6 +1626,8 @@ def _apply_pih3_post_opts(patched, opts):
         with open(os.path.join(__import__("folder_paths").get_output_directory(), "activation_probe", anf["map"])) as _fh:
             blend_pih3_full_neurons(patched, _jsn.load(_fh), anf["top"], anf["ratio_min"], anf["blocks"], anf["mix"],
                                         anf.get("colour_drop"))
+    for _cn in opts.get("colour_neurons") or []:
+        colour_neurons_full(patched, _cn)
     if opts.get("audio_mod_mix"):
         amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
     for ed in opts.get("mod_edits") or []:
