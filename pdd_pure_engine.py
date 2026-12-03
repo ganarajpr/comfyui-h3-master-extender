@@ -282,6 +282,34 @@ PIH3_ADAPTER_FILES = {
 }
 # (min_raw_t, max_raw_t, final_step_size_scale) of the pi-Flow Scheduler, from Lakonik/ComfyUI-piFlow docs/piH3.md.
 PIH3_SCHEDULE = {2: (0.0, 0.93, 0.6), 4: (0.0, 0.96, 0.6)}
+# pi-H3 versions (founder 2026-12-03). 1.5 (Lakonik/pi-H3 README): max_raw_t 1.0 and final_step_size_scale 0.5 for 2 and 4 steps.
+# The "LoRA" versions are Kijai's ComfyUI conversions of Lakonik's NON-DWD adapters (Kijai/MiniMax-H3_comfy loras/pi-H3): plain
+# ComfyUI LoRAs (lora_A/B + diff), no pixel head, so the clip is decoded by the video VAE. (Kijai's 1.5 metadata repeats the 1.0
+# sigmas; the 1.5 schedule here is the README's.)
+PIH3_SCHEDULE_15 = {2: (0.0, 1.0, 0.5), 4: (0.0, 1.0, 0.5)}
+PIH3_VERSION_DEFAULT = "1.0 DWD"
+PIH3_VERSIONS = {
+    "1.0 DWD": ({2: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors", 4: "pi_h3_4step_dwd_adapter_int8_convrot.safetensors"},
+                PIH3_SCHEDULE),
+    "1.5 DWD": ({2: "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors", 4: "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors"},
+                PIH3_SCHEDULE_15),
+    "1.5 LoRA (Kijai, VAE decode)": ({2: "pi-H3\\minimax_pi_h3_1_5_2step_fl2va_pruned_rank_64_fp16.safetensors",
+                                      4: "pi-H3\\minimax_pi_h3_1_5_4step_fl2va_pruned_rank_64_fp16.safetensors"}, PIH3_SCHEDULE_15),
+    "1.0 LoRA (Kijai, VAE decode)": ({2: "pi-H3\\minimax_pi_h3_2step_fl2va_pruned_rank_64_fp16.safetensors",
+                                      4: "pi-H3\\minimax_pi_h3_4step_fl2va_pruned_rank_64_fp16.safetensors"}, PIH3_SCHEDULE),
+}
+
+
+def check_pih3_version(version):
+    version = str(version or PIH3_VERSION_DEFAULT)
+    if version not in PIH3_VERSIONS:
+        raise ValueError(f"pih3_version must be one of {list(PIH3_VERSIONS)}, got {version!r}")
+    return version
+
+
+def pih3_is_comfy_lora(adapter_file):
+    """Kijai's conversions are plain ComfyUI LoRAs (no DWD head); Lakonik's adapters go through piFlow's adapter loader."""
+    return str(adapter_file).replace("/", "\\").startswith("pi-H3\\")
 PASS2_ENGINE_LORA = "LoRA refine"
 PASS2_ENGINE_PIH3 = "pi-H3 refine (DWD, no VAE decode)"
 # piFlow's own BlockSparseAttention values in workflows/pi-H3-DWD.json (vendor recipe), used for every pi-H3 model.
@@ -319,9 +347,9 @@ def pih3_tail_sigmas(grid, tail):
     return grid[-(int(tail) + 1):]
 
 
-def pih3_raw_ts(steps):
+def pih3_raw_ts(steps, version=PIH3_VERSION_DEFAULT):
     """The pi-Flow grid's raw times (the scheduler's own linspace, before the model's time shift), one per step."""
-    min_raw_t, max_raw_t, final_scale = PIH3_SCHEDULE[check_pih3_steps(steps)]
+    min_raw_t, max_raw_t, final_scale = PIH3_VERSIONS[check_pih3_version(version)][1][check_pih3_steps(steps)]
     steps = int(steps)
     return torch.linspace(max_raw_t, (max_raw_t - min_raw_t) * final_scale / (steps - 1 + final_scale) + min_raw_t,
                           steps).tolist()
@@ -338,8 +366,8 @@ def handover_pika_sigmas(model_sampling, handover_sigma, handover_raw_t, n):
     return sigmas
 
 
-def pih3_adapter_file(steps):
-    return PIH3_ADAPTER_FILES[check_pih3_steps(steps)]
+def pih3_adapter_file(steps, version=PIH3_VERSION_DEFAULT):
+    return PIH3_VERSIONS[check_pih3_version(version)][0][check_pih3_steps(steps)]
 
 
 def pih3_pack_module():
@@ -1231,6 +1259,16 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
                          "MiniMax H3 FL2VA base")
     opts = opts or {}
     strength = float(opts.get("strength", strength))
+    if pih3_is_comfy_lora(adapter_file):
+        # Kijai's ComfyUI LoRA of the non-DWD adapter: ComfyUI's own LoRA loader, no head (keep_dwd has nothing to keep).
+        if opts.get("pre_loras"):
+            model = apply_pih3_pre_loras(model, opts["pre_loras"])
+        lora_sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("loras", adapter_file))
+        patched = comfy.sd.load_lora_for_models(model, None, lora_sd, float(strength), 0)[0]
+        _apply_pih3_post_opts(patched, opts)
+        _LOG.info("pi-H3: loaded %s + %s as a ComfyUI LoRA (%d tensors, strength %.2f, no DWD head: VAE decode)",
+                  base_file, adapter_file, len(lora_sd), float(strength))
+        return patched
     if keep_dwd and not opts:
         patched = pack.LakonLabAdapterLoader().load_adapter(model, adapter_file, float(strength))[0]
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept", base_file, adapter_file)
@@ -1315,6 +1353,25 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
     return patched
 
 
+def _apply_pih3_post_opts(patched, opts):
+    """The adapter options that edit the PATCHED model (final layer / audio edits), for the ComfyUI-LoRA versions."""
+    if opts.get("final_layer_mix", 1.0) < 1:
+        blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
+    if opts.get("audio_channel_mix"):
+        acm = opts["audio_channel_mix"]; blend_pih3_audio_channels(patched, acm["k"], acm["mix"], acm["parts"])
+    if opts.get("audio_neuron_full"):
+        anf = opts["audio_neuron_full"]
+        import json as _jsn
+        with open(os.path.join(__import__("folder_paths").get_output_directory(), "activation_probe", anf["map"])) as _fh:
+            blend_pih3_full_neurons(patched, _jsn.load(_fh), anf["top"], anf["ratio_min"], anf["blocks"], anf["mix"])
+    if opts.get("audio_mod_mix"):
+        amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
+    for ed in opts.get("mod_edits") or []:
+        edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"])
+    if opts.get("audio_out_gain") is not None:
+        scale_pih3_audio_out(patched, opts["audio_out_gain"])
+
+
 def pih3_dwd_module(pack):
     """The piFlow module holding the DWD pixel stash (DWD_PIXELS, latent_fingerprint)."""
     return sys.modules[pack.get_dwd_pixels.__module__]
@@ -1332,9 +1389,9 @@ def cache_pih3_model(key, loader):
     return patcher, False
 
 
-def pih3_sigmas(scheduler_cls, model, steps):
+def pih3_sigmas(scheduler_cls, model, steps, version=PIH3_VERSION_DEFAULT):
     """The pi-Flow Scheduler's sigmas for the 2 / 4-step adapter, on `model`'s own (shifted) model sampling."""
-    min_raw_t, max_raw_t, final_scale = PIH3_SCHEDULE[check_pih3_steps(steps)]
+    min_raw_t, max_raw_t, final_scale = PIH3_VERSIONS[check_pih3_version(version)][1][check_pih3_steps(steps)]
     return scheduler_cls().get_sigmas(model, int(steps), min_raw_t, max_raw_t, final_scale)[0]
 
 
@@ -1556,6 +1613,7 @@ class MasterEngine:
         pih3_steps=2,
         pass2_engine=PASS2_ENGINE_LORA,
         pih3_refine_steps=PIH3_REFINE_STEPS,
+        pih3_version=PIH3_VERSION_DEFAULT,
         pih3_refine_tail=1,
         pih3_adapter_json="",
         handoff_step=HANDOFF_STEP_DEFAULT,
@@ -1594,6 +1652,7 @@ class MasterEngine:
         self.pih3_mode = self.accel_mode == PIH3_ACCEL_MODE
         self.pih3_base_file = str(pih3_base_file or PIH3_BASE_DEFAULT)
         self.pih3_steps = int(pih3_steps or 2)
+        self.pih3_version = check_pih3_version(pih3_version)
         self.pih3_model = None
         self.pih3_raw = None
         self.pih3_refine = str(pass2_engine) == PASS2_ENGINE_PIH3
@@ -1672,7 +1731,7 @@ class MasterEngine:
         elif self.flash_mode:
             accel_desc = f"HyperFlow Flash (GGUF): {self.flash_file}, {self.flash_steps} steps"
         elif self.pih3_mode:
-            accel_desc = f"pi-H3: {self.pih3_base_file} + {pih3_adapter_file(self.pih3_steps)}, {self.pih3_steps} steps"
+            accel_desc = f"pi-H3: {self.pih3_base_file} + {pih3_adapter_file(self.pih3_steps, self.pih3_version)}, {self.pih3_steps} steps"
         else:
             accel_desc = f"HyperFlow 8-step: {self.hyperflow_file}"
         _LOG.info(f"Initializing Master Engine: Shift ({self.shift_video}, {self.shift_audio}), {accel_desc}")
@@ -1793,10 +1852,10 @@ class MasterEngine:
             raise pih3_missing_pack_error()
         _LOG.info("pi-H3: pass 1 runs %s + %s (%d steps, euler, cfg 1); the base model input and any LoRAs stacked on it "
                   "are NOT used for pass 1, only for pass 2 / audio refine; pdd_nfe and the turbo sampler / scheduler do not apply",
-                  self.pih3_base_file, pih3_adapter_file(self.pih3_steps), self.pih3_steps)
+                  self.pih3_base_file, pih3_adapter_file(self.pih3_steps, self.pih3_version), self.pih3_steps)
         if self.shift_video != 12.0:
             _LOG.warning("pi-H3: shift_video is %.2f but the pi-H3 adapters are trained for 12.0", self.shift_video)
-        return model, pih3_sigmas(scheduler_cls, model, self.pih3_steps).clone().cpu()
+        return model, pih3_sigmas(scheduler_cls, model, self.pih3_steps, self.pih3_version).clone().cpu()
 
     def initialize_pih3_model(self, keep_head=False):
         """Pass-1 model in pi-H3 mode: the FL2VA base with the adapter patched in (cached across clips and jobs, so clip 2 reuses
@@ -1809,8 +1868,8 @@ class MasterEngine:
         self.initialize_model()
         pack = _pih3_pack()
         steps = check_pih3_steps(self.pih3_steps)
-        adapter = pih3_adapter_file(steps)
-        keep_dwd = bool(keep_head) or (self.pih3_refine and adapter == PIH3_ADAPTER_FILES[self.pih3_refine_steps])
+        adapter = pih3_adapter_file(steps, self.pih3_version)
+        keep_dwd = bool(keep_head) or (self.pih3_refine and adapter == pih3_adapter_file(self.pih3_refine_steps, self.pih3_version))
         key = (self.pih3_base_file, adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))
         patcher, hit = cache_pih3_model(key, lambda: load_pih3_model(
             pack, self.pih3_base_file, adapter, keep_dwd=keep_dwd, base_cache=_PIH3_BASE_CACHE,
@@ -1823,7 +1882,7 @@ class MasterEngine:
         self.pih3_raw = patcher
         shifted = self._apply_sigma_shift(patcher)
         scheduler_cls = nodes.NODE_CLASS_MAPPINGS["pi-Flow Scheduler"]
-        sigmas = pih3_sigmas(scheduler_cls, shifted, steps).clone().cpu()
+        sigmas = pih3_sigmas(scheduler_cls, shifted, steps, self.pih3_version).clone().cpu()
         self.pass1_sigmas = sigmas
         if self.sla_enabled:
             _LOG.info("pi-H3: sparse attention ON for pass 1 (%s)", f"piFlow's sol-attn recipe {PIH3_SPARSE}"
@@ -1841,7 +1900,7 @@ class MasterEngine:
         pack = _pih3_pack()
         if not hasattr(pack, "LakonLabAdapterLoader") or not hasattr(pack, "get_dwd_pixels"):
             raise pih3_missing_pack_error()
-        adapter = PIH3_ADAPTER_FILES[self.pih3_refine_steps]
+        adapter = pih3_adapter_file(self.pih3_refine_steps, self.pih3_version)
         key = (self.pih3_base_file, adapter, True, getattr(self, "pih3_adapter_key", ""))
         patcher, hit = cache_pih3_model(key, lambda: load_pih3_model(
             pack, self.pih3_base_file, adapter, keep_dwd=True, base_cache=_PIH3_BASE_CACHE,
@@ -2488,7 +2547,7 @@ class MasterEngine:
             if scheduler_cls is None:
                 raise pih3_missing_pack_error()
             steps, n = self.pih3_refine_steps, self.pih3_refine_tail
-            tail = pih3_tail_sigmas(pih3_sigmas(scheduler_cls, model, steps), n)
+            tail = pih3_tail_sigmas(pih3_sigmas(scheduler_cls, model, steps, self.pih3_version), n)
             _LOG.info("pi-H3 refine: pass 2 is the last %d step(s) of the %d-step pi-Flow grid on the shifted pass-2 model: %s "
                       "(pass2_denoise, pass2_steps and the pass-2 scheduler do not apply)", n, steps,
                       [round(float(x), 4) for x in tail])
@@ -2762,9 +2821,9 @@ class MasterEngine:
         if scheduler_cls is None:
             raise pih3_missing_pack_error()
         steps, tail, n = self.pih3_refine_steps, self.pih3_refine_tail, self.handover_steps
-        grid = pih3_sigmas(scheduler_cls, pika_model, steps)
+        grid = pih3_sigmas(scheduler_cls, pika_model, steps, self.pih3_version)
         handover_sigma = float(pih3_tail_sigmas(grid, tail)[0])
-        raw_t = pih3_raw_ts(steps)[steps - tail]
+        raw_t = pih3_raw_ts(steps, self.pih3_version)[steps - tail]
         ms = pika_model.get_model_object("model_sampling")
         sigmas = handover_pika_sigmas(ms, handover_sigma, raw_t, n)
         self.handover_sigma = handover_sigma

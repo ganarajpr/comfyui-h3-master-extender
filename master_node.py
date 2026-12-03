@@ -69,6 +69,9 @@ from .pdd_pure_engine import (
     PIH3_BASE_DEFAULT,
     PIH3_STEPS,
     check_pih3_steps,
+    check_pih3_version,
+    PIH3_VERSIONS,
+    PIH3_VERSION_DEFAULT,
     check_pih3_tail,
     pih3_missing_pack_error,
     pih3_pack_module,
@@ -616,6 +619,7 @@ class MiniMaxH3MasterExtender:
                 # --- Clip caching (appended after diversity_steps, before the time_gate_json socket) ---
                 "cache_clips": ("BOOLEAN", {"default": False, "label_on": "Cache clips: ON", "label_off": "Cache clips: OFF", "tooltip": "Cache clips: keep rendered clips on disk (output/MasterExtender_cache) and reuse them on the next run when the inputs match (validated clips, re-rolls, BUST). OFF (default): nothing is reused or kept across runs; the run chains through a scratch folder that is wiped at the start of every run. Read once when the run starts; set it before queueing."}),
                 "handover_pass1_steps": ("INT", {"default": 0, "min": 0, "max": 8, "step": 1, "tooltip": "Mid-run handover (Turbo LoRA pass 1 + pi-H3 refine only). 0 = off. N = pass 1 (Pika) runs N steps from sigma 1.0 and stops at the first sigma of pih3_refine_tail's grid (tail 2 of the 4-step grid -> 0.8993, tail 1 -> 0.6957) WITHOUT decoding or cleaning; the pi-H3 refine continues from that still-noisy video+audio latent for the last pih3_refine_tail steps (no re-noising). Pass 1 must be at the pass-2 size (no upscaler). Structure from Pika, detail from pi-H3. Clips chain from the previous clip's DWD pixels re-encoded by the VAE (never the noisy latent). Part of the pass-1 cache key when on."}),
+                "pih3_version": (list(PIH3_VERSIONS), {"default": PIH3_VERSION_DEFAULT, "tooltip": "pi-H3 mode and pi-H3 refine: which pi-H3 release runs. 1.0 DWD (default, our adapters so far) / 1.5 DWD: Lakonik's int8 ConvRot DWD adapters (pi_h3[_1_5]_Nstep_dwd_adapter_int8_convrot), frames from the DWD head. 1.5 / 1.0 LoRA (Kijai, VAE decode): Kijai's ComfyUI LoRAs of Lakonik's NON-DWD adapters (loras/pi-H3/minimax_pi_h3[_1_5]_Nstep_fl2va_pruned_rank_64_fp16), no pixel head, the clip is decoded by the video VAE. 1.5 uses the 1.5 schedule (max_raw_t 1.0, final step 0.5: 4-step grid 1.0, 0.968, 0.900, 0.667, 0). Part of the pass-1 cache key."}),
                 "time_gate_json": ("STRING", {"default": "", "forceInput": True, "tooltip": "Per-frame time-gated LoRA on pass 1 only. Empty = off. {\"lora\": \"h3\\\\action\\\\X.safetensors\", \"other_tokens\": 1.0, \"clips\": {\"0\": [[start_s, end_s, strength], ...]}}: clip index (0-based, clips_json order), spans in that clip's own seconds (0 = first new frame), strength per span. Clips not listed render without the LoRA. other_tokens = the LoRA scale on text and reference tokens; motion-context tokens get 0."}),
                 # --- Clips from the H3 Shot Writer (appended last; a socket, so it adds no widget value) ---
                 "pih3_adapter_json": ("STRING", {"default": "", "forceInput": True, "tooltip": "pi-H3 adapter experiments (socket, empty = the adapter as shipped). JSON: strength (scales the adapter's LoRA tensors), blocks (\"0-24\" / \"0-9,40-49\": only these transformer blocks get adapter weights, the rest keep the base model's), keep_base_audio_out (keep the base model's audio output layer), keep_base_final_layer, final_layer_mix (0-1: 1 = the adapter's final_layer as shipped, 0 = the base's, between = blend; audio_out excluded), final_layer_mix_parts (subset of adaln_proj, norm, video_out; default all), pre_loras ([[lora, strength], ...] merged into the base before the adapter), block_strength ({'0-24': 0.8}: factor on the adapter LoRA in those blocks), audio_channel_mix ({'k': 256, 'mix': 0}: on the k final-layer channels that feed audio most and video least, blend the adapter's adaln shift/scale toward the base), audio_mod_mix ({'blocks': '0-49', 'mix': 0, 'parts': ['shift','scale','gate']}: blend the adapter's AUDIO-modality block adaln rows toward the base), activation_probe ({'out': 'map.json'}: record per-block mean MLP activations on audio vs video tokens to ComfyUI/output/activation_probe/, pi-H3 pass 1 only, feed-forward chunking off), audio_neuron_mask ({'map': 'map.json', 'top': 0.05, 'ratio_min': 4, 'blocks': '17-49', 'factor': 0}: scale the adapter's LoRA on the audio-dominant MLP neurons of that probe map). Applies to the pi-H3 pass 1 and the pi-H3 refine."}),
@@ -777,6 +781,7 @@ class MiniMaxH3MasterExtender:
             if dual_mode or kwargs.get("dual_sampling") or kwargs.get("pass1_steps"):
                 _LOG.warning("HyperFlow Flash: dual sampling and pass1_steps are HyperFlow 8-step features and are ignored")
         pih3_base, pih3_steps = PIH3_BASE_DEFAULT, 2
+        pih3_version = check_pih3_version(kwargs.get("pih3_version") or PIH3_VERSION_DEFAULT)
         pass2_engine = kwargs.get("pass2_engine") if kwargs.get("pass2_engine") in PASS2_ENGINES else PASS2_ENGINE_LORA
         refine_steps, refine_tail = 2, 1
         pih3_refine = pass2_engine == PASS2_ENGINE_PIH3
@@ -1106,6 +1111,7 @@ class MiniMaxH3MasterExtender:
             pass2_engine=pass2_engine,
             pih3_refine_steps=refine_steps,
             pih3_refine_tail=refine_tail,
+            pih3_version=pih3_version,
             pih3_adapter_json=kwargs.get("pih3_adapter_json") or "",
             handoff_step=handoff_step,
             pass1_cfg=pass1_cfg,
@@ -1214,7 +1220,7 @@ class MiniMaxH3MasterExtender:
         if accel_mode == PIH3_ACCEL_MODE:
             # Only in pi-H3 mode, so pass-1 caches of every other mode keep their fingerprint. The pass-1 step-count and
             # sampler fields do not apply here, so they are taken out of the key: changing them must not re-render the draft.
-            p1_settings["pih3"] = [pih3_base, pih3_steps]
+            p1_settings["pih3"] = [pih3_base, pih3_steps] + ([pih3_version] if pih3_version != PIH3_VERSION_DEFAULT else [])
             p1_settings["pdd_nfe"] = "pi-h3"
             p1_settings["turbo_lora"], p1_settings["turbo_lora_strength"] = "none", 1.0
             p1_settings["sampler"], p1_settings["scheduler"] = "euler", "simple"
@@ -1240,7 +1246,8 @@ class MiniMaxH3MasterExtender:
         p1_settings = with_pass1_steps_p1_settings(p1_settings, engine.pass1_steps)
         if engine.handover_steps > 0:
             # A handover pass-1 latent is still noisy: it must never match a clean pass-1 cache entry (or a different split).
-            p1_settings["handover"] = [engine.handover_steps, refine_steps, refine_tail, pih3_base]
+            p1_settings["handover"] = [engine.handover_steps, refine_steps, refine_tail, pih3_base] + (
+                [pih3_version] if pih3_version != PIH3_VERSION_DEFAULT else [])
 
         def clip_p1_settings(index):
             if chain_memory_on and index > 0:
