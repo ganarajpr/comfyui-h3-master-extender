@@ -109,6 +109,25 @@ class AudioTokenGateParseTests(unittest.TestCase):
         body = SRC[s:e]
         self.assertNotIn("chroma_channels", body)
 
+    def test_pih3_recipes_parse_cleanly(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pih3_recipes", Path(__file__).resolve().parents[1] / "pih3_recipes.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        opt_v2_key = "1.5 DWD 4-step clean audio + balanced look (opt_v2, recommended)"
+        opt_v1_key = "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)"
+        self.assertIn(opt_v2_key, mod.PIH3_RECIPES)
+        self.assertIn(opt_v1_key, mod.PIH3_RECIPES)
+        o2 = P(mod.PIH3_RECIPES[opt_v2_key])
+        self.assertTrue(o2["keep_base_audio_out"])
+        self.assertEqual(o2["audio_token_mlp"], {"blocks": "46-49", "mix": -0.4, "sigma_max": 1.0})
+        self.assertEqual(o2["audio_final_adaln"], {"mix": 0.35, "parts": ["scale", "shift"], "sigma_max": 1.0})
+        self.assertEqual(o2["video_token_mlp"], {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7})
+        self.assertEqual(o2["dwd_rgb_fold"], {"contrast": 0.94, "lift": -0.012, "sat": 0.93})
+        o1 = P(mod.PIH3_RECIPES[opt_v1_key])
+        self.assertEqual(o1["audio_token_mlp"]["mix"], -0.35)
+        self.assertNotIn("dwd_rgb_fold", o1)
+
     def test_visual_opts_parse_and_validation(self):
         self.assertEqual(
             P('{"video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.7}}')["video_token_mlp"],
