@@ -560,7 +560,8 @@ def parse_pih3_adapter_opts(text):
                 raise ValueError("pih3_adapter_json: mod_edits.parts must be a subset of shift, scale, gate")
             outl.append({"modality": modality, "blocks": str(ed.get("blocks", "0-49")), "parts": parts,
                          "mix": min(1.0, max(-1.0, float(ed.get("mix", 1.0)))),   # 1 = adapter, 0 = base, < 0 past the base
-                         "gain": max(0.0, min(4.0, float(ed.get("gain", 1.0))))})  # multiplies the selected rows after the blend
+                         "gain": max(0.0, min(4.0, float(ed.get("gain", 1.0)))),  # multiplies the selected rows after the blend
+                         "chroma": _parse_chroma(ed.get("chroma"))})
         out["mod_edits"] = outl
     if "raw_context" in o:
         out["raw_context"] = bool(o["raw_context"])
@@ -1089,7 +1090,65 @@ def mod_rows(n_out, hidden, parts, tag, modalities=3, expand=6):
     return rows
 
 
-def edit_pih3_modality(patched, modality, blocks, parts, mix, gain):
+def _parse_chroma(c):
+    """mod_edits.chroma (founder 2026-12-03 saturation probe): restrict the edit to the hidden channels that move COLOUR
+    (saturation) more than brightness through the final layer. {"dirs": "colour_dirs.json" (in output/activation_probe/,
+    written by colour_dirs.py: per-latent-channel d_chroma / d_dark), "top": 0.1 (fraction of the 5376 channels, by chroma
+    score), "ratio_min": 1.0 (chroma score / brightness score at least this), "invert": false (true = the brightness-dominant
+    channels instead, as a control)}."""
+    if not c:
+        return None
+    c = dict(c)
+    return {"dirs": str(c.get("dirs", "colour_dirs.json")), "top": min(1.0, max(0.0, float(c.get("top", 0.1)))),
+            "ratio_min": float(c.get("ratio_min", 1.0)), "invert": bool(c.get("invert", False))}
+
+
+def _effective_weight(patched, key):
+    """A weight as the patched model will use it: the adapter's 'set' tensor when it replaces this weight, else the base."""
+    import comfy.utils
+    for entry in patched.patches.get(key, []):
+        p = entry[1]
+        if isinstance(p, tuple) and len(p) == 2 and p[0] == "set":
+            return p[1][0].float()
+    w = comfy.utils.get_attr(patched.model.diffusion_model, key[len("diffusion_model."):])
+    if hasattr(w, "dequantize"):
+        w = w.dequantize()
+    return w.float()
+
+
+def chroma_channels(patched, cfg):
+    """Hidden channels whose final-layer output column moves the latent along the colour direction more than along the
+    brightness direction. Column u_j = sum over the 2x2 patch of video_out.weight[c, :, j] (rows are channel-major:
+    c*pt*ph*pw) times the final RMSNorm gain g_j; chroma_j = |u_j . d_chroma|, bright_j = |u_j . d_dark| (unit directions).
+    Keeps channels with chroma_j / bright_j >= ratio_min, then the top fraction by chroma_j (or, invert, by bright_j among
+    channels with bright_j / chroma_j >= ratio_min)."""
+    import json as _json
+    import torch
+    import folder_paths
+    with open(os.path.join(folder_paths.get_output_directory(), "activation_probe", cfg["dirs"])) as fh:
+        d = _json.load(fh)
+    dc = torch.tensor(d["d_chroma"], dtype=torch.float32); dd = torch.tensor(d["d_dark"], dtype=torch.float32)
+    dc, dd = dc / dc.norm(), dd / dd.norm()
+    W = _effective_weight(patched, "diffusion_model.final_layer.video_out.weight").cpu()
+    g = _effective_weight(patched, "diffusion_model.final_layer.norm.weight").cpu()
+    c = dc.numel()
+    W = W[: c * 4]  # the plain head (a PDD bank stacks more)
+    U = W.reshape(c, 4, -1).sum(1) * g.unsqueeze(0)  # [24, hidden]
+    chroma = (dc @ U).abs(); bright = (dd @ U).abs()
+    eps = 1e-8
+    if cfg["invert"]:
+        score, ok = bright, bright / (chroma + eps) >= cfg["ratio_min"]
+    else:
+        score, ok = chroma, chroma / (bright + eps) >= cfg["ratio_min"]
+    idx = torch.nonzero(ok).flatten()
+    k = max(1, int(round(cfg["top"] * U.shape[1])))
+    idx = idx[torch.argsort(score[idx], descending=True)[:k]]
+    _LOG.info("pi-H3: chroma channels %s: %d eligible of %d, kept %d (chroma share of kept %.3f)", cfg, int(ok.sum()),
+              U.shape[1], idx.numel(), float(chroma[idx].sum() / chroma.sum()))
+    return sorted(int(i) for i in idx)
+
+
+def edit_pih3_modality(patched, modality, blocks, parts, mix, gain, chroma=None):
     """mod_edits: in the given blocks, for ONE modality's adaln rows (video / text / audio; shift/scale/gate parts):
     rows = gain * (mix*adapter + (1-mix)*base). Example: {"modality": "text", "blocks": "0-19", "parts": ["scale"],
     "gain": 1.3} makes text tokens' modulation 30% stronger in the early (text-grounding) blocks. Pure weight edit."""
@@ -1103,6 +1162,7 @@ def edit_pih3_modality(patched, modality, blocks, parts, mix, gain):
             sel.add(int(part))
     dm = patched.model.diffusion_model; n = 0
     hidden = comfy.utils.get_attr(dm, "final_layer.audio_out.weight").shape[1]
+    chans = set(chroma_channels(patched, chroma)) if chroma else None
     for key, plist in patched.patches.items():
         m = re.match(r"diffusion_model\.blocks\.(\d+)\.adaln_proj\.linear\.(weight|bias)$", key) if isinstance(key, str) else None
         if not m or int(m.group(1)) not in sel:
@@ -1113,7 +1173,10 @@ def edit_pih3_modality(patched, modality, blocks, parts, mix, gain):
                 continue
             ad = p[1][0]; base = comfy.utils.get_attr(dm, key[len("diffusion_model."):])
             if hasattr(base, "dequantize"): base = base.dequantize()
-            rows = torch.tensor(mod_rows(ad.shape[0], hidden, parts, MOD_TAGS[modality]), device=ad.device)
+            rl = mod_rows(ad.shape[0], hidden, parts, MOD_TAGS[modality])
+            if chans is not None:
+                rl = [r for r in rl if r % hidden in chans]
+            rows = torch.tensor(rl, device=ad.device)
             new = ad.float().clone()
             new[rows] = gain * (mix * ad.float()[rows] + (1 - mix) * base.float().to(ad.device)[rows])
             plist[i] = (entry[0], ("set", (new.to(ad.dtype),))) + tuple(entry[2:])
@@ -1138,6 +1201,7 @@ def blend_pih3_audio_modality(patched, blocks, mix, parts):
             sel.add(int(part))
     dm = patched.model.diffusion_model; n = 0
     hidden = comfy.utils.get_attr(dm, "final_layer.audio_out.weight").shape[1]
+    chans = set(chroma_channels(patched, chroma)) if chroma else None
     for key, plist in patched.patches.items():
         m = re.match(r"diffusion_model\.blocks\.(\d+)\.adaln_proj\.linear\.(weight|bias)$", key) if isinstance(key, str) else None
         if not m or int(m.group(1)) not in sel:
@@ -1324,7 +1388,7 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         if opts.get("audio_mod_mix"):
             amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
         for ed in opts.get("mod_edits") or []:
-            edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"])
+            edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"], ed.get("chroma"))
         if opts.get("audio_out_gain") is not None:
             scale_pih3_audio_out(patched, opts["audio_out_gain"])
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
@@ -1345,7 +1409,7 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
     if opts.get("audio_mod_mix"):
         amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
     for ed in opts.get("mod_edits") or []:
-        edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"])
+        edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"], ed.get("chroma"))
     if opts.get("audio_out_gain") is not None:
         scale_pih3_audio_out(patched, opts["audio_out_gain"])
     _LOG.info("pi-H3: loaded %s + %s (%d adapter tensors, %d dwd_ head tensors dropped)", base_file, adapter_file,
@@ -1367,7 +1431,7 @@ def _apply_pih3_post_opts(patched, opts):
     if opts.get("audio_mod_mix"):
         amm = opts["audio_mod_mix"]; blend_pih3_audio_modality(patched, amm["blocks"], amm["mix"], amm["parts"])
     for ed in opts.get("mod_edits") or []:
-        edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"])
+        edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"], ed.get("chroma"))
     if opts.get("audio_out_gain") is not None:
         scale_pih3_audio_out(patched, opts["audio_out_gain"])
 
