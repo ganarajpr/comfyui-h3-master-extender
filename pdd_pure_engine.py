@@ -417,7 +417,7 @@ def parse_pih3_adapter_opts(text):
                     "final_layer_mix_parts", "pre_loras", "block_strength",
                     "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
                     "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context", "colour_neurons",
-                    "audio_token_mlp", "audio_final_adaln"}
+                    "audio_token_mlp", "video_token_mlp", "audio_final_adaln", "dwd_norm_scale", "dwd_rgb_fold"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -585,27 +585,28 @@ def parse_pih3_adapter_opts(text):
                          "gain": max(0.0, min(4.0, float(ed.get("gain", 1.0)))),  # multiplies the selected rows after the blend
                          "chroma": _parse_chroma(ed.get("chroma"))})
         out["mod_edits"] = outl
-    if o.get("audio_token_mlp") is not None:
-        atm = dict(o["audio_token_mlp"])
-        bad_atm = set(atm) - {"blocks", "mix", "sigma_max"}
-        if bad_atm:
-            raise ValueError(f"pih3_adapter_json: audio_token_mlp unknown keys {sorted(bad_atm)}")
-        blk_str = str(atm.get("blocks", "46-49"))
-        idx = set()
-        for part in blk_str.split(","):
-            part = part.strip()
-            if "-" in part:
-                lo, hi = (int(x) for x in part.split("-"))
-                idx.update(range(lo, hi + 1))
-            elif part:
-                idx.add(int(part))
-        if not idx or min(idx) < 0 or max(idx) > 49:
-            raise ValueError("pih3_adapter_json: audio_token_mlp.blocks must name blocks within 0-49")
-        mix = min(1.0, max(-2.0, float(atm.get("mix", 0.0))))
-        sigma_max = float(atm.get("sigma_max", 1.0))
-        if not 0.0 < sigma_max <= 1.0:
-            raise ValueError("pih3_adapter_json: audio_token_mlp.sigma_max must be in (0, 1]")
-        out["audio_token_mlp"] = {"blocks": blk_str, "mix": mix, "sigma_max": sigma_max}
+    for _tk in ("audio_token_mlp", "video_token_mlp"):
+        if o.get(_tk) is not None:
+            atm = dict(o[_tk])
+            bad_atm = set(atm) - {"blocks", "mix", "sigma_max"}
+            if bad_atm:
+                raise ValueError(f"pih3_adapter_json: {_tk} unknown keys {sorted(bad_atm)}")
+            blk_str = str(atm.get("blocks", "46-49"))
+            idx = set()
+            for part in blk_str.split(","):
+                part = part.strip()
+                if "-" in part:
+                    lo, hi = (int(x) for x in part.split("-"))
+                    idx.update(range(lo, hi + 1))
+                elif part:
+                    idx.add(int(part))
+            if not idx or min(idx) < 0 or max(idx) > 49:
+                raise ValueError(f"pih3_adapter_json: {_tk}.blocks must name blocks within 0-49")
+            mix = min(1.0, max(-2.0, float(atm.get("mix", 0.0))))
+            sigma_max = float(atm.get("sigma_max", 1.0))
+            if not 0.0 < sigma_max <= 1.0:
+                raise ValueError(f"pih3_adapter_json: {_tk}.sigma_max must be in (0, 1]")
+            out[_tk] = {"blocks": blk_str, "mix": mix, "sigma_max": sigma_max}
     if o.get("audio_final_adaln") is not None:
         afa = dict(o["audio_final_adaln"])
         bad_afa = set(afa) - {"mix", "parts", "sigma_max"}
@@ -622,6 +623,26 @@ def parse_pih3_adapter_opts(text):
         if not 0.0 < sigma_max <= 1.0:
             raise ValueError("pih3_adapter_json: audio_final_adaln.sigma_max must be in (0, 1]")
         out["audio_final_adaln"] = {"mix": mix, "parts": sorted(set(parts)), "sigma_max": sigma_max}
+    if o.get("dwd_norm_scale") is not None:
+        dns = float(o["dwd_norm_scale"])
+        if not 0.1 < dns <= 2.0:
+            raise ValueError("pih3_adapter_json: dwd_norm_scale must be in (0.1, 2.0]")
+        out["dwd_norm_scale"] = dns
+    if o.get("dwd_rgb_fold") is not None:
+        drf = dict(o["dwd_rgb_fold"])
+        bad_drf = set(drf) - {"contrast", "lift", "sat"}
+        if bad_drf:
+            raise ValueError(f"pih3_adapter_json: dwd_rgb_fold unknown keys {sorted(bad_drf)}")
+        contrast = float(drf.get("contrast", 1.0))
+        lift = float(drf.get("lift", 0.0))
+        sat = float(drf.get("sat", 1.0))
+        if not 0.2 <= contrast <= 2.0:
+            raise ValueError("pih3_adapter_json: dwd_rgb_fold.contrast must be in [0.2, 2.0]")
+        if not -0.5 <= lift <= 0.5:
+            raise ValueError("pih3_adapter_json: dwd_rgb_fold.lift must be in [-0.5, 0.5]")
+        if not 0.0 <= sat <= 2.0:
+            raise ValueError("pih3_adapter_json: dwd_rgb_fold.sat must be in [0.0, 2.0]")
+        out["dwd_rgb_fold"] = {"contrast": contrast, "lift": lift, "sat": sat}
     if "raw_context" in o:
         out["raw_context"] = bool(o["raw_context"])
     return out
@@ -1558,8 +1579,9 @@ def _pih3_step_sigma(transformer_options):
     return float(s)
 
 
-def _pih3_audio_spans(mod_segments):
-    """Extract (start, stop, bool_mask_or_None) spans for audio tokens (mod_row % 3 == 2)."""
+def _pih3_modality_spans(mod_segments, tag):
+    """Extract (start, stop, bool_mask_or_None) spans for tokens with (mod_row % 3 == tag).
+    MiniMax H3 SEG_TAG: video=0, text=1, audio=2."""
     import torch
     spans = []
     for a, b, row in mod_segments:
@@ -1567,12 +1589,17 @@ def _pih3_audio_spans(mod_segments):
         if b <= a:
             continue
         if torch.is_tensor(row):
-            m = (row % 3) == AUDIO_MOD_TAG
+            m = (row % 3) == tag
             if bool(m.any()):
                 spans.append((a, b, m))
-        elif int(row) % 3 == AUDIO_MOD_TAG:
+        elif int(row) % 3 == tag:
             spans.append((a, b, None))
     return spans
+
+
+def _pih3_audio_spans(mod_segments):
+    """Extract (start, stop, bool_mask_or_None) spans for audio tokens (mod_row % 3 == 2)."""
+    return _pih3_modality_spans(mod_segments, AUDIO_MOD_TAG)
 
 
 def _pih3_minimax_helpers():
@@ -1599,20 +1626,48 @@ def _pih3_minimax_helpers():
         return _mod_scale_shift, _mod_gate, _pdd_head
 
 
-def patch_pih3_audio_token_mlp(patched, blocks, mix, sigma_max=1.0):
-    """audio_token_mlp: wrap diffusion_model.blocks.{n}.forward via ModelPatcher.add_object_patch so ONLY audio tokens
-    (mod_row % 3 == 2) blend their MLP output with the unpatched base FL2VA MLP: mix*adapter + (1-mix)*base.
-    Video and text tokens in block n are bit-for-bit untouched."""
+def _pih3_base_mlp_chunked(h_tok, w1, b1, w2, b2, chunk=8192):
+    """Run base FL2VA SwiGLU MLP on h_tok in chunks so large video streams (45k-95k tokens at 720p) never spike VRAM."""
     import torch
     import torch.nn.functional as F
+    n = int(h_tok.shape[0])
+    if n <= chunk:
+        y = F.linear(h_tok, w1, b1)
+        gate, up = y.chunk(2, dim=-1)
+        act = F.silu(gate).mul_(up)
+        del y, gate, up
+        out = F.linear(act, w2, b2)
+        del act
+        return out
+    out = torch.empty((n, w2.shape[0]), dtype=h_tok.dtype, device=h_tok.device)
+    for i in range(0, n, chunk):
+        j = min(i + chunk, n)
+        y = F.linear(h_tok[i:j], w1, b1)
+        gate, up = y.chunk(2, dim=-1)
+        act = F.silu(gate).mul_(up)
+        del y, gate, up
+        out[i:j] = F.linear(act, w2, b2)
+        del act
+    return out
+
+
+def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
+    """Unified token-gated MLP patcher supporting audio_token_mlp (tag=2), video_token_mlp (tag=0), or BOTH
+    composing cleanly on the same transformer block without double-wrapping DiTBlock.forward.
+    Unselected modalities (and text tokens, tag=1) are bit-for-bit untouched."""
+    import torch
     _mod_scale_shift, _mod_gate, _ = _pih3_minimax_helpers()
     dm = patched.model.diffusion_model
-    sel = sorted(_parse_block_set(blocks))
     n_blocks = len(dm.blocks)
+
+    aud_blocks = _parse_block_set(audio_cfg["blocks"]) if audio_cfg else set()
+    vid_blocks = _parse_block_set(video_cfg["blocks"]) if video_cfg else set()
+    all_blocks = sorted(b for b in (aud_blocks | vid_blocks) if 0 <= b < n_blocks)
+    if not all_blocks:
+        return patched
+
     n_patched = 0
-    for n in sel:
-        if not 0 <= n < n_blocks:
-            continue
+    for n in all_blocks:
         blk = dm.blocks[n]
         base_fc1 = _pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.weight").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
         base_fc2 = _pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.weight").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
@@ -1623,8 +1678,14 @@ def patch_pih3_audio_token_mlp(patched, blocks, mix, sigma_max=1.0):
         base_b2 = (_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.bias").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
                    if b2_attr is not None else None)
 
-        def _make_forward(block, fc1_w, fc2_w, fc1_b, fc2_b):
-            def _audio_mlp_forward(x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
+        specs = []
+        if n in aud_blocks:
+            specs.append((AUDIO_MOD_TAG, float(audio_cfg["mix"]), float(audio_cfg.get("sigma_max", 1.0))))
+        if n in vid_blocks:
+            specs.append((0, float(video_cfg["mix"]), float(video_cfg.get("sigma_max", 1.0))))
+
+        def _make_forward(block, fc1_w, fc2_w, fc1_b, fc2_b, block_specs):
+            def _token_mlp_forward(x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
                 attn_fn = block.attn if attention is None else attention
                 shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
                 h = _mod_scale_shift(block.norm1(x), shift_msa, scale_msa, mod_segments)
@@ -1633,61 +1694,138 @@ def patch_pih3_audio_token_mlp(patched, blocks, mix, sigma_max=1.0):
                 mlp_out = block.mlp(h)
 
                 sig = _pih3_step_sigma(transformer_options)
-                if sig is None or sig <= sigma_max:
+                active = [(tag, mix) for tag, mix, smax in block_specs if (sig is None or sig <= smax)]
+                if active:
                     with _pih3_outside_malloc_graph():
-                        spans = _pih3_audio_spans(mod_segments)
-                        if spans:
+                        work = []
+                        for tag, mix in active:
+                            spans = _pih3_modality_spans(mod_segments, tag)
+                            if spans:
+                                work.append((mix, spans))
+                        if work:
                             dev = h.device
                             cdtype = h.dtype if h.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float16
-                            if len(spans) == 1 and spans[0][2] is None:
-                                a, b, _ = spans[0]
-                                h_aud = h[a:b].to(cdtype)
-                            else:
-                                h_aud = torch.cat([h[a:b] if m is None else h[a:b][m] for a, b, m in spans], dim=0).to(cdtype)
                             w1 = fc1_w.to(device=dev, dtype=cdtype)
                             b1 = fc1_b.to(device=dev, dtype=cdtype) if fc1_b is not None else None
-                            y = F.linear(h_aud, w1, b1)
-                            del w1, b1, h_aud
-                            gate, up = y.chunk(2, dim=-1)
-                            act = F.silu(gate).mul_(up)
-                            del y, gate, up
                             w2 = fc2_w.to(device=dev, dtype=cdtype)
                             b2 = fc2_b.to(device=dev, dtype=cdtype) if fc2_b is not None else None
-                            base_out = F.linear(act, w2, b2)
-                            del w2, b2, act
-
-                            if len(spans) == 1 and spans[0][2] is None:
-                                a, b, _ = spans[0]
-                                blended = (mix * mlp_out[a:b].float() + (1.0 - mix) * base_out.float()).to(mlp_out.dtype)
-                                mlp_out[a:b].copy_(blended)
-                                del blended
-                            else:
-                                off = 0
-                                for a, b, m in spans:
-                                    seg_out = mlp_out[a:b]
-                                    if m is None:
-                                        k = b - a
-                                        blended = (mix * seg_out.float() + (1.0 - mix) * base_out[off:off + k].float()).to(mlp_out.dtype)
-                                        seg_out.copy_(blended)
-                                        del blended
-                                        off += k
-                                    else:
-                                        idx_t = torch.nonzero(m, as_tuple=False).squeeze(-1)
-                                        k = int(idx_t.numel())
-                                        blended = (mix * seg_out[idx_t].float() + (1.0 - mix) * base_out[off:off + k].float()).to(mlp_out.dtype)
-                                        seg_out[idx_t] = blended
-                                        del blended, idx_t
-                                        off += k
-                            del base_out
+                            for mix, spans in work:
+                                if len(spans) == 1 and spans[0][2] is None:
+                                    a, b, _ = spans[0]
+                                    base_out = _pih3_base_mlp_chunked(h[a:b].to(cdtype), w1, b1, w2, b2)
+                                    blended = (mix * mlp_out[a:b].float() + (1.0 - mix) * base_out.float()).to(mlp_out.dtype)
+                                    mlp_out[a:b].copy_(blended)
+                                    del base_out, blended
+                                else:
+                                    h_tok = torch.cat([h[a:b] if m is None else h[a:b][m] for a, b, m in spans], dim=0).to(cdtype)
+                                    base_out = _pih3_base_mlp_chunked(h_tok, w1, b1, w2, b2)
+                                    del h_tok
+                                    off = 0
+                                    for a, b, m in spans:
+                                        seg_out = mlp_out[a:b]
+                                        if m is None:
+                                            k = b - a
+                                            blended = (mix * seg_out.float() + (1.0 - mix) * base_out[off:off + k].float()).to(mlp_out.dtype)
+                                            seg_out.copy_(blended)
+                                            del blended
+                                            off += k
+                                        else:
+                                            idx_t = torch.nonzero(m, as_tuple=False).squeeze(-1)
+                                            k = int(idx_t.numel())
+                                            blended = (mix * seg_out[idx_t].float() + (1.0 - mix) * base_out[off:off + k].float()).to(mlp_out.dtype)
+                                            seg_out[idx_t] = blended
+                                            del blended, idx_t
+                                            off += k
+                                    del base_out
+                            del w1, b1, w2, b2
                 return _mod_gate(x, gate_mlp, mlp_out, mod_segments)
-            return _audio_mlp_forward
+            return _token_mlp_forward
 
         patched.add_object_patch(f"diffusion_model.blocks.{n}.forward",
-                                 _make_forward(blk, base_fc1, base_fc2, base_b1, base_b2))
+                                 _make_forward(blk, base_fc1, base_fc2, base_b1, base_b2, tuple(specs)))
         n_patched += 1
-    _LOG.info("pi-H3: audio_token_mlp blocks=%s mix=%.2f sigma_max=%.3f patched %d blocks (audio tokens only)",
-              blocks, mix, sigma_max, n_patched)
+    _LOG.info("pi-H3: token_mlp audio=%s video=%s patched %d blocks", audio_cfg, video_cfg, n_patched)
     return patched
+
+
+def patch_pih3_audio_token_mlp(patched, blocks, mix, sigma_max=1.0):
+    """audio_token_mlp: wrap diffusion_model.blocks.{n}.forward so ONLY audio tokens (mod_row % 3 == 2) blend
+    their MLP output with base FL2VA MLP: mix*adapter + (1-mix)*base."""
+    return patch_pih3_token_mlps(patched, audio_cfg={"blocks": blocks, "mix": mix, "sigma_max": sigma_max})
+
+
+def patch_pih3_video_token_mlp(patched, blocks, mix, sigma_max=1.0):
+    """video_token_mlp: wrap diffusion_model.blocks.{n}.forward so ONLY video tokens (mod_row % 3 == 0) blend
+    their MLP output with base FL2VA MLP when sigma <= sigma_max."""
+    return patch_pih3_token_mlps(patched, video_cfg={"blocks": blocks, "mix": mix, "sigma_max": sigma_max})
+
+
+def edit_pih3_dwd_norm_scale(dwd_sd, scale):
+    """dwd_norm_scale: scale (1 + scale_vec) in MiniMaxH3DWDNormOut by `scale`, i.e.
+    scale_vec' = scale * scale_vec + (scale - 1). Acts on the first half of dwd_norm_out.linear.{weight,bias}."""
+    import torch
+    g = float(scale)
+    wk, bk = "dwd_norm_out.linear.weight", "dwd_norm_out.linear.bias"
+    if wk not in dwd_sd:
+        _LOG.warning("pi-H3: dwd_norm_scale %.3f skipped (%s missing from dwd_sd)", g, wk)
+        return dwd_sd
+    w = dwd_sd[wk]
+    half = w.shape[0] // 2
+    w_new = w.float().clone()
+    w_new[:half] *= g
+    dwd_sd[wk] = w_new.to(w.dtype)
+    if bk in dwd_sd:
+        b = dwd_sd[bk]
+        b_new = b.float().clone()
+        b_new[:half] = b_new[:half] * g + (g - 1.0)
+        dwd_sd[bk] = b_new.to(b.dtype)
+    else:
+        b_new = torch.zeros(w.shape[0], dtype=torch.float32, device=w.device)
+        b_new[:half] = g - 1.0
+        dwd_sd[bk] = b_new.to(w.dtype)
+    _LOG.info("pi-H3: dwd_norm_scale %.3f applied to dwd_norm_out.linear (half=%d)", g, half)
+    return dwd_sd
+
+
+def edit_pih3_dwd_rgb_fold(dwd_sd, contrast=1.0, lift=0.0, sat=1.0):
+    """dwd_rgb_fold: exact affine RGB transform rgb' = contrast * M_sat @ (rgb - 0.5) + 0.5 + lift folded directly into
+    dwd_pixel_refiner.{proj_out, first_frame_proj_out} BEFORE sol_h3's COLOR_STD/COLOR_MEAN codec and clamp(-1, 1).
+    Zero runtime overhead and recovers shadow detail before clipping."""
+    import torch
+    color_mean = torch.tensor((-0.03, -0.088, -0.188), dtype=torch.float64)
+    color_std = torch.tensor((0.458, 0.448, 0.45), dtype=torch.float64)
+    a = 0.5 * color_std
+    b0 = 0.5 * (color_mean + 1.0)
+
+    lw = torch.tensor((0.2126, 0.7152, 0.0722), dtype=torch.float64)
+    c, lf, s = float(contrast), float(lift), float(sat)
+    m_sat = s * torch.eye(3, dtype=torch.float64) + (1.0 - s) * torch.ones((3, 1), dtype=torch.float64) * lw[None, :]
+    M = c * m_sat
+    d = (0.5 + lf) - M @ torch.full((3,), 0.5, dtype=torch.float64)
+
+    # y_raw'_i = sum_j (M_ij * a_j / a_i) * y_raw_j + (sum_j M_ij * b0_j + d_i - b0_i) / a_i
+    M_y = (M * (a[None, :] / a[:, None])).to(torch.float32)
+    d_y = ((M @ b0 + d - b0) / a).to(torch.float32)
+
+    n_folded = 0
+    for prefix in ("dwd_pixel_refiner.proj_out", "dwd_pixel_refiner.first_frame_proj_out"):
+        wk, bk = f"{prefix}.weight", f"{prefix}.bias"
+        if wk not in dwd_sd or bk not in dwd_sd:
+            continue
+        W, B = dwd_sd[wk], dwd_sd[bk]
+        if W.shape[0] % 3 != 0 or B.shape[0] != W.shape[0]:
+            raise ValueError(f"dwd_rgb_fold: unexpected shapes for {prefix}: W={tuple(W.shape)}, B={tuple(B.shape)}")
+        K, D = W.shape[0] // 3, W.shape[1]
+        my = M_y.to(device=W.device)
+        dy = d_y.to(device=B.device)
+        W_new = torch.einsum("ij,jkd->ikd", my, W.float().view(3, K, D)).reshape_as(W).to(W.dtype)
+        B_new = (torch.einsum("ij,jk->ik", my, B.float().view(3, K)) + dy[:, None]).reshape_as(B).to(B.dtype)
+        dwd_sd[wk] = W_new
+        dwd_sd[bk] = B_new
+        n_folded += 1
+    _LOG.info("pi-H3: dwd_rgb_fold contrast=%.3f lift=%.4f sat=%.3f folded into %d DWD pixel projections",
+              c, lf, s, n_folded)
+    return dwd_sd
 
 
 def patch_pih3_audio_final_adaln(patched, mix, parts=("shift", "scale"), sigma_max=1.0):
@@ -1849,6 +1987,11 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
         dwd_sd = {k: adapter_sd.pop(k) for k in list(adapter_sd) if k.startswith("dwd_")}
         patched = pack.patch_model_with_adapter(model, adapter_sd, key_mapping, float(strength))
         if dwd_sd:
+            if opts.get("dwd_norm_scale") is not None:
+                edit_pih3_dwd_norm_scale(dwd_sd, opts["dwd_norm_scale"])
+            if opts.get("dwd_rgb_fold") is not None:
+                drf = opts["dwd_rgb_fold"]
+                edit_pih3_dwd_rgb_fold(dwd_sd, drf["contrast"], drf["lift"], drf["sat"])
             patched = mod.DWD_HEAD_PATCHES[image_model](patched, dwd_sd, mod.load_adapter_module)
         _apply_pih3_post_opts(patched, opts)
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
@@ -1883,9 +2026,8 @@ def _apply_pih3_post_opts(patched, opts):
         edit_pih3_modality(patched, ed["modality"], ed["blocks"], ed["parts"], ed["mix"], ed["gain"], ed.get("chroma"))
     if opts.get("audio_out_gain") is not None:
         scale_pih3_audio_out(patched, opts["audio_out_gain"])
-    if opts.get("audio_token_mlp"):
-        atm = opts["audio_token_mlp"]
-        patch_pih3_audio_token_mlp(patched, atm["blocks"], atm["mix"], atm.get("sigma_max", 1.0))
+    if opts.get("audio_token_mlp") or opts.get("video_token_mlp"):
+        patch_pih3_token_mlps(patched, audio_cfg=opts.get("audio_token_mlp"), video_cfg=opts.get("video_token_mlp"))
     if opts.get("audio_final_adaln"):
         afa = opts["audio_final_adaln"]
         patch_pih3_audio_final_adaln(patched, afa["mix"], afa.get("parts", ["shift", "scale"]), afa.get("sigma_max", 1.0))

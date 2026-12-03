@@ -33,9 +33,15 @@ for fn in (
     "_pih3_get_attr",
     "_pih3_base_tensor",
     "_pih3_step_sigma",
+    "_pih3_modality_spans",
     "_pih3_audio_spans",
     "_pih3_minimax_helpers",
+    "_pih3_base_mlp_chunked",
+    "patch_pih3_token_mlps",
     "patch_pih3_audio_token_mlp",
+    "patch_pih3_video_token_mlp",
+    "edit_pih3_dwd_norm_scale",
+    "edit_pih3_dwd_rgb_fold",
     "patch_pih3_audio_final_adaln",
 ):
     s = SRC.index(f"def {fn}")
@@ -102,6 +108,32 @@ class AudioTokenGateParseTests(unittest.TestCase):
         e = SRC.index("\ndef ", s + 5)
         body = SRC[s:e]
         self.assertNotIn("chroma_channels", body)
+
+    def test_visual_opts_parse_and_validation(self):
+        self.assertEqual(
+            P('{"video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.7}}')["video_token_mlp"],
+            {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.7},
+        )
+        self.assertEqual(P('{"dwd_norm_scale": 0.85}')["dwd_norm_scale"], 0.85)
+        self.assertEqual(
+            P('{"dwd_rgb_fold": {"contrast": 0.88, "lift": 0.025, "sat": 0.92}}')["dwd_rgb_fold"],
+            {"contrast": 0.88, "lift": 0.025, "sat": 0.92},
+        )
+        self.assertEqual(
+            P('{"dwd_rgb_fold": {}}')["dwd_rgb_fold"],
+            {"contrast": 1.0, "lift": 0.0, "sat": 1.0},
+        )
+        for bad in (
+            '{"video_token_mlp": {"sigma_max": 0}}',
+            '{"dwd_norm_scale": 0.1}',
+            '{"dwd_norm_scale": 2.5}',
+            '{"dwd_rgb_fold": {"contrast": 0.1}}',
+            '{"dwd_rgb_fold": {"lift": 0.8}}',
+            '{"dwd_rgb_fold": {"sat": -0.1}}',
+            '{"dwd_rgb_fold": {"gamma": 1.0}}',
+        ):
+            with self.assertRaises(ValueError):
+                P(bad)
 
 
 @unittest.skipIf(torch is None, "torch not installed here; run with ComfyUI python")
@@ -338,6 +370,103 @@ class AudioTokenGateRuntimeTests(unittest.TestCase):
         vlo, alo = fn_sig(x, t_emb, vseg, aseg, 0.3, None, grids)
         self.assertTrue(torch.equal(vlo, v_ad))
         self.assertTrue(torch.allclose(alo, a_base, atol=1e-5))
+
+    def test_audio_and_video_token_mlp_compose_on_same_block(self):
+        torch.manual_seed(2)
+        blk = self._build_block()
+        base_fc1 = blk.mlp.fc1.weight.detach().clone()
+        base_fc2 = blk.mlp.fc2.weight.detach().clone()
+        dm = type("DM", (), {"blocks": nn.ModuleList([blk])})()
+
+        patcher = FakePatcher(dm)
+        NS["patch_pih3_token_mlps"](
+            patcher,
+            audio_cfg={"blocks": "0", "mix": -0.5, "sigma_max": 1.0},
+            video_cfg={"blocks": "0", "mix": 0.5, "sigma_max": 0.70},
+        )
+
+        with torch.no_grad():
+            ad_fc1 = torch.randn_like(base_fc1)
+            ad_fc2 = torch.randn_like(base_fc2)
+            blk.mlp.fc1.weight.copy_(ad_fc1)
+            blk.mlp.fc2.weight.copy_(ad_fc2)
+
+        x = torch.randn(14, 8)
+        t_emb = torch.randn(2, 6)
+        segs = [(0, 4, 1), (4, 10, 0), (10, 14, 5)]  # text, video, audio
+
+        out_ad = blk.forward(x.clone(), t_emb, segs, None, {"sigmas": torch.tensor([0.9])})
+        with torch.no_grad():
+            blk.mlp.fc1.weight.copy_(base_fc1)
+            blk.mlp.fc2.weight.copy_(base_fc2)
+        out_base = blk.forward(x.clone(), t_emb, segs, None, {"sigmas": torch.tensor([0.9])})
+        with torch.no_grad():
+            blk.mlp.fc1.weight.copy_(ad_fc1)
+            blk.mlp.fc2.weight.copy_(ad_fc2)
+
+        fn = patcher.object_patches["diffusion_model.blocks.0.forward"]
+
+        # At sigma=0.9 (> 0.70): audio blended (-0.5), video & text bit-for-bit untouched
+        out_s9 = fn(x.clone(), t_emb, segs, None, {"sigmas": torch.tensor([0.9])})
+        self.assertTrue(torch.equal(out_s9[:10], out_ad[:10]))
+        self.assertTrue(torch.allclose(out_s9[10:], -0.5 * out_ad[10:] + 1.5 * out_base[10:], atol=1e-2, rtol=1e-2))
+
+        # At sigma=0.6667 (<= 0.70): text untouched, video blended (0.5), audio blended (-0.5)
+        out_s6 = fn(x.clone(), t_emb, segs, None, {"sigmas": torch.tensor([0.6667])})
+        self.assertTrue(torch.equal(out_s6[:4], out_ad[:4]))
+        self.assertTrue(torch.allclose(out_s6[4:10], 0.5 * out_ad[4:10] + 0.5 * out_base[4:10], atol=1e-2, rtol=1e-2))
+        self.assertTrue(torch.allclose(out_s6[10:], -0.5 * out_ad[10:] + 1.5 * out_base[10:], atol=1e-2, rtol=1e-2))
+
+    def test_dwd_norm_scale_exact(self):
+        torch.manual_seed(3)
+        hidden, t_dim = 16, 8
+        w = torch.randn(2 * hidden, t_dim)
+        b = torch.randn(2 * hidden)
+        sd_orig = {"dwd_norm_out.linear.weight": w.clone(), "dwd_norm_out.linear.bias": b.clone()}
+        sd_edit = {"dwd_norm_out.linear.weight": w.clone(), "dwd_norm_out.linear.bias": b.clone()}
+        g = 0.85
+        NS["edit_pih3_dwd_norm_scale"](sd_edit, g)
+
+        t_emb = torch.randn(3, t_dim)
+        x = torch.randn(5, hidden)
+        ln_x = F.layer_norm(x, (hidden,), eps=1e-6)
+
+        s0, sh0 = F.linear(F.silu(t_emb), sd_orig["dwd_norm_out.linear.weight"], sd_orig["dwd_norm_out.linear.bias"]).chunk(2, dim=-1)
+        s1, sh1 = F.linear(F.silu(t_emb), sd_edit["dwd_norm_out.linear.weight"], sd_edit["dwd_norm_out.linear.bias"]).chunk(2, dim=-1)
+
+        self.assertTrue(torch.allclose(sh1, sh0, atol=1e-6))
+        self.assertTrue(torch.allclose(1.0 + s1, g * (1.0 + s0), atol=1e-5))
+        y_expected = ln_x * (g * (1.0 + s0[1])) + sh0[1]
+        y_actual = ln_x * (1.0 + s1[1]) + sh1[1]
+        self.assertTrue(torch.allclose(y_actual, y_expected, atol=1e-5))
+
+    def test_dwd_rgb_fold_exact(self):
+        torch.manual_seed(4)
+        D = 12
+        # Mirror sol_h3.py exact shapes: first_frame (3*256), proj_out (3*1024)
+        sd_orig = {
+            "dwd_pixel_refiner.first_frame_proj_out.weight": torch.randn(3 * 256, D),
+            "dwd_pixel_refiner.first_frame_proj_out.bias": torch.randn(3 * 256),
+            "dwd_pixel_refiner.proj_out.weight": torch.randn(3 * 1024, D),
+            "dwd_pixel_refiner.proj_out.bias": torch.randn(3 * 1024),
+        }
+        sd_fold = {k: v.clone() for k, v in sd_orig.items()}
+        contrast, lift, sat = 0.88, 0.025, 0.92
+        NS["edit_pih3_dwd_rgb_fold"](sd_fold, contrast=contrast, lift=lift, sat=sat)
+
+        mean = torch.tensor((-0.03, -0.088, -0.188)).view(1, 3, 1)
+        std = torch.tensor((0.458, 0.448, 0.45)).view(1, 3, 1)
+        lw = torch.tensor((0.2126, 0.7152, 0.0722))
+        m_sat = sat * torch.eye(3) + (1.0 - sat) * torch.ones(3, 1) * lw[None, :]
+
+        y_in = torch.randn(5, D)
+        for prefix, k_pix in (("dwd_pixel_refiner.first_frame_proj_out", 256), ("dwd_pixel_refiner.proj_out", 1024)):
+            raw_orig = F.linear(y_in, sd_orig[f"{prefix}.weight"], sd_orig[f"{prefix}.bias"]).view(5, 3, k_pix)
+            raw_fold = F.linear(y_in, sd_fold[f"{prefix}.weight"], sd_fold[f"{prefix}.bias"]).view(5, 3, k_pix)
+            rgb_orig = 0.5 * (raw_orig * std + mean + 1.0)
+            rgb_fold = 0.5 * (raw_fold * std + mean + 1.0)
+            rgb_exp = contrast * torch.einsum("ij,njk->nik", m_sat, rgb_orig - 0.5) + 0.5 + lift
+            self.assertTrue(torch.allclose(rgb_fold, rgb_exp, atol=1e-5), f"mismatch on {prefix}")
 
 
 if __name__ == "__main__":
