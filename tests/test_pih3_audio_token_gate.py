@@ -37,6 +37,9 @@ for fn in (
     "_pih3_audio_spans",
     "_pih3_minimax_helpers",
     "_pih3_base_mlp_chunked",
+    "_pih3_pinned_copy",
+    "_pih3_lora_factors",
+    "_pih3_base_mlp_lowrank",
     "patch_pih3_token_mlps",
     "patch_pih3_audio_token_mlp",
     "patch_pih3_video_token_mlp",
@@ -435,6 +438,51 @@ class AudioTokenGateRuntimeTests(unittest.TestCase):
         self.assertTrue(torch.equal(out_s6[:4], out_ad[:4]))
         self.assertTrue(torch.allclose(out_s6[4:10], 0.5 * out_ad[4:10] + 0.5 * out_base[4:10], atol=1e-2, rtol=1e-2))
         self.assertTrue(torch.allclose(out_s6[10:], -0.5 * out_ad[10:] + 1.5 * out_base[10:], atol=1e-2, rtol=1e-2))
+
+    def test_lowrank_base_path_matches_dense_base_path(self):
+        """A block whose adapter is a plain LoRA: the low-rank base path (patched layers minus the LoRA term) gives the same
+        output as the dense path that runs the stored base weights."""
+        torch.manual_seed(4)
+        blk = self._build_block()
+        base_fc1 = blk.mlp.fc1.weight.detach().clone()
+        base_fc2 = blk.mlp.fc2.weight.detach().clone()
+        dm = type("DM", (), {"blocks": nn.ModuleList([blk])})()
+        r = 3
+
+        class Lora:
+            name = "lora"
+            def __init__(self, up, down, alpha):
+                self.weights = (up, down, alpha, None, None, None)
+
+        u1, d1 = torch.randn(base_fc1.shape[0], r), torch.randn(r, base_fc1.shape[1])
+        u2, d2 = torch.randn(base_fc2.shape[0], r), torch.randn(r, base_fc2.shape[1])
+        alpha, strength = 1.5, 0.8
+        cfgs = dict(audio_cfg={"blocks": "0", "mix": -0.4, "sigma_max": 1.0}, video_cfg={"blocks": "0", "mix": 0.5, "sigma_max": 0.7})
+
+        dense = FakePatcher(dm)  # no .patches -> dense base-weight path
+        NS["patch_pih3_token_mlps"](dense, **cfgs)
+        lowrank = FakePatcher(dm)
+        lowrank.patches = {"diffusion_model.blocks.0.mlp.fc1.weight": [(strength, Lora(u1, d1, alpha), 1.0, None, None)],
+                           "diffusion_model.blocks.0.mlp.fc2.weight": [(strength, Lora(u2, d2, alpha), 1.0, None, None)]}
+        NS["patch_pih3_token_mlps"](lowrank, **cfgs)
+        # a "set" (full replacement) patch is not low-rank: dense path
+        setp = FakePatcher(dm)
+        setp.patches = {"diffusion_model.blocks.0.mlp.fc1.weight": [(1.0, ("set", (base_fc1,)), 1.0, None, None)]}
+        self.assertIsNone(NS["_pih3_lora_factors"](setp, "blocks.0.mlp.fc1.weight"))
+
+        with torch.no_grad():  # the adapter-patched weights the model would run with
+            blk.mlp.fc1.weight.copy_(base_fc1 + strength * alpha / r * (u1 @ d1))
+            blk.mlp.fc2.weight.copy_(base_fc2 + strength * alpha / r * (u2 @ d2))
+
+        x = torch.randn(14, 8)
+        t_emb = torch.randn(2, 6)
+        row_t = torch.tensor([0, 2, 1, 5, 3, 2], dtype=torch.long)
+        for segs in ([(0, 4, 1), (4, 10, 0), (10, 14, 5)], [(0, 4, 0), (4, 10, row_t), (10, 14, 1)]):
+            for sig in (0.9, 0.6667):
+                opts = {"sigmas": torch.tensor([sig])}
+                out_d = dense.object_patches["diffusion_model.blocks.0.forward"](x.clone(), t_emb, segs, None, opts)
+                out_l = lowrank.object_patches["diffusion_model.blocks.0.forward"](x.clone(), t_emb, segs, None, opts)
+                self.assertTrue(torch.allclose(out_l, out_d, atol=2e-2, rtol=2e-2), (segs, sig, (out_l - out_d).abs().max()))
 
     def test_dwd_norm_scale_exact(self):
         torch.manual_seed(3)
