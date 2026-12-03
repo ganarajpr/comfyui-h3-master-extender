@@ -1093,6 +1093,16 @@ app.registerExtension({
             const isCfg = () => isCfgMode(getW("accel_mode", ""));
             const isCfgHandoff = () => isCfgHandoffMode(getW("accel_mode", ""));
             const isHyperflow = () => isHyperflowMode(getW("accel_mode", ""));
+            // What the current settings actually run, so the panel shows only the rows that apply (founder 2026-12-03:
+            // "whats the point of showing pass 2 stuff if you are doing a 1 pass render").
+            const pass2On = () => !String(getW("pass2_resolution", "")).startsWith("off");
+            const pih3RefineOn = () => pass2On() && getW("pass2_engine", "") === PASS2_ENGINE_PIH3;
+            const sizeOf = (r) => { const m = /^(\d+)x(\d+)/.exec(String(r || "")); return m ? `${m[1]}x${m[2]}` : String(r || ""); };
+            // The 3D latent upscaler runs only between two passes of different sizes.
+            const upscalerUsed = () => pass2On() && sizeOf(getW("pass1_resolution")) !== sizeOf(getW("pass2_resolution"));
+            const pih3Used = () => isPih3() || pih3RefineOn();
+            // DWD adapters output pixels from their own head: the video VAE (and a 2x final decode) is not used.
+            const dwdFrames = () => pih3RefineOn() || (isPih3() && !pass2On() && String(getW("pih3_version", "1.0 DWD")).includes("DWD"));
 
             function bindSelect(name, opts = {}) {
                 const w = W(name);
@@ -1137,13 +1147,13 @@ app.registerExtension({
             function engineSummary() {
                 const steps = getW("pdd_nfe", "6");
                 const p2 = String(getW("pass2_lora", "none"));
-                const p2note = getW("pass2_engine", "") === PASS2_ENGINE_PIH3 ? ` · refine pi-H3 DWD ${getW("pih3_refine_steps", 2)}-step, last ${getW("pih3_refine_tail", 1)} (no VAE decode)` : p2 !== "none" ? ` · refine ${shortModelName(p2)}${String(getW("pass2_lora_mode", "")).startsWith("replace") ? " (replace)" : ""}` : "";
+                const p2note = !pass2On() ? " · single pass" : getW("pass2_engine", "") === PASS2_ENGINE_PIH3 ? ` · refine pi-H3 DWD ${getW("pih3_refine_steps", 2)}-step, last ${getW("pih3_refine_tail", 1)} (no VAE decode)` : p2 !== "none" ? ` · refine ${shortModelName(p2)}${String(getW("pass2_lora_mode", "")).startsWith("replace") ? " (replace)" : ""}` : "";
                 const bridge = String(getW("semantic_bridge", "none"));
                 const bridgeNote = bridge !== "none" ? ` · bridge α ${Number(getW("semantic_bridge_alpha", 0)).toFixed(2)}` : "";
                 if (isCfg()) return `Base + CFG ${Number(getW("pass1_cfg", 4.5)).toFixed(1)} · ${getW("cfg_steps", 24)} steps · ${getW("turbo_sampler", "")} / ${getW("turbo_scheduler", "")}${p2note}${bridgeNote}`;
                 if (isCfgHandoff()) return `CFG ${Number(getW("pass1_cfg", 4.5)).toFixed(1)} \u2192 Pika @${getW("cfg_handoff_steps", 8)}/${getW("cfg_steps", 24)} · ${shortModelName(getW("turbo_lora"))} · ${steps} steps${p2note}${bridgeNote}`;
                 if (isHandoff()) return `Pika \u2192 Flash hand-off @${parseInt(getW("handoff_step", 3), 10) || 3} · ${shortModelName(getW("turbo_lora"))} → ${shortModelName(getW("hyperflow_flash_file"))}${p2note}${bridgeNote}`;
-                if (isPih3()) return `pi-H3 · ${shortModelName(getW("pih3_base_file"))} · ${getW("pih3_steps", 2)} steps · euler${p2note}${bridgeNote}`;
+                if (isPih3()) return `pi-H3 ${getW("pih3_version", "1.0 DWD")} · ${shortModelName(getW("pih3_base_file"))} · ${getW("pih3_steps", 2)} steps · euler${p2note}${bridgeNote}`;
                 if (isFlash()) return `HyperFlow Flash (GGUF) · ${shortModelName(getW("hyperflow_flash_file"))} · ${getW("hyperflow_flash_steps", 6)} steps · euler${p2note}${bridgeNote}`;
                 if (isHyperflow()) {
                     const dualMode = isDualMode(getW("accel_mode", ""));
@@ -1157,6 +1167,7 @@ app.registerExtension({
                 return `Turbo LoRA · ${shortModelName(getW("turbo_lora"))}${divNote} · ${steps} steps · ${getW("turbo_sampler", "")} / ${getW("turbo_scheduler", "")}${p2note}${bridgeNote}`;
             }
             function qualitySummary() {
+                if (!pass2On()) return `Single pass · ${orientationOf(getW("pass1_resolution"))} · ${String(getW("pass1_resolution", "")).split(" ")[0]}, no refine${!dwdFrames() && getW("final_decode", "standard") !== "standard" ? " · 2x VAE" : ""}`;
                 const { preset, orientation } = currentPreset();
                 const label = preset === "custom" ? "Custom" : QUALITY_PRESETS[preset].label;
                 return `${label} · ${orientation} · draft ${String(getW("pass1_resolution", "")).split(" ")[0]} → refine ${String(getW("pass2_resolution", "")).split(" ")[0]}, denoise ${Number(getW("pass2_denoise", 0)).toFixed(2)}${getW("final_decode", "standard") !== "standard" ? " · 2x VAE" : ""}`;
@@ -1165,8 +1176,8 @@ app.registerExtension({
                 const att = String(getW("attention_backend", "")).replace(" attention", "");
                 const sla = getW("sla_enabled", false) ? `SLA ${Number(getW("sla_sparsity", 0)).toFixed(2)} ${getW("sparse_method", "sla")}` : "SLA off";
                 const cf = Number(getW("pass2_chunk_frames", 0));
-                const chunk = cf > 0 ? `chunk ${cf}/${getW("pass2_chunk_overlap", 0)}${getW("pass2_chunk_when", "above 720p") === "always" ? " always" : " >720p"}` : "no chunking";
-                return `${att} · ${sla} · ${chunk}${getW("smart_offload", true) ? "" : " · offload off"}${getW("async_decode", "off") !== "off" ? ` · async ${getW("async_decode")}` : ""}`;
+                const chunk = !pass2On() || pih3RefineOn() ? "" : cf > 0 ? `chunk ${cf}/${getW("pass2_chunk_overlap", 0)}${getW("pass2_chunk_when", "above 720p") === "always" ? " always" : " >720p"}` : "no chunking";
+                return `${att} · ${sla}${chunk ? ` · ${chunk}` : ""}${!upscalerUsed() || getW("smart_offload", true) ? "" : " · offload off"}${getW("async_decode", "off") !== "off" ? ` · async ${getW("async_decode")}` : ""}`;
             }
             function continuitySummary() {
                 const memory = W("chain_memory") ? `memory ${getW("chain_memory", "off")}` : "";
@@ -1362,7 +1373,7 @@ app.registerExtension({
                     wrap.appendChild(uiRow("scheduler", bindSelect("turbo_scheduler"), { indent: true }));
                     wrap.appendChild(uiRow("negative prompt", uiTextarea(getW("negative_prompt", ""), (v) => setW("negative_prompt", v, { rerender: false }), { rows: 2, placeholder: "blurry, flat lighting, extra fingers (plain things to avoid, not 'no X'). Used only with cfg scale above 1." }),
                         { hint: "Encoded with the same references and motion context as the prompt, so CFG amplifies only the text difference." }));
-                    wrap.appendChild(uiHint("Pass 2 is the refine LoRA on the base model (pick DMAD), at CFG 1."));
+                    if (pass2On()) wrap.appendChild(uiHint("Pass 2 is the refine LoRA on the base model (pick DMAD), at CFG 1."));
                 } else if (isHandoff()) {
                     wrap.appendChild(uiRow("turbo lora", bindSelect("turbo_lora", { render: shortModelName }),
                         { hint: "The Pika LoRA: runs pass-1 steps 1..N (composition, pose, anatomy)." }));
@@ -1373,13 +1384,15 @@ app.registerExtension({
                     wrap.appendChild(uiRow("flash steps", bindNumber("hyperflow_flash_steps")));
                     wrap.appendChild(uiRow("flash lora", bindSelect("hyperflow_flash_lora")));
                     wrap.appendChild(uiRow("flash lora strength", bindNumber("hyperflow_flash_lora_strength")));
-                    wrap.appendChild(uiHint("Pass 2 is the refine LoRA on the base model (pick DMAD)."));
+                    if (pass2On()) wrap.appendChild(uiHint("Pass 2 is the refine LoRA on the base model (pick DMAD)."));
                 } else if (isPih3()) {
                     wrap.appendChild(uiRow("pi-H3 base", bindSelect("pih3_base_file", { render: shortModelName }),
                         { hint: "Pass 1 patches the pi-H3 adapter onto this FL2VA base (conditioning is still the extender's Ref2VA). The base model input is used for pass 2 only." }));
                     wrap.appendChild(uiRow("pi-H3 steps", bindNumber("pih3_steps"),
                         { hint: "2 or 4 steps: picks the adapter and the pi-Flow schedule. Euler, CFG 1. Needs the ComfyUI-piFlow node pack." }));
-                    wrap.appendChild(uiHint("Pass 2 is the refine LoRA on the base model (pick DMAD)."));
+                    if (W("pih3_version")) wrap.appendChild(uiRow("pi-H3 version", bindSelect("pih3_version"),
+                        { hint: "1.0 / 1.5 DWD: frames from the DWD head, no video VAE decode. LoRA (Kijai): no pixel head, the video VAE decodes the clip." }));
+                    if (pass2On()) wrap.appendChild(uiHint("Pass 2 is the refine LoRA on the base model (pick DMAD)."));
                 } else if (isFlash()) {
                     wrap.appendChild(uiRow("flash file", bindSelect("hyperflow_flash_file", { render: shortModelName }),
                         { hint: "Pass 1 runs this Flash transformer (ref2va build, GGUF or INT8 convrot safetensors). The base model input is used for pass 2 only." }));
@@ -1389,7 +1402,7 @@ app.registerExtension({
                         { hint: "A LoRA applied to the Flash pass-1 model (e.g. the _for_flash companion of a pikafold checkpoint). The LoRA stack only reaches pass 2." }));
                     wrap.appendChild(uiRow("flash lora strength", bindNumber("hyperflow_flash_lora_strength"),
                         { hint: "1.0 for the Pika x Flash companion." }));
-                    wrap.appendChild(uiHint("Pass 2 is the refine LoRA on the base model (pick DMAD)."));
+                    if (pass2On()) wrap.appendChild(uiHint("Pass 2 is the refine LoRA on the base model (pick DMAD)."));
                 } else if (isTurbo()) {
                     wrap.appendChild(uiRow("turbo lora", bindSelect("turbo_lora", { render: shortModelName })));
                     wrap.appendChild(uiRow("steps", bindSelect("pdd_nfe")));
@@ -1410,9 +1423,10 @@ app.registerExtension({
                         wrap.appendChild(uiHint(`sampler ${getW("turbo_sampler", "")} / ${getW("turbo_scheduler", "")}, strength ${Number(getW("turbo_lora_strength", 1)).toFixed(2)} — switch to Expert to change`));
                     }
                 }
-                if (W("pass2_engine")) wrap.appendChild(uiRow("refine engine", bindSelect("pass2_engine"),
+                if (!pass2On()) wrap.appendChild(uiHint("Single pass: no refine pass, so the refine engine, refine LoRA and upscaler do not apply. Set a refine resolution under Quality to add pass 2."));
+                if (pass2On() && W("pass2_engine")) wrap.appendChild(uiRow("refine engine", bindSelect("pass2_engine"),
                     { hint: "LoRA refine: base + the pass-2 LoRA, then the video VAE decode. pi-H3 refine (DWD, no VAE decode): pass 2 is one pi-H3 step (FL2VA base + 2-step DWD adapter) whose DWD head outputs the clip's frames, so the video VAE decode is skipped. Needs ComfyUI-piFlow and the standard final decode." }));
-                const refineOn = getW("pass2_engine", "") === PASS2_ENGINE_PIH3;
+                const refineOn = pih3RefineOn();
                 if (refineOn) {
                     if (!isPih3()) wrap.appendChild(uiRow("pi-H3 base", bindSelect("pih3_base_file", { render: shortModelName }),
                         { hint: "The FL2VA base the pi-H3 DWD adapter is patched onto for pass 2." }));
@@ -1420,11 +1434,14 @@ app.registerExtension({
                         { hint: "2 or 4: which pi-H3 DWD adapter (and pi-Flow grid) pass 2 runs." }));
                     wrap.appendChild(uiRow("refine tail steps", bindNumber("pih3_refine_tail"),
                         { hint: "Pass 2 runs the LAST this-many steps of that grid (1..adapter steps); the latent is re-noised to the first sigma of the tail. The DWD head's pixels are the frames." }));
+                    if (!isPih3() && W("pih3_version")) wrap.appendChild(uiRow("pi-H3 version", bindSelect("pih3_version"), { indent: true }));
+                    if (isTurbo() && W("handover_pass1_steps") && !upscalerUsed()) wrap.appendChild(uiRow("handover after pass-1 step", bindNumber("handover_pass1_steps"),
+                        { indent: true, hint: "0 = off. N: Pika runs N steps and hands its still-noisy latent straight to the pi-H3 refine tail (no re-noising). Needs pass 1 at the pass-2 size." }));
                 }
                 const p2lora = String(getW("pass2_lora", "none"));
-                if (!refineOn) wrap.appendChild(uiRow("refine lora", bindSelect("pass2_lora", { render: shortModelName }),
+                if (pass2On() && !refineOn) wrap.appendChild(uiRow("refine lora", bindSelect("pass2_lora", { render: shortModelName }),
                     { hint: "LoRA applied only on the pass-2 refine tail. none = same model as pass 1." }));
-                if (!refineOn && p2lora !== "none") {
+                if (pass2On() && !refineOn && p2lora !== "none") {
                     wrap.appendChild(uiRow("refine lora strength", bindNumber("pass2_lora_strength"), { indent: true }));
                     wrap.appendChild(uiRow("mode", bindSelect("pass2_lora_mode", { render: (v) => String(v).replace(" engine LoRA", "") }),
                         { indent: true, hint: "stack: on top of the engine LoRA. replace: base model + this LoRA only (step-distilled LoRAs)." }));
@@ -1453,6 +1470,16 @@ app.registerExtension({
             }
 
             function buildQuality(wrap) {
+                if (!pass2On()) {
+                    // Single pass: one resolution, nothing to refine or upscale. The refine resolution row is the switch back to two passes.
+                    wrap.appendChild(uiRow("resolution", bindSelect("pass1_resolution"), { hint: "The one pass renders at this size." }));
+                    wrap.appendChild(uiRow("refine pass", bindSelect("pass2_resolution"), { hint: "off = single pass. Pick a size to add a refine pass (its settings then appear)." }));
+                    if (!dwdFrames() && comboValues(W("final_decode")).length > 1) {
+                        wrap.appendChild(uiRow("final decode", bindSelect("final_decode", { render: (v) => v === "standard" ? v : shortModelName(v) }),
+                            { hint: "standard = decode with the connected VAE. A 2x VAE decodes the final video at 2x resolution." }));
+                    }
+                    return;
+                }
                 const { preset, orientation } = currentPreset();
                 const presetSel = uiSelect(
                     [...Object.keys(QUALITY_PRESETS), "custom"], preset,
@@ -1469,8 +1496,8 @@ app.registerExtension({
                 if (custom) {
                     wrap.appendChild(uiRow("draft resolution", bindSelect("pass1_resolution"), { indent: true }));
                     wrap.appendChild(uiRow("refine resolution", bindSelect("pass2_resolution"), { indent: true }));
-                    wrap.appendChild(uiRow("refine denoise", bindNumber("pass2_denoise"), { indent: true }));
-                    if (W("pass2_scheduler")) wrap.appendChild(uiRow("refine scheduler", bindSelect("pass2_scheduler"), { indent: true,
+                    if (!pih3RefineOn()) wrap.appendChild(uiRow("refine denoise", bindNumber("pass2_denoise"), { indent: true }));
+                    if (W("pass2_scheduler") && !pih3RefineOn()) wrap.appendChild(uiRow("refine scheduler", bindSelect("pass2_scheduler"), { indent: true,
                         hint: "Scheduler for the refine tail sigmas. same as pass 1 = the engine scheduler. Not used by Flash's own grid tail." }));
                     if (W("pass2_audio")) wrap.appendChild(uiRow("clip audio from", bindSelect("pass2_audio"), { indent: true,
                         hint: "pass 1 = keep the draft pass's audio and take only the video from the refine pass." }));
@@ -1479,11 +1506,11 @@ app.registerExtension({
                 }
                 // The latent upscaler is a per-render choice independent of the preset, so it
                 // stays visible in Simple mode too (models/latent_upscale_models).
-                wrap.appendChild(uiRow("upscaler", bindSelect("upscaler_model", { render: shortModelName }),
+                if (upscalerUsed()) wrap.appendChild(uiRow("upscaler", bindSelect("upscaler_model", { render: shortModelName }),
                     { hint: "3D latent upscaler between the draft and refine passes." }));
                 // Final decode changes the picture (2x output), so it lives with the other quality
                 // choices, not under Performance. Hidden unless a packed 2x VAE is installed.
-                if (comboValues(W("final_decode")).length > 1) {
+                if (!dwdFrames() && comboValues(W("final_decode")).length > 1) {
                     wrap.appendChild(uiRow("final decode", bindSelect("final_decode", { render: (v) => v === "standard" ? v : shortModelName(v) }),
                         { hint: "standard = decode with the connected VAE. A 2x VAE decodes the final video at 2x resolution, ~+23 s per 15 s clip; needs ComfyUI-MiniMaxH3_LatentUpscaler. Guide frames and previews stay at the normal resolution." }));
                 }
@@ -1505,7 +1532,7 @@ app.registerExtension({
                 wrap.appendChild(uiRow("sparse attention (SLA)", bindToggle("sla_enabled")));
                 if (getW("sla_enabled", false)) {
                     wrap.appendChild(uiRow("sparsity", bindNumber("sla_sparsity"), { indent: true }));
-                    if (W("pass2_sla_sparsity")) wrap.appendChild(uiRow("pass 2 SLA sparsity (0 = same)", bindNumber("pass2_sla_sparsity"), { indent: true,
+                    if (pass2On() && W("pass2_sla_sparsity")) wrap.appendChild(uiRow("pass 2 SLA sparsity (0 = same)", bindNumber("pass2_sla_sparsity"), { indent: true,
                         hint: "Sparsity for the refine pass only (sla / vsa methods). 0.95 keeps 5% of key blocks in pass 2 while pass 1 keeps the sparsity above." }));
                     wrap.appendChild(uiRow("method", bindSelect("sparse_method"), { indent: true }));
                     if (getW("sparse_method", "sla") === "sol-attn") wrap.appendChild(uiRow("tau", bindNumber("sparse_tau"), { indent: true, hint: isHyperflow() ? "HyperFlow's validated recipe is tau 1.0." : "sol-attn threshold in score sigmas. Higher = sparser." }));
@@ -1519,11 +1546,13 @@ app.registerExtension({
                         hint: `Keep text/audio/reference rows exact. auto (${autoNote}: ${recipe ? "off" : "exact_kv_and_rows"}).` }));
                 }
                 const chunkOn = Number(getW("pass2_chunk_frames", 0)) > 0;
-                wrap.appendChild(uiRow("chunked refine pass", uiToggle(chunkOn, (on) => {
+                // Windowed refine applies only to a LoRA refine pass (the pi-H3 refine ignores it).
+                const chunkApplies = pass2On() && !pih3RefineOn();
+                if (chunkApplies) wrap.appendChild(uiRow("chunked refine pass", uiToggle(chunkOn, (on) => {
                     if (on) setW("pass2_chunk_frames", Number(node.properties.h3_last_chunk_frames) || 124);
                     else { node.properties.h3_last_chunk_frames = getW("pass2_chunk_frames", 124); setW("pass2_chunk_frames", 0); }
                 }), { hint: "Refine long clips in temporal windows instead of one attention pass. By default only used above 720p." }));
-                if (chunkOn) {
+                if (chunkApplies && chunkOn) {
                     wrap.appendChild(uiRow("chunk frames", bindNumber("pass2_chunk_frames"), { indent: true }));
                     wrap.appendChild(uiRow("overlap", bindNumber("pass2_chunk_overlap"), { indent: true }));
                     if (W("pass2_chunk_when")) {
@@ -1534,7 +1563,7 @@ app.registerExtension({
                 // Audio-only refine is not offered in the panel (founder, 2026-10-01: "we dont need the
                 // audio refine at all"). Its inputs stay on the node, default 0 = off, because removing
                 // them would shift every later saved widget value (final_decode, master_ui).
-                wrap.appendChild(uiRow("offload upscaler after use", bindToggle("smart_offload")));
+                if (upscalerUsed()) wrap.appendChild(uiRow("offload upscaler after use", bindToggle("smart_offload")));
                 wrap.appendChild(uiRow("background decode (experimental)", bindSelect("async_decode")));
             }
 
