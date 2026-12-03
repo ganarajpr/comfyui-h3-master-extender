@@ -30,6 +30,9 @@ PIH3_RECIPES = {
     # 720p eval: Egyptian range 38.3 dB / hiss -55.2 / 29/30w, kunoichi 27.8 dB (Pika 26.9), 30s demon 32.1 dB (c1 34.3 / c2 28.0);
     # OKLab C & L5 match Pika within 0.002. Use with pih3_version "1.5 DWD", pi-H3 4-step on FL2VA.
     "1.5 DWD 4-step clean audio + balanced look (opt_v2, recommended)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.4}, "audio_final_adaln": {"mix": 0.35, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
+    # Faster variant (opt_v3_crisp): opt_v2 with the step-4 video_token_mlp only in the full-weight blocks 46-49 (40-45 keep the
+    # adapter as shipped). Kunoichi 15 s 720p: ~94 s vs opt_v2's ~100 s, scores nearly identical (2026-12-03). Not founder-judged yet.
+    "1.5 DWD 4-step clean audio + balanced look, faster (opt_v3_crisp)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.4}, "audio_final_adaln": {"mix": 0.35, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
     # Runner-up (opt_v1_clean): pure token-gated trunk without RGB fold (keeps raw FL2VA teacher chroma & 30/30w Egyptian recall).
     "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "audio_final_adaln": {"mix": 0.45, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}}',
 }

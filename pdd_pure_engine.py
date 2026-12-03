@@ -1651,6 +1651,78 @@ def _pih3_base_mlp_chunked(h_tok, w1, b1, w2, b2, chunk=8192):
     return out
 
 
+def _pih3_pinned_copy(t):
+    """CPU fp16 copy of a base tensor in PINNED memory, so the per-call host->GPU copy runs at full PCIe speed and can be
+    issued non_blocking (2026-12-03: unpinned 462 MB/block copies were ~5-6 s of opt_v2's ~13 s overhead per 15 s clip).
+    Falls back to pageable memory if pinning fails (e.g. the OS refuses to lock that much RAM)."""
+    import torch
+    c = t.detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
+    try:
+        return c.pin_memory()
+    except Exception as e:  # pragma: no cover - depends on the host
+        _LOG.warning("pi-H3: token_mlp could not pin %s MB of base weights (%s); using pageable memory",
+                     c.numel() * 2 // (1 << 20), e)
+        return c
+
+
+def _pih3_lora_factors(patched, key):
+    """The weight patches on `diffusion_model.<key>` as stacked LoRA factors (down [R, in], up [out, R], with each LoRA's
+    strength x alpha/rank folded into up), when EVERY patch on that key is a plain LoRA (no set/diff replacement, no DoRA,
+    mid, reshape, offset, function, and strength_model 1). Then patched_weight = base + up @ down exactly, and the base
+    layer's output is the patched layer's output minus (x @ down.T) @ up.T. Returns None otherwise."""
+    import torch
+    plist = (getattr(patched, "patches", None) or {}).get(f"diffusion_model.{key}")
+    if not plist:
+        return None
+    downs, ups = [], []
+    for p in plist:
+        if len(p) < 5 or float(p[2]) != 1.0 or p[3] is not None or p[4] is not None:
+            return None
+        v = p[1]
+        if getattr(v, "name", None) != "lora":
+            return None
+        w = v.weights
+        if len(w) < 6 or w[3] is not None or w[4] is not None or w[5] is not None:
+            return None
+        up, down, alpha = w[0], w[1], w[2]
+        if up.dim() != 2 or down.dim() != 2:
+            return None
+        scale = float(p[0]) * (float(alpha) / down.shape[0] if alpha is not None else 1.0)
+        downs.append(down.detach().float())
+        ups.append(up.detach().float() * scale)
+    return torch.cat(downs, 0).contiguous(), torch.cat(ups, 1).contiguous()
+
+
+def _pih3_base_mlp_lowrank(mlp, h_tok, f1, f2, chunk=8192):
+    """Base MLP output for a block whose adapter is a LoRA, without the base weights: run the PATCHED fc1 / fc2 (the
+    model's own fast int8 path) and subtract the LoRA's low-rank term at each layer. Same function as
+    _pih3_base_mlp_chunked up to the int8 rounding of the patched weight; no 462 MB host copy, no fp16 dense pass."""
+    import torch
+    import torch.nn.functional as F
+    d1, u1 = f1
+    d2, u2 = f2
+    n = int(h_tok.shape[0])
+    out = None
+    for i in range(0, n, chunk):
+        j = min(i + chunk, n)
+        x = h_tok[i:j]
+        y = mlp.fc1(x)
+        y = y - F.linear(F.linear(x, d1.to(x.dtype)), u1.to(x.dtype)).to(y.dtype)
+        gate, up = y.chunk(2, dim=-1)
+        act = F.silu(gate).mul_(up)
+        del y, gate, up
+        o = mlp.fc2(act)
+        o = o - F.linear(F.linear(act, d2.to(act.dtype)), u2.to(act.dtype)).to(o.dtype)
+        del act
+        if out is None:
+            if j == n:
+                return o
+            out = torch.empty((n, o.shape[-1]), dtype=o.dtype, device=o.device)
+        out[i:j] = o
+        del o
+    return out
+
+
 def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
     """Unified token-gated MLP patcher supporting audio_token_mlp (tag=2), video_token_mlp (tag=0), or BOTH
     composing cleanly on the same transformer block without double-wrapping DiTBlock.forward.
@@ -1667,16 +1739,28 @@ def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
         return patched
 
     n_patched = 0
+    lowrank_blocks, dense_blocks = [], []
+    # PIH3_TOKEN_MLP_LOWRANK=0 forces the dense base-weight path everywhere (A/B against the low-rank path).
+    allow_lowrank = os.environ.get("PIH3_TOKEN_MLP_LOWRANK", "1") != "0"
     for n in all_blocks:
         blk = dm.blocks[n]
-        base_fc1 = _pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.weight").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
-        base_fc2 = _pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.weight").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
         b1_attr = getattr(blk.mlp.fc1, "bias", None)
         b2_attr = getattr(blk.mlp.fc2, "bias", None)
-        base_b1 = (_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.bias").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
-                   if b1_attr is not None else None)
-        base_b2 = (_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.bias").detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
-                   if b2_attr is not None else None)
+        lowrank = None
+        if allow_lowrank and b1_attr is None and b2_attr is None:
+            f1 = _pih3_lora_factors(patched, f"blocks.{n}.mlp.fc1.weight")
+            f2 = _pih3_lora_factors(patched, f"blocks.{n}.mlp.fc2.weight") if f1 is not None else None
+            if f1 is not None and f2 is not None:
+                lowrank = (f1, f2)
+        if lowrank is not None:
+            base_fc1 = base_fc2 = base_b1 = base_b2 = None
+            lowrank_blocks.append(n)
+        else:
+            base_fc1 = _pih3_pinned_copy(_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.weight"))
+            base_fc2 = _pih3_pinned_copy(_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.weight"))
+            base_b1 = _pih3_pinned_copy(_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.bias")) if b1_attr is not None else None
+            base_b2 = _pih3_pinned_copy(_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.bias")) if b2_attr is not None else None
+            dense_blocks.append(n)
 
         specs = []
         if n in aud_blocks:
@@ -1684,7 +1768,8 @@ def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
         if n in vid_blocks:
             specs.append((0, float(video_cfg["mix"]), float(video_cfg.get("sigma_max", 1.0))))
 
-        def _make_forward(block, fc1_w, fc2_w, fc1_b, fc2_b, block_specs):
+        def _make_forward(block, fc1_w, fc2_w, fc1_b, fc2_b, block_specs, lowrank):
+            lr_dev = {}  # the low-rank factors, moved to the compute device once
             def _token_mlp_forward(x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
                 attn_fn = block.attn if attention is None else attention
                 shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
@@ -1695,7 +1780,42 @@ def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
 
                 sig = _pih3_step_sigma(transformer_options)
                 active = [(tag, mix) for tag, mix, smax in block_specs if (sig is None or sig <= smax)]
-                if active:
+                if active and lowrank is not None:
+                    # Low-rank path: the base output from the patched layers minus the LoRA term (no base weights moved).
+                    dev = h.device
+                    if dev not in lr_dev:
+                        (d1, u1), (d2, u2) = lowrank
+                        lr_dev.clear()
+                        lr_dev[dev] = tuple(t.to(device=dev, dtype=h.dtype if h.dtype in (torch.float16, torch.bfloat16) else torch.float16)
+                                            for t in (d1, u1, d2, u2))
+                    d1, u1, d2, u2 = lr_dev[dev]
+                    for tag, mix in active:
+                        spans = _pih3_modality_spans(mod_segments, tag)
+                        if not spans:
+                            continue
+                        if len(spans) == 1 and spans[0][2] is None:
+                            a, b, _ = spans[0]
+                            base_out = _pih3_base_mlp_lowrank(block.mlp, h[a:b], (d1, u1), (d2, u2))
+                            mlp_out[a:b].copy_((mix * mlp_out[a:b].float() + (1.0 - mix) * base_out.float()).to(mlp_out.dtype))
+                            del base_out
+                            continue
+                        h_tok = torch.cat([h[a:b] if m is None else h[a:b][m] for a, b, m in spans], dim=0)
+                        base_out = _pih3_base_mlp_lowrank(block.mlp, h_tok, (d1, u1), (d2, u2))
+                        del h_tok
+                        off = 0
+                        for a, b, m in spans:
+                            seg_out = mlp_out[a:b]
+                            if m is None:
+                                k = b - a
+                                seg_out.copy_((mix * seg_out.float() + (1.0 - mix) * base_out[off:off + k].float()).to(mlp_out.dtype))
+                            else:
+                                idx_t = torch.nonzero(m, as_tuple=False).squeeze(-1)
+                                k = int(idx_t.numel())
+                                seg_out[idx_t] = (mix * seg_out[idx_t].float() + (1.0 - mix) * base_out[off:off + k].float()).to(mlp_out.dtype)
+                                del idx_t
+                            off += k
+                        del base_out
+                elif active:
                     with _pih3_outside_malloc_graph():
                         work = []
                         for tag, mix in active:
@@ -1705,10 +1825,11 @@ def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
                         if work:
                             dev = h.device
                             cdtype = h.dtype if h.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float16
-                            w1 = fc1_w.to(device=dev, dtype=cdtype)
-                            b1 = fc1_b.to(device=dev, dtype=cdtype) if fc1_b is not None else None
-                            w2 = fc2_w.to(device=dev, dtype=cdtype)
-                            b2 = fc2_b.to(device=dev, dtype=cdtype) if fc2_b is not None else None
+                            # pinned host buffers -> non_blocking copies (stream-ordered before the matmuls that use them)
+                            w1 = fc1_w.to(device=dev, dtype=cdtype, non_blocking=True)
+                            b1 = fc1_b.to(device=dev, dtype=cdtype, non_blocking=True) if fc1_b is not None else None
+                            w2 = fc2_w.to(device=dev, dtype=cdtype, non_blocking=True)
+                            b2 = fc2_b.to(device=dev, dtype=cdtype, non_blocking=True) if fc2_b is not None else None
                             for mix, spans in work:
                                 if len(spans) == 1 and spans[0][2] is None:
                                     a, b, _ = spans[0]
@@ -1742,9 +1863,10 @@ def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
             return _token_mlp_forward
 
         patched.add_object_patch(f"diffusion_model.blocks.{n}.forward",
-                                 _make_forward(blk, base_fc1, base_fc2, base_b1, base_b2, tuple(specs)))
+                                 _make_forward(blk, base_fc1, base_fc2, base_b1, base_b2, tuple(specs), lowrank))
         n_patched += 1
-    _LOG.info("pi-H3: token_mlp audio=%s video=%s patched %d blocks", audio_cfg, video_cfg, n_patched)
+    _LOG.info("pi-H3: token_mlp audio=%s video=%s patched %d blocks (low-rank base path: %s; pinned dense base weights: %s)",
+              audio_cfg, video_cfg, n_patched, lowrank_blocks or "none", dense_blocks or "none")
     return patched
 
 
