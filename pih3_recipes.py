@@ -21,6 +21,9 @@ PIH3_RECIPES = {
     # Pika); kunoichi saturation +5%, chained grain 1.14 (Pika 1.13). Loosening ratio_min below 4 gets more audio but the extra neurons
     # also drive colour (+16% saturation) - don't.
     "1.5 DWD 4-step audio (d15a4m1, stronger)": '{"audio_neuron_full": {"map": "p15_kun.json", "top": 0.2, "ratio_min": 4.0, "blocks": "0-49", "mix": -1.0}, "audio_neuron_mask": {"map": "p15_kun.json", "top": 0.05, "ratio_min": 4.0, "blocks": "17-49", "factor": 0.0}}',
+    # d15a4m1 with the 25% most colour-moving neurons left unedited (colour_drop, PR #75). 720p music-N/A range kunoichi 22.3 /
+    # demon 22.9 dB (82/84% of Pika); demon picture = bare on every axis, kunoichi sat +3.9% (was +7%). The recommended 1.5 audio fix.
+    "1.5 DWD 4-step audio (d15a4m1 + colour drop 25%)": '{"audio_neuron_full": {"map": "p15_kun.json", "top": 0.2, "ratio_min": 4.0, "blocks": "0-49", "mix": -1.0, "colour_drop": {"dirs": "colour_dirs3.json", "frac": 0.25, "weight": "video"}}, "audio_neuron_mask": {"map": "p15_kun.json", "top": 0.05, "ratio_min": 4.0, "blocks": "17-49", "factor": 0.0}}',
 }
 
 
