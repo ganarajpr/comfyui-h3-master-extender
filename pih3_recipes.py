@@ -12,6 +12,11 @@ PIH3_RECIPES = {
     # 46-49, audio gate+scale x0.8 in 40-49. Use with pi-H3 4-step on FL2VA.
     "4-step audio-only (s4o_g14, picture = stock)": '{"keep_base_audio_out": true, "audio_channel_mix": {"k": 512, "mix": -0.6, "parts": ["scale"]}, "audio_neuron_full": {"map": "lm0_egypt.json", "top": 0.1, "blocks": "46-49", "mix": 0}, "mod_edits": [{"modality": "audio", "blocks": "40-49", "parts": ["gate"], "mix": 1.0, "gain": 0.8}, {"modality": "audio", "blocks": "40-49", "parts": ["scale"], "mix": 1.0, "gain": 0.8}], "audio_out_gain": 1.4}',
     "4-step audio fix + cinematic (2026-12-02 best)": '{"keep_base_audio_out": true, "audio_channel_mix": {"k": 512, "mix": -0.6, "parts": ["scale"]}, "audio_mod_mix": {"blocks": "0-49", "mix": -0.3, "parts": ["gate", "scale", "shift"]}, "audio_neuron_full": {"map": "lm0_egypt.json", "top": 0.1, "blocks": "46-49", "mix": 0}, "pre_loras": [["h3\\\\minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors", 0.5, "17-49"], ["h3\\\\MH3_cinematic_lora.safetensors", 0.2]], "adapter_blend": {"file": "pi_h3_2step_dwd_adapter_int8_convrot.safetensors", "mix": 1.0, "blocks": "40-49"}, "block_strength": {"40-49": 0.7}}',
+    # pi-H3 1.5 DWD 4-step AUDIO-ONLY (2026-12-03, d15a): audio neurons from 1.5's own probe of kunoichi (output/activation_probe/
+    # p15_kun.json) -> base in the full-weight blocks 46-49 (top 0.2) and LoRA off in blocks 17-49 (top 0.05). 720p range: Egyptian
+    # 13.2 -> 22.9 dB, kunoichi 7.0 -> 9.2, demon 8.0 -> 10.7 (Pika+DMAD 40.2 / 17.1 / 23.2); picture and chained grain unchanged.
+    # Use with pih3_version "1.5 DWD", pi-H3 4-step. The 1.0 recipes above do NOT transfer to 1.5 (they flatten fights).
+    "1.5 DWD 4-step audio-only (d15a)": '{"audio_neuron_full": {"map": "p15_kun.json", "top": 0.2, "ratio_min": 4.0, "blocks": "0-49", "mix": 0.0}, "audio_neuron_mask": {"map": "p15_kun.json", "top": 0.05, "ratio_min": 4.0, "blocks": "17-49", "factor": 0.0}}',
 }
 
 
