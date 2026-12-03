@@ -14,9 +14,9 @@ AD2 = "pi_h3_2step_dwd_adapter_int8_convrot.safetensors"
 AD4 = "pi_h3_4step_dwd_adapter_int8_convrot.safetensors"
 GRID = [1.0, 0.8, 0.0]
 FUNCS = ("check_pih3_steps", "pih3_adapter_file", "pih3_pack_module", "pih3_missing_pack_error", "_pih3_pack", "load_pih3_model",
-         "pih3_sigmas", "hyperflow_tail_sigmas", "cache_pih3_model", "pih3_dwd_module", "check_pih3_tail", "pih3_tail_sigmas")
+         "pih3_sigmas", "hyperflow_tail_sigmas", "cache_pih3_model", "pih3_dwd_module", "check_pih3_tail", "pih3_tail_sigmas", "check_pih3_version", "pih3_is_comfy_lora", "_apply_pih3_post_opts")
 NAMES = ("PIH3_ACCEL_MODE", "PIH3_STEPS", "PIH3_BASE_DEFAULT", "PIH3_ADAPTER_FILES", "PIH3_SCHEDULE", "_PIH3_CACHE",
-         "PASS2_ENGINE_LORA", "PASS2_ENGINE_PIH3", "PASS2_ENGINES", "PIH3_REFINE_STEPS", "_PIH3_BASE_CACHE", "_PIH3_CACHE_MAX")
+         "PASS2_ENGINE_LORA", "PASS2_ENGINE_PIH3", "PASS2_ENGINES", "PIH3_REFINE_STEPS", "_PIH3_BASE_CACHE", "_PIH3_CACHE_MAX", "PIH3_SCHEDULE_15", "PIH3_VERSION_DEFAULT", "PIH3_VERSIONS")
 LOG = logging.getLogger("test_pi_h3")
 
 
