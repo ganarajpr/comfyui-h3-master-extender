@@ -24,6 +24,11 @@ PIH3_RECIPES = {
     # d15a4m1 with the 25% most colour-moving neurons left unedited (colour_drop, PR #75). 720p music-N/A range kunoichi 22.3 /
     # demon 22.9 dB (82/84% of Pika); demon picture = bare on every axis, kunoichi sat +3.9% (was +7%).
     "1.5 DWD 4-step audio (d15a4m1 + colour drop 25%)": '{"audio_neuron_full": {"map": "p15_kun.json", "top": 0.2, "ratio_min": 4.0, "blocks": "0-49", "mix": -1.0, "colour_drop": {"dirs": "colour_dirs3.json", "frac": 0.25, "weight": "video"}}, "audio_neuron_mask": {"map": "p15_kun.json", "top": 0.05, "ratio_min": 4.0, "blocks": "17-49", "factor": 0.0}}',
+    # AUDIO-POST (2026-12-04): the pi-H3 4-step pass makes the video; its finished frames are shrunk to 384x224 and re-encoded, then the
+    # audio is sampled on the undistilled base at real CFG 4 (12 steps, denoise 1) against that frozen small video (KV cache, int4).
+    # The video is carried bit-exact, only the audio stream is replaced. Needs ComfyUI-H3-AudioRefine. Not combinable with audio_first.
+    "1.5 DWD 4-step · Audio-Post 384p CFG4 + balanced look (recommended)": '{"audio_post": {"width": 384, "height": 224, "steps": 12, "cfg": 4.0}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
+    "1.5 DWD 4-step · Audio-Post 384p CFG4 + balanced look + prompt boost": '{"audio_post": {"width": 384, "height": 224, "steps": 12, "cfg": 4.0}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}}',
     # AUDIO-FIRST (2026-12-04): the audio is sampled first on the undistilled base at real CFG 4 with a 128x64 video latent (12 steps,
     # same single Qwen load, no pictures), frozen into the pi-H3 4-step pass and carried into the result bit-exact. No audio weight edits.
     "1.5 DWD 4-step · Audio-First CFG4 + balanced look (recommended)": '{"audio_first": {"width": 128, "height": 64, "steps": 12, "cfg": 4.0}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',

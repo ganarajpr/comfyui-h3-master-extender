@@ -195,13 +195,13 @@ export const MASTER_PRESETS = [
     {
         id: "pih3_15_dwd_single_4_720",
         label: "pi-H3 1.5 DWD 4-step · single pass 720p + Sol",
-        hint: "ONE pass at 1280x720 (rendered 1280x736), pi-H3 1.5 4-step DWD adapter on the FL2VA base; DWD frames, no video VAE decode; sol-attn (tau 1.3). Pick the base in pih3_base_file (FL2VA pruned int8). Connect a 'MiniMax H3 pi-H3 Recipe' node to pih3_adapter_json: 'Audio-First CFG4 + balanced look (recommended)' for the cleanest audio, or 'opt_v2' for the weight-edit route.",
+        hint: "ONE pass at 1280x720 (rendered 1280x736), pi-H3 1.5 4-step DWD adapter on the FL2VA base; DWD frames, no video VAE decode; sol-attn (tau 1.3). Pick the base in pih3_base_file (FL2VA pruned int8). Connect a 'MiniMax H3 pi-H3 Recipe' node to pih3_adapter_json: 'Audio-Post 384p CFG4 + balanced look (recommended)' for the cleanest audio, 'Audio-First CFG4 + balanced look' (cheaper, audio before video) or 'opt_v2' for the weight-edit route.",
         values: { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.5 DWD", accel_mode: "pi-H3 (FL2VA adapter)", pih3_steps: 4, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine", ...SOL },
     },
     {
         id: "pih3_15_dwd_single_4_720_fast",
         label: "pi-H3 1.5 DWD 4-step · single pass 720p + Sol fast (tau 1.6)",
-        hint: "Faster variant of the pi-H3 1.5 DWD 4-step single-pass 720p preset using sol-attn tau 1.6 (~82-83 s per 15 s clip vs ~88 s at tau 1.3; slight quiet-floor trade-off on long 30 s fight chains). Pick the base in pih3_base_file and connect the 'Audio-First CFG4 + balanced look (recommended)' recipe (or 'opt_v2') to pih3_adapter_json.",
+        hint: "Faster variant of the pi-H3 1.5 DWD 4-step single-pass 720p preset using sol-attn tau 1.6 (~82-83 s per 15 s clip vs ~88 s at tau 1.3; slight quiet-floor trade-off on long 30 s fight chains). Pick the base in pih3_base_file and connect the 'Audio-Post 384p CFG4 + balanced look (recommended)' recipe (or 'Audio-First' / 'opt_v2') to pih3_adapter_json.",
         values: { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.5 DWD", accel_mode: "pi-H3 (FL2VA adapter)", pih3_steps: 4, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine", ...SOL, sparse_tau: 1.6 },
     },
     {

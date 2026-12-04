@@ -178,6 +178,20 @@ def _audio_first_note(adapter_json: Any) -> str:
             f"({af.get('steps', 12)} steps), frozen into the pi-H3 pass, carried bit-exact")
 
 
+def _audio_post_note(adapter_json: Any) -> str:
+    """One line when pih3_adapter_json turns audio-post on (empty string otherwise, also for unparseable JSON)."""
+    try:
+        opts = json.loads(adapter_json) if isinstance(adapter_json, str) and adapter_json.strip() else adapter_json
+    except ValueError:
+        return ""
+    ap = opts.get("audio_post") if isinstance(opts, dict) else None
+    if not ap:
+        return ""
+    ap = ap if isinstance(ap, dict) else {}
+    return (f"Audio-post: audio sampled after the video at CFG {ap.get('cfg', 4.0):g} against the frozen {ap.get('width', 384)}x{ap.get('height', 224)} "
+            f"video ({ap.get('steps', 12)} steps, denoise {ap.get('denoise', 1.0):g}), video carried bit-exact")
+
+
 def _settings_summary(inputs: dict | None, clips: list[dict]) -> str:
     lines: list[str] = []
     if inputs:
@@ -206,6 +220,9 @@ def _settings_summary(inputs: dict | None, clips: list[dict]) -> str:
         af_note = _audio_first_note(inputs.get("pih3_adapter_json"))
         if af_note and str(accel).startswith("pi-H3"):
             lines.append(af_note)
+        ap_note = _audio_post_note(inputs.get("pih3_adapter_json"))
+        if ap_note and str(accel).startswith("pi-H3"):
+            lines.append(ap_note)
         if str(inputs.get("pass2_engine") or "").startswith("pi-H3 refine"):
             lines.append(f"Pass 2: pi-H3 refine · {inputs.get('pih3_base_file', '')} + 2-step DWD adapter · one step · DWD pixels, no video VAE decode")
         lines.append(f"Quality: draft {inputs.get('pass1_resolution', '?')} → refine {inputs.get('pass2_resolution', '?')} · denoise {inputs.get('pass2_denoise', '?')}{' · pass 2 scheduler ' + str(inputs.get('pass2_scheduler')) if inputs.get('pass2_scheduler') not in (None, '', 'same as pass 1') else ''}{' · pass-1 audio' if inputs.get('pass2_audio') == 'pass 1' else ''} · upscaler {inputs.get('upscaler_model', '?')}")

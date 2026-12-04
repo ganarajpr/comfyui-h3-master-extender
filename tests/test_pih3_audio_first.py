@@ -35,9 +35,10 @@ NS = {"contextlib": __import__("contextlib"), "os": os, "re": re, "torch": torch
       "BLOCK_MOD_ORDER": ("shift", "scale", "gate", "shift", "scale", "gate"),
       "comfy": types.SimpleNamespace(nested_tensor=types.SimpleNamespace(NestedTensor=FakeNested))}
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
-for _prefix in ("PIH3_AUDIO_FIRST_DEFAULTS = ", "MOD_TAGS = "):
+for _prefix in ("PIH3_AUDIO_FIRST_DEFAULTS = ", "PIH3_AUDIO_POST_PRECISIONS = ", "MOD_TAGS = "):
     exec([l for l in SRC.splitlines() if l.startswith(_prefix)][0], NS)
-for fn in ("_parse_block_set", "_parse_chroma", "parse_pih3_adapter_opts", "parse_pih3_audio_first", "freeze_audio_in_av_latent", "strip_video_guides_from_conditioning"):
+_i = SRC.index("PIH3_AUDIO_POST_DEFAULTS = "); exec(SRC[_i:SRC.index("\n\n", _i)], NS)
+for fn in ("_parse_block_set", "_parse_chroma", "parse_pih3_adapter_opts", "parse_pih3_audio_first", "parse_pih3_audio_post", "freeze_audio_in_av_latent", "strip_video_guides_from_conditioning"):
     s = SRC.index(f"def {fn}"); e = SRC.index("\ndef ", s + 5); exec(SRC[s:e], NS)
 P = NS["parse_pih3_adapter_opts"]
 DEFAULTS = {"width": 128, "height": 64, "steps": 12, "cfg": 4.0, "scheduler": "simple", "negative_prompt": ""}
