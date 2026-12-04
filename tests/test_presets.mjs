@@ -6,20 +6,28 @@ import { pih3RecipeValue, PIH3_RECIPE_DEFAULT } from "../web/widget_migration.js
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 assert.equal(new Set(MASTER_PRESETS.map(p => p.id)).size, MASTER_PRESETS.length, "unique ids");
-const PRIMARY = ["pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost", "pih3_15_dwd_single_4_720", "pih3_15_dwd_single_4_720_fast", "pika_single_720", "standard_sol"];
-const OTHER = ["standard", "pih3_15_lora_single_4_720", "pih3_15_lora_single_2_720", "pika_pih3_refine_4", "pika_pih3_refine_2", "pika720_pih3_refine_4_same", "pika2_pih3_2_handover_720", "pih3_single_4_720", "pih3_single_2_720", "pih3_full_4", "pih3_full_2"];
+const PRIMARY = ["pih3_15_dwd_single_4_720_audiopost", "standard_sol", "pih3_15_dwd_single_4_720_fast_audiopost", "pih3_15_dwd_single_4_720", "pih3_15_dwd_single_4_720_fast"];
+const OTHER = ["standard", "pika_single_720", "pih3_15_lora_single_4_720", "pih3_15_lora_single_2_720"];
+const DELETED = ["pih3_full_2", "pih3_full_4", "pih3_single_2_720", "pih3_single_4_720", "pika_pih3_refine_2", "pika_pih3_refine_4", "pika720_pih3_refine_4_same", "pika2_pih3_2_handover_720"];
+for (const id of DELETED) assert(!MASTER_PRESETS.some(p => p.id === id), `${id} was removed`);
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), [...PRIMARY, ...OTHER], "exact dropdown order");
 assert.deepEqual(MASTER_PRESETS.filter(p => p.group === "primary").map(p => p.id), PRIMARY);
 assert.deepEqual(MASTER_PRESETS.filter(p => p.group === "other").map(p => p.id), OTHER);
 assert(MASTER_PRESETS.every(p => p.group === "primary" || p.group === "other"), "every preset has a group");
 const LABEL = Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label]));
-assert.equal(LABEL.pih3_15_dwd_single_4_720_audiopost, "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol + Audio-Post 384p CFG4 (recommended)");
-assert.equal(LABEL.pih3_15_dwd_single_4_720_fast_audiopost, "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol fast (tau 1.6) + Audio-Post 320p 8-step CFG4 (fastest)");
-assert.equal(LABEL.pih3_15_dwd_single_4_720, "pi-H3 1.5 DWD 4-step \u00b7 single pass 720p + Sol");
-assert.equal(LABEL.pih3_15_dwd_single_4_720_fast, "pi-H3 1.5 DWD 4-step \u00b7 single pass 720p + Sol fast (tau 1.6)");
-assert.equal(LABEL.pika_single_720, "Pika \u00b7 single pass 720p");
-assert.equal(LABEL.standard_sol, "Standard \u00b7 Pika + DMAD + Sol");
-assert.equal(LABEL.standard, "Standard \u00b7 Pika + DMAD");
+const EXPECTED_LABEL = {
+    pih3_15_dwd_single_4_720_audiopost: "pi-H3 1.5 \u00b7 Best Audio (384p 12-step CFG4) \u00b7 ~110 s",
+    standard_sol: "Standard \u00b7 Pika + DMAD + Sol \u00b7 ~84 s",
+    pih3_15_dwd_single_4_720_fast_audiopost: "pi-H3 1.5 \u00b7 Fast Audio (320p 8-step CFG4) \u00b7 ~95 s",
+    pih3_15_dwd_single_4_720: "pi-H3 1.5 \u00b7 Stock Audio (no audio-post) \u00b7 ~88 s",
+    pih3_15_dwd_single_4_720_fast: "pi-H3 1.5 \u00b7 Stock Audio Fast (tau 1.6, no audio-post) \u00b7 ~81 s",
+    standard: "Standard \u00b7 Pika + DMAD (SLA, no Sol) \u00b7 ~70 s",
+    pika_single_720: "Pika \u00b7 Single-Pass 720p (6-step, no DMAD) \u00b7 ~155 s",
+    pih3_15_lora_single_4_720: "pi-H3 1.5 LoRA (Kijai 4-step, VAE decode) \u00b7 ~95 s",
+    pih3_15_lora_single_2_720: "pi-H3 1.5 LoRA (Kijai 2-step, VAE decode) \u00b7 ~62 s",
+};
+assert.deepEqual(LABEL, EXPECTED_LABEL, "exact labels");
+for (const p of MASTER_PRESETS) assert(/~\d+ s$/.test(p.label), `${p.id}: label ends with a ~N s estimate`);
 
 // every preset still uniquely matches itself after the reorder (matchPreset returns the first hit, so order must not matter)
 for (const p of MASTER_PRESETS) {
@@ -66,19 +74,9 @@ for (const p of MASTER_PRESETS) {
 }
 assert.equal(matchPreset(() => undefined), null, "missing widgets -> Custom");
 
-// the three presets are told apart, also after "selecting" one onto a node that held another (every listed widget is written)
-const byId = (id) => MASTER_PRESETS.find(p => p.id === id);
-const [standard, refine2, refine4] = ["standard", "pika_pih3_refine_2", "pika_pih3_refine_4"].map(byId);
+const standard = MASTER_PRESETS.find(p => p.id === "standard");
 assert.equal(standard.values.pass2_engine, "LoRA refine");
 const REFINE = "pi-H3 refine (DWD, no VAE decode)";
-for (const p of [refine2, refine4]) {
-    assert.equal(p.values.pass2_engine, REFINE);
-    for (const k of ["accel_mode", "turbo_lora", "turbo_lora_strength", "pdd_nfe", "turbo_sampler", "turbo_scheduler", "pass1_resolution", "pass2_resolution"]) {
-        assert.equal(p.values[k], standard.values[k], `${p.id}: ${k} is the Standard pass-1 value`);
-    }
-}
-assert.deepEqual([refine2.values.pih3_refine_steps, refine2.values.pih3_refine_tail], [2, 1]);
-assert.deepEqual([refine4.values.pih3_refine_steps, refine4.values.pih3_refine_tail], [4, 2]);
 let node = {};
 for (const from of MASTER_PRESETS) {
     for (const to of MASTER_PRESETS) {
@@ -91,7 +89,6 @@ for (const from of MASTER_PRESETS) {
 assert.notEqual(matchPreset((n) => ({ ...standard.values, pass2_engine: REFINE })[n])?.id, "standard");
 assert.equal(matchPreset((n) => ({ ...standard.values, pass2_engine: "LoRA refine" })[n])?.id, "standard");
 for (const hint of MASTER_PRESETS.slice(1).map(p => p.hint)) assert(hint && !hint.includes("\n"), "one-line hint");
-assert(!/\d+(\.\d+)? ?s\b/.test(refine4.hint), "no timing claim for the 4-step");
 
 // loading never writes: run the matcher over every example workflow's widgets_values
 const dir = new URL("../example_workflows/", import.meta.url);
