@@ -36,13 +36,14 @@ NS = {"contextlib": __import__("contextlib"), "os": os, "re": re, "torch": torch
       "BLOCK_MOD_ORDER": ("shift", "scale", "gate", "shift", "scale", "gate"),
       "comfy": types.SimpleNamespace(nested_tensor=types.SimpleNamespace(NestedTensor=FakeNested))}
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
-for _prefix in ("PIH3_AUDIO_FIRST_DEFAULTS = ", "PIH3_AUDIO_POST_DEFAULTS = ", "PIH3_AUDIO_POST_PRECISIONS = ", "MOD_TAGS = "):
+for _prefix in ("PIH3_AUDIO_FIRST_DEFAULTS = ", "PIH3_AUDIO_POST_DEFAULTS = ", "PIH3_AUDIO_POST_PRECISIONS = ", "PIH3_AUDIO_POST_BACKENDS = ", "_AP_KV_D = ", "_AP_KV_BLOCKS = ", "_AP_KV_AUDIO_ROWS = ", "_AP_KV_TEXT_ROWS_FALLBACK = ", "MOD_TAGS = "):
     _i = SRC.index(_prefix)
     _j = SRC.index("\n", _i)
     while SRC[_j - 1] == ",":  # multi-line dict literal
         _j = SRC.index("\n", _j + 1)
     exec(SRC[_i:_j], NS)
 for fn in ("_parse_block_set", "_parse_chroma", "parse_pih3_adapter_opts", "parse_pih3_audio_first", "parse_pih3_audio_post",
+           "_audio_post_kv_bytes_per_row", "_audio_post_cond_text_rows", "_choose_audio_post_kv_backend", "_audio_post_kv_estimate_bytes",
            "freeze_audio_in_av_latent", "strip_video_guides_from_conditioning", "strip_visual_refs_from_conditioning",
            "shrink_frames_area", "_move_nested_to_cpu", "_safe_get_output"):
     if f"def {fn}" not in SRC:
@@ -52,7 +53,7 @@ for fn in ("_parse_block_set", "_parse_chroma", "parse_pih3_adapter_opts", "pars
     exec(SRC[s:e], NS)
 P = NS["parse_pih3_adapter_opts"]
 DEFAULTS = {"width": 384, "height": 224, "steps": 12, "cfg": 4.0, "denoise": 1.0, "scheduler": "simple", "negative_prompt": "",
-            "cache_precision": "int4"}
+            "cache_precision": "int4", "cache_backend": "auto"}
 
 
 def ap(value):
@@ -69,7 +70,7 @@ class Parse(unittest.TestCase):
 
     def test_full_and_partial(self):
         full = {"width": 512, "height": 288, "steps": 20, "cfg": 5.5, "denoise": 0.8, "scheduler": "beta", "negative_prompt": "hiss",
-                "cache_precision": "fp8"}
+                "cache_precision": "fp8", "cache_backend": "vram"}
         self.assertEqual(ap(full)["audio_post"], full)
         self.assertEqual(ap({"steps": 8, "cfg": 3})["audio_post"], {**DEFAULTS, "steps": 8, "cfg": 3.0})
         self.assertEqual(ap({})["audio_post"], DEFAULTS)
@@ -84,7 +85,7 @@ class Parse(unittest.TestCase):
                {"steps": 1}, {"steps": 51}, {"steps": 12.5}, {"steps": True}, {"cfg": 0.5}, {"cfg": 12.5}, {"cfg": "4"}, {"cfg": True},
                {"denoise": 0}, {"denoise": 0.0}, {"denoise": 1.01}, {"denoise": -1}, {"denoise": True}, {"denoise": "1"},
                {"scheduler": ""}, {"scheduler": "  "}, {"scheduler": 3}, {"negative_prompt": 5}, {"cache_precision": "int8"},
-               {"cache_precision": 4}, {"oops": 1}]
+               {"cache_precision": 4}, {"cache_backend": "disk"}, {"cache_backend": 1}, {"oops": 1}]
         for b in bad:
             with self.subTest(b=b), self.assertRaises(ValueError):
                 ap(b)
@@ -238,7 +239,9 @@ class Orchestration(unittest.TestCase):
         eng._apply_sigma_shift = lambda m: m
         eng.motion_ram = types.SimpleNamespace(apply=lambda *a: calls.apply.append(a) or (
             [["ctx", {"minimax_keyframes": [{"latent": 1}, {"audio_latent": 2}]}]],))
-        ns = dict(NS); ns.update(MiniMaxH3ReferenceToVideo=Ref, nodes=nodes, gc=__import__("gc"), _PIH3_BASE_CACHE={"base.safetensors": base},
+        ns = dict(NS); ns["comfy"] = types.SimpleNamespace(nested_tensor=NS["comfy"].nested_tensor,
+                                                           model_management=types.SimpleNamespace(get_torch_device=lambda: "cpu"))
+        ns.update(MiniMaxH3ReferenceToVideo=Ref, nodes=nodes, gc=__import__("gc"), _PIH3_BASE_CACHE={"base.safetensors": base},
                                  _streams_from_latent=lambda lat, name: lat["samples"].unbind(),
                                  _safe_get_output=lambda out, i, name: out[i])
         for n in ("_audio_post_active", "_encode_audio_post", "_audio_post_small_video_latent", "_initialize_pih3_audio_post_model",
@@ -463,3 +466,53 @@ class RecipeDropdown(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(torch is None, "torch not installed")
+class AudioPostKvBackend(unittest.TestCase):
+    GB = 1024**3
+    choose = staticmethod(lambda *a, **k: NS["_choose_audio_post_kv_backend"](*a, **k))
+
+    @staticmethod
+    def lat(h, w, t=111):
+        return torch.zeros(1, 24, t, h, w)
+
+    @staticmethod
+    def cond(rows=1926):
+        return [[torch.zeros(1, rows, 1), {}]]
+
+    def test_parse_cache_backend(self):
+        for b in ("auto", "vram", "ram"):
+            self.assertEqual(ap({"cache_backend": b})["audio_post"]["cache_backend"], b)
+        self.assertEqual(ap(True)["audio_post"]["cache_backend"], "auto")
+        with self.assertRaisesRegex(ValueError, "cache_backend"):
+            ap({"cache_backend": "disk"})
+
+    def test_bytes_per_row(self):
+        f = NS["_audio_post_kv_bytes_per_row"]
+        self.assertAlmostEqual(f("int4"), 369600, delta=1)
+        self.assertEqual(f("bf16"), 50 * 2 * 7168 * 2)
+        self.assertAlmostEqual(f("fp8"), 50 * 2 * 7172, delta=1)
+
+    def test_384x224_two_slots_32gb_vram(self):
+        # ~11.6k + ~10.2k rows -> ~8 GB, fits 32 - 20 - 2 = 10 GB
+        self.assertEqual(self.choose("auto", self.lat(14, 24), self.cond(1926), self.cond(800), "int4", 32 * self.GB), "vram")
+        est = NS["_audio_post_kv_estimate_bytes"](self.lat(14, 24), self.cond(1926), self.cond(800), "int4") / self.GB
+        self.assertTrue(7.0 < est < 9.0, est)
+
+    def test_24gb_gpu_stays_auto(self):
+        self.assertEqual(self.choose("auto", self.lat(14, 24), self.cond(), self.cond(), "int4", 24 * self.GB), "auto")
+
+    def test_608x352_two_slots_32gb_auto(self):
+        self.assertEqual(self.choose("auto", self.lat(22, 38), self.cond(), self.cond(), "int4", 32 * self.GB), "auto")
+
+    def test_single_slot_counts_once(self):
+        # 608x352 one slot ~8.9 GB fits in 10 GB; two do not
+        self.assertEqual(self.choose("auto", self.lat(22, 38), self.cond(), None, "int4", 32 * self.GB), "vram")
+
+    def test_explicit_override(self):
+        for req in ("ram", "vram"):
+            self.assertEqual(self.choose(req, self.lat(22, 38), self.cond(), self.cond(), "bf16", 0), req)
+
+    def test_text_rows_fallback(self):
+        self.assertEqual(NS["_audio_post_cond_text_rows"](None), NS["_AP_KV_TEXT_ROWS_FALLBACK"])
