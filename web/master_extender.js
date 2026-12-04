@@ -1305,13 +1305,18 @@ app.registerExtension({
                 // Turbo LoRAs are trained for about 4 steps; switching engine resets the turbo steps.
                 if (presetsMod) {
                     try {
-                        const { MASTER_PRESETS, matchPreset } = presetsMod;
+                        const { MASTER_PRESETS, matchPreset, presetSelectEntries } = presetsMod;
                         const matched = matchPreset((n) => W(n)?.value);
                         const sel = document.createElement("select");
                         sel.style.cssText = UI_CONTROL_CSS;
-                        const entries = [...(matched ? [] : [{ id: "custom", label: "Custom" }]), ...MASTER_PRESETS];
+                        const entries = presetSelectEntries ? presetSelectEntries(matched) : [...(matched ? [] : [{ id: "custom", label: "Custom" }]), ...MASTER_PRESETS];
                         for (const p of entries) {
                             const opt = document.createElement("option");
+                            if (p.separator) {
+                                opt.disabled = true; opt.value = ""; opt.textContent = p.label;
+                                sel.appendChild(opt);
+                                continue;
+                            }
                             opt.value = p.id;
                             opt.textContent = p.label;
                             if (p.hint) opt.title = p.hint;
