@@ -3468,6 +3468,18 @@ class MasterEngine:
         self._last_dwd_frames = pixels if ok and getattr(self, "pih3_audio_post", None) else None
         return ok
 
+    chain_context_noise = 0.0
+
+    def _context_noise(self, cond, clip_index):
+        """Chained clips: H3 reads its conditioning latents at timestep 0.999 (exact ground truth), so a few-step model's colour /
+        grain bias in the previous clip is copied and added again at every join. Mixing a little noise into the conditioning rows
+        (core's minimax_visual_cond_noise_aug: rows = aug * latent + (1 - aug) * noise, timestep max(t, aug)) makes the tail a strong
+        hint instead of pixels to reproduce."""
+        amount = float(getattr(self, "chain_context_noise", 0.0) or 0.0)
+        if cond is None or clip_index <= 0 or amount <= 0:
+            return cond
+        return node_helpers.conditioning_set_values(cond, {"minimax_visual_cond_noise_aug": 1.0 - amount})
+
     def _pih3_clean_context(self, previous_draft, clip_index, context_frames=None):
         """Single-pass pi-H3: the stored clip latent is what the DWD adapter's sampler left, not a clean VAE latent (the head
         decodes the pixels from the hidden states; issue #21), so conditioning the next clip on its tail makes that clip grainy.
@@ -4963,6 +4975,10 @@ class MasterEngine:
                     str(context_length),
                     int(audio_context_length),
                 )[0]
+            pos_p1 = self._context_noise(pos_p1, clip_index)
+            neg_p1 = self._context_noise(neg_p1, clip_index)
+            if self.chain_context_noise > 0:
+                _LOG.info("Clip %d: chain context noise %.3f (cond noise aug %.3f)", clip_index + 1, self.chain_context_noise, 1.0 - self.chain_context_noise)
 
         # Pass 2 conditioning is encoded NOW, while the text encoder is still
         # resident, instead of between the passes. It only depends on the
@@ -4999,6 +5015,7 @@ class MasterEngine:
                     str(context_length),
                     int(audio_context_length),
                 )
+                pos_p2 = self._context_noise(pos_p2, clip_index)
                 self.last_trim_frames = int(trim_p2)
         elif cached:
             self.last_trim_frames = int(cached_trim)
