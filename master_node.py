@@ -1282,6 +1282,47 @@ class MiniMaxH3MasterExtender:
         previous_fp = None
         previous_p1_fp = None
         unvalidated_any = False
+
+        # Multi-clip single-load text pre-encoding (full_batch with fixed per-clip refs):
+        # When clips > 1 and no clip injects a dynamically-generated frame from clip i-1
+        # (identity_continuity=False and chain_memory doesn't add a picture), pre-encode all
+        # uncached clips while Qwen 32B (25.9 GB) is loaded ONCE, avoiding a ~10s reload per clip.
+        preencoded_clips = {}
+        if (
+            str(run_mode) == "full_batch"
+            and len(clips) > 1
+            and not identity_continuity
+            and not cm_picture
+            and os.environ.get("H3_MASTER_PREENCODE_CLIPS", "1") != "0"
+        ):
+            init_manifest = _load_manifest_from_paths(data_path, manifest_path)
+            init_existing = len(init_manifest.get("segments", [])) if init_manifest else 0
+            init_stored = _stored_fingerprints(data_path, manifest_path)
+            to_preencode = _pending_preencode_indices(
+                clips, init_existing, init_stored, audio_refine, single_te,
+                pass2_audio_p1, cm_mode, chain_memory_on,
+            )
+            if len(to_preencode) >= 2:
+                _LOG.info(
+                    "MiniMax H3 Master Extender: pre-encoding %d pending clips in a single text-encoder load pass",
+                    len(to_preencode),
+                )
+                for pre_i in to_preencode:
+                    c_cfg = clips[pre_i]
+                    preencoded_clips[pre_i] = engine.preencode_clip(
+                        clip_index=pre_i,
+                        prompt=c_cfg.get("prompt", ""),
+                        duration_sec=float(c_cfg.get("duration", 15)),
+                        pass1_res=(w1, h1),
+                        pass2_res=(w2, h2),
+                        ref_images=refs if clip_pictures[pre_i] is None else clip_pictures[pre_i],
+                        ref_videos=ref_videos,
+                        ref_video_audios=ref_video_audios,
+                        ref_audios=ref_audios,
+                        pass2_enabled=pass2_enabled,
+                        p1_text_size=_nominal_final_size(w1, h1),
+                    )
+
         for i, clip_cfg in enumerate(clips):
             current_manifest = _load_manifest_from_paths(data_path, manifest_path)
             existing_count = len(current_manifest.get("segments", [])) if current_manifest else 0
@@ -1459,6 +1500,7 @@ class MiniMaxH3MasterExtender:
                 cached_pass1=cached_p1,
                 cached_trim=cached_trim,
                 p1_text_size=_nominal_final_size(w1, h1),
+                preencoded=preencoded_clips.pop(i, None),
             )
 
             motion_context_disk.EARLY_MEMORY_PICK = getattr(engine, "memory_pick", None) if engine.chain_memory_pick else None
@@ -1578,6 +1620,42 @@ class MiniMaxH3MasterExtender:
             status_msg += " | " + "; ".join(rewrite_notes)
         _LOG.info(status_msg)
         return (_blocked(), len(clips), 0, status_msg, _blocked())
+
+
+def _pending_preencode_indices(
+    clips,
+    existing_count,
+    stored_fps,
+    audio_refine,
+    single_te,
+    pass2_audio_p1,
+    cm_mode,
+    chain_memory_on,
+):
+    """Return clip indices that will NOT be reused from disk cache in this run.
+    Once any clip misses the cache, all subsequent clips will also re-render because
+    their upstream chain fingerprint changes."""
+    prev_fp = None
+    for i, clip_cfg in enumerate(clips):
+        is_on_disk = i < existing_count
+        is_validated = str(clip_cfg.get("validated", False)).lower() == "true"
+        rerolls = str(clip_cfg.get("seed_mode", "fixed")).lower() in ("randomize", "increment", "decrement")
+        reuse = False
+        if is_on_disk and (is_validated or not rerolls):
+            try:
+                expected_fp = _clip_fingerprint(
+                    prev_fp, clip_cfg, clip_cfg.get("seed", 42), audio_refine, single_te, pass2_audio_p1,
+                    chain_memory=cm_mode if (chain_memory_on and i > 0) else False,
+                )
+            except (TypeError, ValueError):
+                expected_fp = None
+            stored_fp = stored_fps[i] if i < len(stored_fps) else None
+            reuse = bool(expected_fp) and (stored_fp == expected_fp or (is_validated and not stored_fp))
+            if reuse:
+                prev_fp = expected_fp
+        if not reuse:
+            return list(range(i, len(clips)))
+    return []
 
 
 def _blocked():
