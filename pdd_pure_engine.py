@@ -2210,6 +2210,7 @@ def patch_pih3_text_attn_boost(patched, blocks, k_scale=1.15, v_scale=1.0, sigma
     layout steps (sigma >= sigma_min), text token keys (and optionally values) are scaled IN PLACE AFTER k_norm/RoPE.
     Because scaling happens post-k_norm, video->text attention logits scale directly by k_scale while video->video
     attention, audio tokens, sol-attn / BlockSparseAttention, and comfy-aimdo malloc graphs stay 100% intact."""
+    import torch
     dm = patched.model.diffusion_model
     sel = sorted(_parse_block_set(blocks))
     n_blocks = len(dm.blocks)
@@ -2247,11 +2248,18 @@ def patch_pih3_text_attn_boost(patched, blocks, k_scale=1.15, v_scale=1.0, sigma
 
                 sig = _pih3_step_sigma(transformer_options)
                 if (sig is None or sig >= smin) and (ks != 1.0 or vs != 1.0):
-                    for a, b in _pih3_text_spans(transformer_options):
+                    spans = _pih3_text_spans(transformer_options)
+                    if spans:
                         if ks != 1.0:
-                            k[a:b].mul_(ks)
+                            if k.requires_grad and torch.is_grad_enabled():
+                                k = k.clone()
+                            for a, b in spans:
+                                k[a:b].mul_(ks)
                         if vs != 1.0:
-                            v[a:b].mul_(vs)
+                            if v.requires_grad and torch.is_grad_enabled():
+                                v = v.clone()
+                            for a, b in spans:
+                                v[a:b].mul_(vs)
 
                 q = wrap_tc(q.transpose(0, 1).unsqueeze(0))
                 k = wrap_tc(k.transpose(0, 1).unsqueeze(0))
