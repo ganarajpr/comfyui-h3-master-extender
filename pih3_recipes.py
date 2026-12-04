@@ -30,6 +30,10 @@ PIH3_RECIPES = {
     # 720p eval: Egyptian range 38.3 dB / hiss -55.2 / 29/30w, kunoichi 27.8 dB (Pika 26.9), 30s demon 32.1 dB (c1 34.3 / c2 28.0);
     # OKLab C & L5 match Pika within 0.002. Use with pih3_version "1.5 DWD", pi-H3 4-step on FL2VA.
     "1.5 DWD 4-step clean audio + balanced look (opt_v2, recommended)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.4}, "audio_final_adaln": {"mix": 0.35, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
+    # Opt-in prompt-adherence variant (2026-12-04, opt_v2_prompt): opt_v2 + post-QK-norm text_attn_boost (blocks 0-20, k_scale 1.25,
+    # sigma >= 0.85 = steps 1-2). Zero speed cost. 720p eval: Egyptian 30/30w, range 39.7 dB, hiss -57.5, ring -4%, cuts 0.282 -> 0.296;
+    # kunoichi_fix13_na kills hallucinated speech (8w -> 1w), hiss -14.5; 30s demon cGrit 1.004 -> 0.959, c1/c2 range 32.8 / 27.4 dB.
+    "1.5 DWD 4-step clean audio + balanced look + prompt boost (opt_v2_prompt)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.4}, "audio_final_adaln": {"mix": 0.35, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}}',
     # Faster variant (opt_v3_crisp): opt_v2 with the step-4 video_token_mlp only in the full-weight blocks 46-49 (40-45 keep the
     # adapter as shipped). Kunoichi 15 s 720p: ~94 s vs opt_v2's ~100 s, scores nearly identical (2026-12-03). Not founder-judged yet.
     "1.5 DWD 4-step clean audio + balanced look, faster (opt_v3_crisp)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.4}, "audio_final_adaln": {"mix": 0.35, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',

@@ -54,6 +54,9 @@ for fn in (
     "patch_pih3_audio_final_adaln",
     "_pih3_context_tail_frames",
     "_move_nested_to_cpu",
+    "_pih3_text_spans",
+    "_pih3_attn_runtime",
+    "patch_pih3_text_attn_boost",
 ):
     s = SRC.index(f"def {fn}")
     ends = [idx for idx in (SRC.find("\ndef ", s + 5), SRC.find("\nclass ", s + 5)) if idx != -1]
@@ -165,9 +168,25 @@ class AudioTokenGateParseTests(unittest.TestCase):
             '{"dwd_rgb_fold": {"lift": 0.8}}',
             '{"dwd_rgb_fold": {"sat": -0.1}}',
             '{"dwd_rgb_fold": {"gamma": 1.0}}',
+            '{"text_attn_boost": {"blocks": "50"}}',
+            '{"text_attn_boost": {"k_scale": 0.1}}',
+            '{"text_attn_boost": {"k_scale": 5.0}}',
+            '{"text_attn_boost": {"v_scale": 0.0}}',
+            '{"text_attn_boost": {"sigma_min": 1.2}}',
+            '{"text_attn_boost": {"bad": 1}}',
         ):
             with self.assertRaises(ValueError):
                 P(bad)
+
+    def test_text_attn_boost_parse_defaults(self):
+        self.assertEqual(
+            P('{"text_attn_boost": {}}')["text_attn_boost"],
+            {"blocks": "0-20", "k_scale": 1.15, "v_scale": 1.0, "sigma_min": 0.85},
+        )
+        self.assertEqual(
+            P('{"text_attn_boost": {"blocks": "0-16", "k_scale": 1.25, "v_scale": 1.05, "sigma_min": 0.9}}')["text_attn_boost"],
+            {"blocks": "0-16", "k_scale": 1.25, "v_scale": 1.05, "sigma_min": 0.9},
+        )
 
 
 @unittest.skipIf(torch is None, "torch not installed here; run with ComfyUI python")
@@ -546,6 +565,70 @@ class AudioTokenGateRuntimeTests(unittest.TestCase):
             rgb_fold = 0.5 * (raw_fold * std + mean + 1.0)
             rgb_exp = contrast * torch.einsum("ij,njk->nik", m_sat, rgb_orig - 0.5) + 0.5 + lift
             self.assertTrue(torch.allclose(rgb_fold, rgb_exp, atol=1e-5), f"mismatch on {prefix}")
+
+    def test_text_attn_boost_post_knorm_and_sigma_gate(self):
+        torch.manual_seed(7)
+        hidden, heads, head_dim = 8, 2, 4
+
+        class MockRMS(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(head_dim))
+                self.eps = 1e-6
+
+            def forward(self, x):
+                return (x / (x.pow(2).mean(dim=-1, keepdim=True).add(self.eps).sqrt())) * self.weight
+
+        class MockAttn(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.heads = heads
+                self.head_dim = head_dim
+                self.qkv_proj = nn.Linear(hidden, hidden * 3, bias=False)
+                self.q_norm = MockRMS()
+                self.k_norm = MockRMS()
+                self.out_proj = nn.Linear(hidden, hidden, bias=False)
+                self.comfy_attention = None
+
+        blk = type("Blk", (), {"attn": MockAttn()})()
+        dm = type("DM", (), {"blocks": [blk]})()
+        p_ref = FakePatcher(dm)
+        NS["patch_pih3_text_attn_boost"](p_ref, "0", k_scale=1.0, v_scale=1.0, sigma_min=0.85)
+        p_boost = FakePatcher(dm)
+        NS["patch_pih3_text_attn_boost"](p_boost, "0", k_scale=1.25, v_scale=1.10, sigma_min=0.85)
+
+        fn_ref = p_ref.object_patches["diffusion_model.blocks.0.attn.forward"]
+        fn_boost = p_boost.object_patches["diffusion_model.blocks.0.attn.forward"]
+
+        layout = type("L", (), {"segments": [(0, 3, "text"), (3, 7, "audio"), (7, 12, "video")]})()
+        x = torch.randn(12, hidden)
+
+        def run_and_capture(fn, sigma_val):
+            cap = {}
+            def _ov(orig, q, k, v, h, **kw):
+                cap["q"] = getattr(q, "tensor", q).detach().clone()
+                cap["k"] = getattr(k, "tensor", k).detach().clone()
+                cap["v"] = getattr(v, "tensor", v).detach().clone()
+                return orig(q, k, v, h, **kw)
+            opts = {"sigmas": torch.tensor([sigma_val]), "minimax_h3_layout": layout, "optimized_attention_override": _ov}
+            out = fn(x, rope_freqs=None, transformer_options=opts)
+            return out, cap
+
+        out_ref_hi, cap_ref_hi = run_and_capture(fn_ref, 0.90)
+        out_b_hi, cap_b_hi = run_and_capture(fn_boost, 0.90)
+        self.assertTrue(torch.equal(cap_b_hi["q"], cap_ref_hi["q"]))
+        self.assertTrue(torch.allclose(cap_b_hi["k"][:, :, :3, :], 1.25 * cap_ref_hi["k"][:, :, :3, :], atol=1e-5))
+        self.assertTrue(torch.equal(cap_b_hi["k"][:, :, 3:, :], cap_ref_hi["k"][:, :, 3:, :]))
+        self.assertTrue(torch.allclose(cap_b_hi["v"][:, :, :3, :], 1.10 * cap_ref_hi["v"][:, :, :3, :], atol=1e-5))
+        self.assertTrue(torch.equal(cap_b_hi["v"][:, :, 3:, :], cap_ref_hi["v"][:, :, 3:, :]))
+        self.assertFalse(torch.equal(out_b_hi, out_ref_hi))
+
+        # Below sigma_min (step 4: 0.6667 < 0.85) -> completely inactive, bit-for-bit identical
+        out_ref_lo, cap_ref_lo = run_and_capture(fn_ref, 0.6667)
+        out_b_lo, cap_b_lo = run_and_capture(fn_boost, 0.6667)
+        self.assertTrue(torch.equal(cap_b_lo["k"], cap_ref_lo["k"]))
+        self.assertTrue(torch.equal(cap_b_lo["v"], cap_ref_lo["v"]))
+        self.assertTrue(torch.equal(out_b_lo, out_ref_lo))
 
 
 class Pih3SpeedOptTests(unittest.TestCase):
