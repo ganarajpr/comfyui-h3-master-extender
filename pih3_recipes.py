@@ -29,6 +29,10 @@ PIH3_RECIPES = {
     # The video is carried bit-exact, only the audio stream is replaced. Needs ComfyUI-H3-AudioRefine. Not combinable with audio_first.
     "1.5 DWD 4-step · Audio-Post 384p CFG4 + balanced look (recommended)": '{"audio_post": {"width": 384, "height": 224, "steps": 12, "cfg": 4.0}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
     "1.5 DWD 4-step · Audio-Post 384p CFG4 + balanced look + prompt boost": '{"audio_post": {"width": 384, "height": 224, "steps": 12, "cfg": 4.0}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}}',
+    # FAST variant: 320x192 + 8 steps. The 2-slot int4 KV cache shrinks to ~5.0-5.5 GB, so cache_backend auto fits it in VRAM next to the
+    # ~20 GB DiT (6 GiB headroom kept on a 32 GB 5090): audio-post drops from ~22 s to ~13 s, a full 15 s 720p clip to ~95 s.
+    # 384p/12 steps (above) stays the max-margin recommended preset.
+    "1.5 DWD 4-step · Audio-Post 320p 8-step CFG4 + balanced look (fast)": '{"audio_post": {"width": 320, "height": 192, "steps": 8, "cfg": 4.0}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
     # AUDIO-FIRST (2026-12-04): the audio is sampled first on the undistilled base at real CFG 4 with a 128x64 video latent (12 steps,
     # same single Qwen load, no pictures), frozen into the pi-H3 4-step pass and carried into the result bit-exact. No audio weight edits.
     "1.5 DWD 4-step · Audio-First CFG4 + balanced look (recommended)": '{"audio_first": {"width": 128, "height": 64, "steps": 12, "cfg": 4.0}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',

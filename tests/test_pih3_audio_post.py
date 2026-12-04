@@ -120,12 +120,23 @@ class Recipes(unittest.TestCase):
         boost = "1.5 DWD 4-step · Audio-Post 384p CFG4 + balanced look + prompt boost"
         first = "1.5 DWD 4-step · Audio-First CFG4 + balanced look (recommended)"
         self.assertEqual(keys.index(boost), keys.index(rec) + 1)
-        self.assertEqual(keys.index(first), keys.index(boost) + 1)
+        fast = "1.5 DWD 4-step · Audio-Post 320p 8-step CFG4 + balanced look (fast)"
+        self.assertEqual(keys.index(fast), keys.index(boost) + 1)
+        self.assertEqual(keys.index(first), keys.index(fast) + 1)
         o = P(self.mod.PIH3_RECIPES[rec])
         self.assertEqual(o["audio_post"], {**DEFAULTS})
         self.assertNotIn("audio_first", o); self.assertNotIn("text_attn_boost", o)
         b = P(self.mod.PIH3_RECIPES[boost])
         self.assertEqual(b["text_attn_boost"]["k_scale"], 1.25); self.assertEqual(b["audio_post"], DEFAULTS)
+
+    def test_fast_320p_recipe(self):
+        fast = "1.5 DWD 4-step · Audio-Post 320p 8-step CFG4 + balanced look (fast)"
+        boost = "1.5 DWD 4-step · Audio-Post 384p CFG4 + balanced look + prompt boost"
+        keys = list(self.mod.PIH3_RECIPES)
+        self.assertEqual(keys.index(fast), keys.index(boost) + 1)
+        o = P(self.mod.PIH3_RECIPES[fast])
+        self.assertEqual(o["audio_post"], {**DEFAULTS, "width": 320, "height": 192, "steps": 8, "cfg": 4.0})
+        self.assertNotIn("audio_first", o)
 
     def test_old_recipes_kept(self):
         for k in ("stock (adapter as shipped)", "1.5 DWD 4-step clean audio + balanced look (opt_v2, recommended)",
@@ -515,6 +526,12 @@ class AudioPostKvBackend(unittest.TestCase):
         self.assertEqual(self.choose("auto", self.lat(14, 24), self.cond(1926), self.cond(800), "int4", 48 * self.GB), "vram")
         est = NS["_audio_post_kv_estimate_bytes"](self.lat(14, 24), self.cond(1926), self.cond(800), "int4") / self.GB
         self.assertTrue(7.0 < est < 9.0, est)
+
+    def test_320x192_two_slots_32gb_auto_selects_vram(self):
+        # ~5.0-5.5 GB for both int4 slots: fits 32 - 20 - 6 GiB headroom, so auto -> vram
+        self.assertEqual(self.choose("auto", self.lat(12, 20), self.cond(1926), self.cond(800), "int4", 32 * self.GB), "vram")
+        est = NS["_audio_post_kv_estimate_bytes"](self.lat(12, 20), self.cond(1926), self.cond(800), "int4") / self.GB
+        self.assertTrue(4.5 < est < 6.0, est)
 
     def test_24gb_gpu_stays_auto(self):
         self.assertEqual(self.choose("auto", self.lat(14, 24), self.cond(), self.cond(), "int4", 24 * self.GB), "auto")

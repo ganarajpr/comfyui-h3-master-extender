@@ -15,7 +15,7 @@ assert.deepEqual(MASTER_PRESETS.map(p => p.label).slice(1), ["Pika \u00b7 single
     "pi-H3 1.5 DWD 4-step \u00b7 single pass 720p + Sol",
     "pi-H3 1.5 DWD 4-step \u00b7 single pass 720p + Sol fast (tau 1.6)",
     "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol + Audio-Post 384p CFG4 (recommended)",
-    "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol fast (tau 1.6) + Audio-Post 384p CFG4",
+    "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol fast (tau 1.6) + Audio-Post 320p 8-step CFG4 (fastest)",
     "pi-H3 1.5 4-step LoRA (Kijai) \u00b7 single pass 720p + Sol", "pi-H3 1.5 2-step LoRA (Kijai) \u00b7 single pass 720p + Sol"]);
 
 // every preset value is valid for the live node
@@ -95,15 +95,19 @@ console.log("presets ok");
 // pih3_recipe: every preset sets it (so a preset switch never leaves an Audio-Post recipe sticky); only the Audio-Post ones pick one
 const STOCK = "stock (adapter as shipped)";
 const AUDIO_POST = "1.5 DWD 4-step \u00b7 Audio-Post 384p CFG4 + balanced look (recommended)";
+const AUDIO_POST_FAST = "1.5 DWD 4-step \u00b7 Audio-Post 320p 8-step CFG4 + balanced look (fast)";
 for (const p of MASTER_PRESETS) {
     const audio = p.id.endsWith("_audiopost");
-    assert.equal(p.values.pih3_recipe, audio ? AUDIO_POST : STOCK, `${p.id}: pih3_recipe`);
+    assert.equal(p.values.pih3_recipe, audio ? (p.id.includes("_fast_") ? AUDIO_POST_FAST : AUDIO_POST) : STOCK, `${p.id}: pih3_recipe`);
 }
 const ap = MASTER_PRESETS.find(p => p.id === "pih3_15_dwd_single_4_720_audiopost");
 const apFast = MASTER_PRESETS.find(p => p.id === "pih3_15_dwd_single_4_720_fast_audiopost");
 const single = MASTER_PRESETS.find(p => p.id === "pih3_15_dwd_single_4_720");
 assert.deepEqual({ ...ap.values, pih3_recipe: STOCK }, single.values, "Audio-Post = the single-pass 720p preset + a recipe");
 assert.equal(apFast.values.sparse_tau, 1.6);
+assert.equal(apFast.values.pih3_recipe, AUDIO_POST_FAST);
+assert.equal(matchPreset((n) => apFast.values[n])?.id, "pih3_15_dwd_single_4_720_fast_audiopost", "fast audio-post preset matches itself");
+assert.equal(ap.values.pih3_recipe, AUDIO_POST);
 assert.equal(matchPreset((n) => (n === "pih3_recipe" ? STOCK : ap.values[n]))?.id, "pih3_15_dwd_single_4_720", "dropping the recipe falls back to the plain preset");
 assert.equal(pih3RecipeValue("", [AUDIO_POST]), PIH3_RECIPE_DEFAULT);
 assert.equal(pih3RecipeValue(undefined, [AUDIO_POST]), STOCK);
