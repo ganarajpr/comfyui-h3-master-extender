@@ -24,6 +24,12 @@ PIH3_RECIPES = {
     # d15a4m1 with the 25% most colour-moving neurons left unedited (colour_drop, PR #75). 720p music-N/A range kunoichi 22.3 /
     # demon 22.9 dB (82/84% of Pika); demon picture = bare on every axis, kunoichi sat +3.9% (was +7%).
     "1.5 DWD 4-step audio (d15a4m1 + colour drop 25%)": '{"audio_neuron_full": {"map": "p15_kun.json", "top": 0.2, "ratio_min": 4.0, "blocks": "0-49", "mix": -1.0, "colour_drop": {"dirs": "colour_dirs3.json", "frac": 0.25, "weight": "video"}}, "audio_neuron_mask": {"map": "p15_kun.json", "top": 0.05, "ratio_min": 4.0, "blocks": "17-49", "factor": 0.0}}',
+    # AUDIO-FIRST (2026-12-04): the audio is sampled first on the undistilled base at real CFG 4 with a 128x64 video latent (12 steps,
+    # same single Qwen load, no pictures), frozen into the pi-H3 4-step pass and carried into the result bit-exact. No audio weight edits.
+    "1.5 DWD 4-step · Audio-First CFG4 + balanced look (recommended)": '{"audio_first": {"width": 128, "height": 64, "steps": 12, "cfg": 4.0}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
+    "1.5 DWD 4-step · Audio-First CFG4 + balanced look + prompt boost": '{"audio_first": {"width": 128, "height": 64, "steps": 12, "cfg": 4.0}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}}',
+    # Weight-only baseline for the audio-first A/B: the base audio_out layer + the same visual edits, no audio edits and no audio-first.
+    "1.5 DWD 4-step · base audio_out + balanced look (weight-only, no static)": '{"keep_base_audio_out": true, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
     # pi-H3 1.5 DWD 4-step TOKEN-GATED (2026-12-03, opt_v2_balanced, founder-approved): zero probe maps, zero audio->video leak.
     # Audio: audio_token_mlp b46-49 mix -0.40 + audio_final_adaln 0.35 + base audio_out. Visual: step-4 video_token_mlp b40-49
     # mix 0.50 (slashes 59-70% of excess edge ringing) + pre-clamp dwd_rgb_fold (contrast 0.94, lift -0.012, sat 0.93).
