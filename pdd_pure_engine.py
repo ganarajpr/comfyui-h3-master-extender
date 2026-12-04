@@ -1550,9 +1550,10 @@ def _pih3_get_attr(obj, attr):
         return cur
 
 
-def _pih3_base_tensor(dm, rel_key):
-    """Return the unpatched base tensor for `diffusion_model.<rel_key>`, checking active sibling patchers'
-    backup dicts first so reusing a cached base model never captures an adapter-patched weight."""
+def _pih3_base_raw(dm, rel_key):
+    """Return the unpatched base tensor for `diffusion_model.<rel_key>` WITHOUT dequantizing,
+    checking active sibling patchers' backup dicts first so reusing a cached base model never
+    captures an adapter-patched weight."""
     full_key = f"diffusion_model.{rel_key}"
     try:
         import comfy.model_management as mm
@@ -1561,11 +1562,15 @@ def _pih3_base_tensor(dm, rel_key):
             if m is not None and getattr(getattr(m, "model", None), "diffusion_model", None) is dm:
                 bk = getattr(m, "backup", None)
                 if bk and full_key in bk:
-                    w = bk[full_key].weight
-                    return w.dequantize() if hasattr(w, "dequantize") else w
+                    return bk[full_key].weight
     except Exception:
         pass
-    w = _pih3_get_attr(dm, rel_key)
+    return _pih3_get_attr(dm, rel_key)
+
+
+def _pih3_base_tensor(dm, rel_key):
+    """Return the unpatched dequantized base tensor for `diffusion_model.<rel_key>`."""
+    w = _pih3_base_raw(dm, rel_key)
     return w.dequantize() if hasattr(w, "dequantize") else w
 
 
@@ -1627,36 +1632,117 @@ def _pih3_minimax_helpers():
         return _mod_scale_shift, _mod_gate, _pdd_head
 
 
-def _pih3_base_mlp_chunked(h_tok, w1, b1, w2, b2, chunk=8192):
+def _pih3_is_quantized_tensor(t):
+    return (
+        t is not None
+        and hasattr(t, "_qdata")
+        and hasattr(t, "_layout_cls")
+        and hasattr(t, "_params")
+        and hasattr(t, "dequantize")
+    )
+
+
+def _pih3_mlp_chunk_size(dev):
+    """Adaptive token chunk size for base SwiGLU MLP passes.
+    On 24-32 GB GPUs with ample free VRAM, 32768 tokens cuts 95k-token 720p step-4 passes
+    from 12 kernel launches down to 3 while keeping activation peaks modest; smaller GPUs stay at 8192."""
+    forced = os.environ.get("PIH3_TOKEN_MLP_CHUNK")
+    if forced:
+        try:
+            return max(512, int(forced))
+        except ValueError:
+            pass
+    import torch
+    if dev is not None and getattr(dev, "type", None) == "cuda" and torch.cuda.is_available():
+        try:
+            free_b, _ = torch.cuda.mem_get_info(dev)
+            if free_b >= 6 * (1 << 30):
+                return 32768
+            if free_b >= 3 * (1 << 30):
+                return 16384
+        except Exception:
+            pass
+    return 8192
+
+
+def _pih3_linear_safe(x, w, b):
+    """Run F.linear(x, w, b), using native GPU QuantizedTensor kernels when available
+    (half PCIe transfer + 2x INT8 Tensor Core GEMM + zero fp16 weight alloc), with clean
+    dequantize fallback if the layout/device does not support direct linear dispatch."""
+    import torch.nn.functional as F
+    if _pih3_is_quantized_tensor(w):
+        xin = x if x.dtype == w.dtype else x.to(w.dtype)
+        try:
+            return F.linear(xin, w, b)
+        except Exception:
+            w_fp = w.dequantize()
+            if w_fp.dtype != x.dtype:
+                w_fp = w_fp.to(x.dtype)
+            return F.linear(x, w_fp, b)
+    return F.linear(x, w, b)
+
+
+def _pih3_base_mlp_chunked(h_tok, w1, b1, w2, b2, chunk=None):
     """Run base FL2VA SwiGLU MLP on h_tok in chunks so large video streams (45k-95k tokens at 720p) never spike VRAM."""
     import torch
     import torch.nn.functional as F
+    if chunk is None:
+        chunk = _pih3_mlp_chunk_size(h_tok.device)
     n = int(h_tok.shape[0])
     if n <= chunk:
-        y = F.linear(h_tok, w1, b1)
+        y = _pih3_linear_safe(h_tok, w1, b1)
         gate, up = y.chunk(2, dim=-1)
         act = F.silu(gate).mul_(up)
         del y, gate, up
-        out = F.linear(act, w2, b2)
+        out = _pih3_linear_safe(act, w2, b2)
         del act
         return out
     out = torch.empty((n, w2.shape[0]), dtype=h_tok.dtype, device=h_tok.device)
     for i in range(0, n, chunk):
         j = min(i + chunk, n)
-        y = F.linear(h_tok[i:j], w1, b1)
+        y = _pih3_linear_safe(h_tok[i:j], w1, b1)
         gate, up = y.chunk(2, dim=-1)
         act = F.silu(gate).mul_(up)
         del y, gate, up
-        out[i:j] = F.linear(act, w2, b2)
+        out[i:j] = _pih3_linear_safe(act, w2, b2)
         del act
     return out
 
 
 def _pih3_pinned_copy(t):
-    """CPU fp16 copy of a base tensor in PINNED memory, so the per-call host->GPU copy runs at full PCIe speed and can be
-    issued non_blocking (2026-12-03: unpinned 462 MB/block copies were ~5-6 s of opt_v2's ~13 s overhead per 15 s clip).
-    Falls back to pageable memory if pinning fails (e.g. the OS refuses to lock that much RAM)."""
+    """Pinned CPU copy of a base weight for fast non_blocking host->GPU transfer.
+    Preserves QuantizedTensor (e.g. ConvRot int8) directly in pinned CPU RAM -- half the PCIe bytes
+    (231 MB/block vs 462 MB/block) and half the pinned RAM -- while plain float tensors stay fp16."""
+    import dataclasses
     import torch
+    if _pih3_is_quantized_tensor(t):
+        qdata = t._qdata.detach().to(device="cpu", copy=True).contiguous()
+        try:
+            qdata = qdata.pin_memory()
+        except Exception as e:  # pragma: no cover - depends on the host
+            _LOG.warning("pi-H3: token_mlp could not pin %s MB of quantized base weights (%s); using pageable memory",
+                         qdata.nbytes // (1 << 20), e)
+        params = t._params
+        if dataclasses.is_dataclass(params) and hasattr(params, "_tensor_fields"):
+            tfields = set(params._tensor_fields())
+            kwargs = {}
+            for f in dataclasses.fields(params):
+                v = getattr(params, f.name)
+                if f.name in tfields and torch.is_tensor(v):
+                    v = v.detach().to(device="cpu", copy=True).contiguous()
+                    try:
+                        v = v.pin_memory()
+                    except Exception:
+                        pass
+                kwargs[f.name] = v
+            params_cpu = type(params)(**kwargs)
+        elif hasattr(params, "to_device"):
+            params_cpu = params.to_device(torch.device("cpu"))
+            if hasattr(params_cpu, "clone"):
+                params_cpu = params_cpu.clone()
+        else:
+            params_cpu = params
+        return type(t)(qdata, t._layout_cls, params_cpu)
     c = t.detach().to(device="cpu", dtype=torch.float16, copy=True).contiguous()
     try:
         return c.pin_memory()
@@ -1664,6 +1750,34 @@ def _pih3_pinned_copy(t):
         _LOG.warning("pi-H3: token_mlp could not pin %s MB of base weights (%s); using pageable memory",
                      c.numel() * 2 // (1 << 20), e)
         return c
+
+
+def _pih3_to_compute_device(t, dev, cdtype):
+    """Transfer a pinned base weight (QuantizedTensor or fp16) to `dev` asynchronously.
+    On CUDA, QuantizedTensors stay quantized so F.linear runs native INT8/FP8 Tensor Core GEMM;
+    on CPU (unit tests / non-CUDA), dequantize cleanly."""
+    import dataclasses
+    import torch
+    if _pih3_is_quantized_tensor(t):
+        if getattr(dev, "type", None) != "cuda":
+            return t.dequantize().to(device=dev, dtype=cdtype)
+        qdata = t._qdata.to(device=dev, non_blocking=True)
+        params = t._params
+        if dataclasses.is_dataclass(params) and hasattr(params, "_tensor_fields"):
+            tfields = set(params._tensor_fields())
+            kwargs = {}
+            for f in dataclasses.fields(params):
+                v = getattr(params, f.name)
+                if f.name in tfields and torch.is_tensor(v):
+                    v = v.to(device=dev, non_blocking=True)
+                kwargs[f.name] = v
+            params_dev = type(params)(**kwargs)
+        elif hasattr(params, "to_device"):
+            params_dev = params.to_device(dev)
+        else:
+            params_dev = params
+        return type(t)(qdata, t._layout_cls, params_dev)
+    return t.to(device=dev, dtype=cdtype, non_blocking=True)
 
 
 def _pih3_lora_factors(patched, key):
@@ -1694,27 +1808,38 @@ def _pih3_lora_factors(patched, key):
     return torch.cat(downs, 0).contiguous(), torch.cat(ups, 1).contiguous()
 
 
-def _pih3_base_mlp_lowrank(mlp, h_tok, f1, f2, chunk=8192):
+def _pih3_base_mlp_lowrank(mlp, h_tok, f1, f2, chunk=None):
     """Base MLP output for a block whose adapter is a LoRA, without the base weights: run the PATCHED fc1 / fc2 (the
     model's own fast int8 path) and subtract the LoRA's low-rank term at each layer. Same function as
     _pih3_base_mlp_chunked up to the int8 rounding of the patched weight; no 462 MB host copy, no fp16 dense pass."""
     import torch
     import torch.nn.functional as F
+    if chunk is None:
+        chunk = _pih3_mlp_chunk_size(h_tok.device)
     d1, u1 = f1
     d2, u2 = f2
+    if d1.dtype != h_tok.dtype:
+        d1 = d1.to(h_tok.dtype)
+    if u1.dtype != h_tok.dtype:
+        u1 = u1.to(h_tok.dtype)
+    if d2.dtype != h_tok.dtype:
+        d2 = d2.to(h_tok.dtype)
+    if u2.dtype != h_tok.dtype:
+        u2 = u2.to(h_tok.dtype)
     n = int(h_tok.shape[0])
     out = None
     for i in range(0, n, chunk):
         j = min(i + chunk, n)
         x = h_tok[i:j]
         y = mlp.fc1(x)
-        y = y - F.linear(F.linear(x, d1.to(x.dtype)), u1.to(x.dtype)).to(y.dtype)
+        y = y - F.linear(F.linear(x, d1), u1).to(y.dtype)
         gate, up = y.chunk(2, dim=-1)
         act = F.silu(gate).mul_(up)
         del y, gate, up
         o = mlp.fc2(act)
-        o = o - F.linear(F.linear(act, d2.to(act.dtype)), u2.to(act.dtype)).to(o.dtype)
-        del act
+        act_d = act if act.dtype == d2.dtype else act.to(d2.dtype)
+        o = o - F.linear(F.linear(act_d, d2), u2).to(o.dtype)
+        del act, act_d
         if out is None:
             if j == n:
                 return o
@@ -1757,10 +1882,10 @@ def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
             base_fc1 = base_fc2 = base_b1 = base_b2 = None
             lowrank_blocks.append(n)
         else:
-            base_fc1 = _pih3_pinned_copy(_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.weight"))
-            base_fc2 = _pih3_pinned_copy(_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.weight"))
-            base_b1 = _pih3_pinned_copy(_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc1.bias")) if b1_attr is not None else None
-            base_b2 = _pih3_pinned_copy(_pih3_base_tensor(dm, f"blocks.{n}.mlp.fc2.bias")) if b2_attr is not None else None
+            base_fc1 = _pih3_pinned_copy(_pih3_base_raw(dm, f"blocks.{n}.mlp.fc1.weight"))
+            base_fc2 = _pih3_pinned_copy(_pih3_base_raw(dm, f"blocks.{n}.mlp.fc2.weight"))
+            base_b1 = _pih3_pinned_copy(_pih3_base_raw(dm, f"blocks.{n}.mlp.fc1.bias")) if b1_attr is not None else None
+            base_b2 = _pih3_pinned_copy(_pih3_base_raw(dm, f"blocks.{n}.mlp.fc2.bias")) if b2_attr is not None else None
             dense_blocks.append(n)
 
         specs = []
@@ -1826,11 +1951,11 @@ def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
                         if work:
                             dev = h.device
                             cdtype = h.dtype if h.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float16
-                            # pinned host buffers -> non_blocking copies (stream-ordered before the matmuls that use them)
-                            w1 = fc1_w.to(device=dev, dtype=cdtype, non_blocking=True)
-                            b1 = fc1_b.to(device=dev, dtype=cdtype, non_blocking=True) if fc1_b is not None else None
-                            w2 = fc2_w.to(device=dev, dtype=cdtype, non_blocking=True)
-                            b2 = fc2_b.to(device=dev, dtype=cdtype, non_blocking=True) if fc2_b is not None else None
+                            # pinned host buffers -> non_blocking copies (int8 QuantizedTensor = half PCIe bytes + native Tensor Cores)
+                            w1 = _pih3_to_compute_device(fc1_w, dev, cdtype)
+                            b1 = _pih3_to_compute_device(fc1_b, dev, cdtype) if fc1_b is not None else None
+                            w2 = _pih3_to_compute_device(fc2_w, dev, cdtype)
+                            b2 = _pih3_to_compute_device(fc2_b, dev, cdtype) if fc2_b is not None else None
                             for mix, spans in work:
                                 if len(spans) == 1 and spans[0][2] is None:
                                     a, b, _ = spans[0]
@@ -2354,6 +2479,39 @@ def resolve_sparse_settings(hyperflow, method, start_percent, dense_blocks, sink
     return {"start": start, "dense_blocks": blocks, "sink": pick, "sources": sources}
 
 
+def _pih3_context_tail_frames(total_t, tail_frames, context_frames):
+    """Minimum phase-aligned H3 tail frame count (<= tail_frames) covering `context_frames`.
+    MiniMaxH3VideoVAE.encode_temporal encodes independent 17-frame (5-latent-step) chunks with zero
+    cross-chunk state, so slicing a 39-frame DWD tail down to 22 frames when context_length=22 saves
+    an entire 17-frame VAE encode chunk while yielding bit-identical motion-context latents."""
+    tail_frames = int(tail_frames)
+    total_t = int(total_t)
+    if context_frames is None or int(context_frames) <= 0:
+        return tail_frames
+    need = int(context_frames)
+    steps = 0
+    covered = 0
+    while covered < need:
+        covered += (1, 4, 4, 4, 4)[steps % 5]
+        steps += 1
+    if covered < tail_frames and steps <= total_t and (total_t - steps) % 5 == 0:
+        return covered
+    return tail_frames
+
+
+def _move_nested_to_cpu(obj):
+    """Recursively move CUDA tensors inside conditioning / latent structures to CPU RAM."""
+    if torch.is_tensor(obj):
+        return obj.detach().to(device="cpu") if obj.device.type != "cpu" else obj
+    if isinstance(obj, list):
+        return [_move_nested_to_cpu(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(_move_nested_to_cpu(x) for x in obj)
+    if isinstance(obj, dict):
+        return {k: _move_nested_to_cpu(v) for k, v in obj.items()}
+    return obj
+
+
 class MasterEngine:
     def __init__(
         self,
@@ -2713,17 +2871,20 @@ class MasterEngine:
             from .motion_context_disk import register_dwd_frames as sink
         return bool(sink(video, pixels))
 
-    def _pih3_clean_context(self, previous_draft, clip_index):
+    def _pih3_clean_context(self, previous_draft, clip_index, context_frames=None):
         """Single-pass pi-H3: the stored clip latent is what the DWD adapter's sampler left, not a clean VAE latent (the head
         decodes the pixels from the hidden states; issue #21), so conditioning the next clip on its tail makes that clip grainy.
-        Re-encode the DWD pixels of the tail with the video VAE and use those latents as the motion context instead. Unchanged
-        when the previous clip has no registered DWD tail (e.g. a cached clip, or chain-memory context truncation)."""
+        Re-encode ONLY the DWD pixels actually needed for `context_frames` (H3's video VAE encodes independent 17-frame chunks,
+        so encoding 22 frames instead of 39 for context_length=22 is bit-identical on the 7 steps motion_ram slices and 33% faster)."""
         from . import motion_context_disk as mcd
         video, audio = _streams_from_latent(previous_draft, "previous_draft")
         tail = mcd._dwd_tail(video)
         if tail is None or self.vae is None:
             _LOG.info("Clip %d: pi-H3 context: no DWD pixels for the previous clip, using its stored latent", clip_index + 1)
             return previous_draft
+        need_frames = _pih3_context_tail_frames(int(video.shape[2]), int(tail.shape[0]), context_frames)
+        if need_frames < int(tail.shape[0]):
+            tail = tail[-need_frames:]
         frames = int(tail.shape[0])
         steps = 0
         covered = 0
@@ -3380,8 +3541,25 @@ class MasterEngine:
     ACTIVATION_LIVE_TENSORS = 3
     # Feed-forward chunking: one chunk per this many packed tokens, so the fc1
     # peak stays roughly constant (~1.6 GB) whatever the clip length/resolution.
+    # On >=28 GiB GPUs (e.g. RTX 5090 32 GB), 52000 tokens/chunk halves 720p FFN
+    # chunks (4 -> 2, ~3.0 GB fc1 peak) with ample headroom after VRAM reclaim.
     FF_TOKENS_PER_CHUNK = 27000
+    FF_TOKENS_PER_CHUNK_HIGH_VRAM = 52000
+    FF_HIGH_VRAM_BYTES = 28 * (1 << 30)
     FF_CHUNK_THRESHOLD = 16384
+
+    @classmethod
+    def _ff_tokens_per_chunk(cls):
+        if torch.cuda.is_available():
+            try:
+                dev = comfy.model_management.get_torch_device()
+                if getattr(dev, "type", None) == "cuda":
+                    total_b = int(torch.cuda.get_device_properties(dev).total_memory)
+                    if total_b >= cls.FF_HIGH_VRAM_BYTES:
+                        return cls.FF_TOKENS_PER_CHUNK_HIGH_VRAM
+            except Exception:
+                pass
+        return cls.FF_TOKENS_PER_CHUNK
 
     @staticmethod
     def _packed_tokens(samples):
@@ -3416,7 +3594,7 @@ class MasterEngine:
         if forced:
             chunks = int(forced)
         else:
-            chunks = max(2, min(64, math.ceil(tokens / self.FF_TOKENS_PER_CHUNK)))
+            chunks = max(2, min(64, math.ceil(tokens / self._ff_tokens_per_chunk())))
         if chunks <= 1:
             return model
         try:
@@ -3869,6 +4047,98 @@ class MasterEngine:
             _LOG.warning("Chain memory: clip %d early pick not started (%s); the final decode will pick the frame", clip_index + 1, exc)
             return None
 
+    def preencode_clip(
+        self,
+        clip_index: int,
+        prompt: str,
+        duration_sec: float,
+        pass1_res: tuple[int, int],
+        pass2_res: tuple[int, int],
+        ref_images: dict = None,
+        ref_videos: dict = None,
+        ref_video_audios: dict = None,
+        ref_audios: dict = None,
+        pass2_enabled: bool = True,
+        p1_text_size: tuple = None,
+    ):
+        """Pre-encode a clip's text + fixed reference conditioning while Qwen 32B is loaded,
+        so multi-clip full_batch chains with fixed per-clip refs pay only ONE 25.9 GB Qwen load."""
+        frame_count = duration_to_h3_frames(duration_sec)
+        w1, h1 = pass1_res
+        w2, h2 = pass2_res
+        ref_images = dict(ref_images or {})
+        out_p1 = out_p2 = None
+        if getattr(self, "single_text_encode", False):
+            enc_w, enc_h = (w2, h2) if pass2_enabled or not p1_text_size else p1_text_size
+            out_p2 = MiniMaxH3ReferenceToVideo.execute(
+                clip=self.clip,
+                vae=self.vae,
+                audio_vae=self.audio_vae,
+                prompt=prompt,
+                width=enc_w,
+                height=enc_h,
+                length=frame_count,
+                ref_image_size="match",
+                ref_images=ref_images,
+                ref_videos=ref_videos or None,
+                ref_video_audios=ref_video_audios or None,
+                ref_audios=ref_audios or None,
+            )
+            out_p1 = self._pass1_from_pass2(out_p2, ref_images, w1, h1, frame_count, clip_index)
+        if out_p1 is None:
+            out_p1 = MiniMaxH3ReferenceToVideo.execute(
+                clip=self.clip,
+                vae=self.vae,
+                audio_vae=self.audio_vae,
+                prompt=prompt,
+                width=w1,
+                height=h1,
+                length=frame_count,
+                ref_image_size="match",
+                ref_images=ref_images,
+                ref_videos=ref_videos or None,
+                ref_video_audios=ref_video_audios or None,
+                ref_audios=ref_audios or None,
+            )
+        neg_p1 = None
+        if self.cfg_active:
+            out_neg = MiniMaxH3ReferenceToVideo.execute(
+                clip=self.clip,
+                vae=self.vae,
+                audio_vae=self.audio_vae,
+                prompt=self.negative_prompt,
+                width=w1,
+                height=h1,
+                length=frame_count,
+                ref_image_size="match",
+                ref_images=ref_images,
+                ref_videos=ref_videos or None,
+                ref_video_audios=ref_video_audios or None,
+                ref_audios=ref_audios or None,
+            )
+            neg_p1 = _safe_get_output(out_neg, 0, "positive")
+            del out_neg
+        if pass2_enabled and out_p2 is None:
+            out_p2 = MiniMaxH3ReferenceToVideo.execute(
+                clip=self.clip,
+                vae=self.vae,
+                audio_vae=self.audio_vae,
+                prompt=prompt,
+                width=w2,
+                height=h2,
+                length=frame_count,
+                ref_image_size="match",
+                ref_images=ref_images,
+                ref_videos=ref_videos or None,
+                ref_video_audios=ref_video_audios or None,
+                ref_audios=ref_audios or None,
+            )
+        return {
+            "out_p1": _move_nested_to_cpu(out_p1),
+            "out_p2": _move_nested_to_cpu(out_p2),
+            "neg_p1": _move_nested_to_cpu(neg_p1),
+        }
+
     def render_clip(
         self,
         clip_index: int,
@@ -3893,6 +4163,7 @@ class MasterEngine:
         cached_trim: int = 0,
         p1_text_size: tuple = None,
         memory_frame: torch.Tensor = None,
+        preencoded: dict = None,
     ):
         """Execute the complete 2-Stage 2-Pass Pipeline for a single clip.
 
@@ -3958,9 +4229,18 @@ class MasterEngine:
         # Generate Pass 1 conditioning + empty latent
         out_p1 = out_p2 = None
         pos_p1 = latent_p1 = None
+        neg_p1 = None
         trim_p1 = 0
+        used_preencoded = False
         if cached:
             pass
+        elif preencoded is not None and memory_frame is None and last_frame_guide is None:
+            out_p1 = preencoded.get("out_p1")
+            out_p2 = preencoded.get("out_p2")
+            neg_p1 = preencoded.get("neg_p1")
+            used_preencoded = out_p1 is not None
+            if used_preencoded:
+                _LOG.info("Clip %d: reusing pre-encoded text/reference conditioning (skipping text encoder reload)", clip_index + 1)
         elif getattr(self, "single_text_encode", False):
             # The text encoder sees the reference pictures at the encode size, so with pass 2 off the
             # single encode runs at ``p1_text_size`` (the size a standard final would use) to give the
@@ -4004,8 +4284,7 @@ class MasterEngine:
         # audio, same size) with the negative text as the prompt, so both branches have the same packed layout (H3's reference
         # latents ride in the sequence, and a batched CFG forward needs equal lengths) and CFG amplifies only the text
         # difference, not the references. Not bridged: the semantic bridge is tuned to a real prompt.
-        neg_p1 = None
-        if not cached and self.cfg_active:
+        if not cached and self.cfg_active and neg_p1 is None:
             out_neg = MiniMaxH3ReferenceToVideo.execute(
                 clip=self.clip,
                 vae=self.vae,
@@ -4031,11 +4310,11 @@ class MasterEngine:
         self.memory_pick = None
         if not cached and clip_index > 0 and previous_draft is not None:
             if self.pih3_mode and not pass2_enabled and not self.pih3_raw_context:
-                previous_draft = self._pih3_clean_context(previous_draft, clip_index)
+                previous_draft = self._pih3_clean_context(previous_draft, clip_index, context_frames=int(context_length))
             elif self.handover_steps > 0 and not self.pih3_raw_context and previous_latent is not None:
                 # The stored draft is a noisy half-denoised latent: the previous clip's finished latent (its DWD pixels
                 # re-encoded) is the only clean context there is, at the same size.
-                previous_draft = self._pih3_clean_context(previous_latent, clip_index)
+                previous_draft = self._pih3_clean_context(previous_latent, clip_index, context_frames=int(context_length))
             _LOG.info(f"Clip {clip_index + 1}: Applying Pass 1 motion context ({context_length}f video)")
             pos_p1, trim_p1, _, _, _ = self.motion_ram.apply(
                 pos_p1,
@@ -4081,7 +4360,7 @@ class MasterEngine:
             if clip_index > 0 and previous_latent is not None:
                 context_p2 = previous_latent
                 if self.pih3_refine and not self.pih3_raw_context:
-                    context_p2 = self._pih3_clean_context(previous_latent, clip_index)
+                    context_p2 = self._pih3_clean_context(previous_latent, clip_index, context_frames=int(context_length))
                 pos_p2, trim_p2, _, _, _ = self.motion_ram.apply(
                     pos_p2,
                     latent_p2,

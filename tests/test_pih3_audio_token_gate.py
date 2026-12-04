@@ -31,13 +31,18 @@ for fn in (
     "_parse_block_set",
     "_pih3_outside_malloc_graph",
     "_pih3_get_attr",
+    "_pih3_base_raw",
     "_pih3_base_tensor",
     "_pih3_step_sigma",
     "_pih3_modality_spans",
     "_pih3_audio_spans",
     "_pih3_minimax_helpers",
+    "_pih3_is_quantized_tensor",
+    "_pih3_mlp_chunk_size",
+    "_pih3_linear_safe",
     "_pih3_base_mlp_chunked",
     "_pih3_pinned_copy",
+    "_pih3_to_compute_device",
     "_pih3_lora_factors",
     "_pih3_base_mlp_lowrank",
     "patch_pih3_token_mlps",
@@ -46,9 +51,12 @@ for fn in (
     "edit_pih3_dwd_norm_scale",
     "edit_pih3_dwd_rgb_fold",
     "patch_pih3_audio_final_adaln",
+    "_pih3_context_tail_frames",
+    "_move_nested_to_cpu",
 ):
     s = SRC.index(f"def {fn}")
-    e = SRC.index("\ndef ", s + 5)
+    ends = [idx for idx in (SRC.find("\ndef ", s + 5), SRC.find("\nclass ", s + 5)) if idx != -1]
+    e = min(ends) if ends else len(SRC)
     exec(SRC[s:e], NS)
 
 P = NS["parse_pih3_adapter_opts"]
@@ -537,6 +545,114 @@ class AudioTokenGateRuntimeTests(unittest.TestCase):
             rgb_fold = 0.5 * (raw_fold * std + mean + 1.0)
             rgb_exp = contrast * torch.einsum("ij,njk->nik", m_sat, rgb_orig - 0.5) + 0.5 + lift
             self.assertTrue(torch.allclose(rgb_fold, rgb_exp, atol=1e-5), f"mismatch on {prefix}")
+
+
+class Pih3SpeedOptTests(unittest.TestCase):
+    def test_context_tail_frames_trims_to_context_length(self):
+        fn = NS["_pih3_context_tail_frames"]
+        # 15s clip: total_t=107 (107 % 5 == 2), DWD tail=39 frames (12 steps)
+        self.assertEqual(fn(107, 39, 22), 22)
+        self.assertEqual(fn(107, 39, 5), 5)
+        self.assertEqual(fn(107, 39, 39), 39)
+        self.assertEqual(fn(107, 39, None), 39)
+        self.assertEqual(fn(107, 39, 56), 39)  # capped to available tail
+        # Phase mismatch (total_t=108 -> (108 - 7) % 5 != 0): stays at tail_frames
+        self.assertEqual(fn(108, 39, 22), 39)
+
+    def test_ff_chunk_high_vram_constants(self):
+        import math
+        self.assertIn("FF_TOKENS_PER_CHUNK_HIGH_VRAM = 52000", SRC)
+        self.assertEqual(math.ceil(98440 / 52000), 2)
+        self.assertEqual(math.ceil(98440 / 27000), 4)
+
+    def test_pending_preencode_indices_skips_cached_prefix(self):
+        msrc = (Path(__file__).resolve().parents[1] / "master_node.py").read_text()
+        s = msrc.index("def _pending_preencode_indices(")
+        e = msrc.index("\ndef ", s + 5)
+        mns = {}
+        # Stub _clip_fingerprint to deterministic hash of (prev_fp, prompt, seed)
+        def fake_fp(prev_fp, cfg, seed, *args, **kwargs):
+            return f"{prev_fp}|{cfg.get('prompt')}|{seed}"
+        mns["_clip_fingerprint"] = fake_fp
+        exec(msrc[s:e], mns)
+        fn = mns["_pending_preencode_indices"]
+
+        clips = [
+            {"prompt": "clip1", "seed": 1, "validated": True},
+            {"prompt": "clip2", "seed": 2, "validated": False},
+            {"prompt": "clip3", "seed": 3, "validated": False},
+        ]
+        fp0 = fake_fp(None, clips[0], 1)
+        fp1 = fake_fp(fp0, clips[1], 2)
+        fp2 = fake_fp(fp1, clips[2], 3)
+
+        # Nothing on disk -> all 3 pending
+        self.assertEqual(fn(clips, 0, [], None, True, False, "off", False), [0, 1, 2])
+        # Clip 0 cached -> Clips 1 and 2 pending
+        self.assertEqual(fn(clips, 1, [fp0], None, True, False, "off", False), [1, 2])
+        # Clips 0 and 1 cached, clip 2 changed -> only [2]
+        self.assertEqual(fn(clips, 3, [fp0, fp1, "stale"], None, True, False, "off", False), [2])
+        # All 3 cached -> []
+        self.assertEqual(fn(clips, 3, [fp0, fp1, fp2], None, True, False, "off", False), [])
+        # Clip 0 changed -> entire downstream chain [0, 1, 2]
+        self.assertEqual(fn(clips, 3, ["stale", fp1, fp2], None, True, False, "off", False), [0, 1, 2])
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_quantized_pinned_copy_preserves_int8_and_matches_dequant(self):
+        import dataclasses
+
+        @dataclasses.dataclass(frozen=True)
+        class FakeParams:
+            scale: torch.Tensor
+            orig_dtype: torch.dtype
+            orig_shape: tuple
+
+            def _tensor_fields(self):
+                return ["scale"]
+
+            def to_device(self, dev):
+                return FakeParams(self.scale.to(dev), self.orig_dtype, self.orig_shape)
+
+        class FakeQT:
+            def __init__(self, qdata, layout_cls, params):
+                self._qdata = qdata
+                self._layout_cls = layout_cls
+                self._params = params
+                self.dtype = params.orig_dtype
+                self.shape = params.orig_shape
+
+            def dequantize(self):
+                return self._qdata.float() * self._params.scale
+
+        torch.manual_seed(7)
+        q1 = torch.randint(-120, 120, (16, 8), dtype=torch.int8)
+        s1 = torch.rand(16, 1) * 0.05 + 0.01
+        qt1 = FakeQT(q1, "FakeInt8", FakeParams(s1, torch.float32, (16, 8)))
+        q2 = torch.randint(-120, 120, (8, 8), dtype=torch.int8)
+        s2 = torch.rand(8, 1) * 0.05 + 0.01
+        qt2 = FakeQT(q2, "FakeInt8", FakeParams(s2, torch.float32, (8, 8)))
+
+        p1 = NS["_pih3_pinned_copy"](qt1)
+        p2 = NS["_pih3_pinned_copy"](qt2)
+        self.assertTrue(NS["_pih3_is_quantized_tensor"](p1))
+        self.assertEqual(p1._qdata.dtype, torch.int8)
+        self.assertEqual(p1._qdata.nbytes, q1.numel())  # 1 byte/elem vs 2 bytes/elem fp16
+        # Must not alias original qdata
+        q1.zero_()
+        self.assertGreater(int(p1._qdata.abs().sum()), 0)
+
+        w1_cpu = NS["_pih3_to_compute_device"](p1, torch.device("cpu"), torch.float32)
+        w2_cpu = NS["_pih3_to_compute_device"](p2, torch.device("cpu"), torch.float32)
+        x = torch.randn(10, 8)
+        out_opt = NS["_pih3_base_mlp_chunked"](x, w1_cpu, None, w2_cpu, None, chunk=4)
+        out_ref = NS["_pih3_base_mlp_chunked"](x, p1.dequantize(), None, p2.dequantize(), None, chunk=100)
+        self.assertTrue(torch.allclose(out_opt, out_ref, atol=1e-6))
+
+        # Test _move_nested_to_cpu preserves nested structure
+        nested = {"out_p1": ([{"k": x}], (x,)), "neg_p1": None}
+        moved = NS["_move_nested_to_cpu"](nested)
+        self.assertEqual(moved["neg_p1"], None)
+        self.assertTrue(torch.equal(moved["out_p1"][0][0]["k"], x))
 
 
 if __name__ == "__main__":
