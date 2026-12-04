@@ -255,6 +255,14 @@ export function pass2EngineValue(value) {
     return value === PASS2_ENGINE_PIH3 ? PASS2_ENGINE_PIH3 : PASS2_ENGINE_LORA;
 }
 
+// pih3_recipe is appended after pih3_version (the last widget, before the sockets): a workflow saved before it carries master_ui's ""
+// (or nothing) in that slot. "" / unknown recipe = stock (the adapter as shipped), which is what those workflows rendered.
+export const PIH3_RECIPE_DEFAULT = "stock (adapter as shipped)";
+export function pih3RecipeValue(value, options) {
+    if (typeof value === "string" && value !== "" && (!Array.isArray(options) || options.includes(value))) return value;
+    return PIH3_RECIPE_DEFAULT;
+}
+
 // pih3_refine_steps and pih3_refine_tail are appended after pass2_engine: a workflow saved before them carries master_ui's "" (or
 // nothing) in those slots. Steps other than 2 / 4 = 2; a tail outside 1..steps = 1, which is what those workflows rendered.
 export function pih3RefineStepsValue(value) {

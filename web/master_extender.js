@@ -1,7 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { createProjectControls } from "./master_projects.js";
-import { migrateSavedValues, tstOffForSavedValues, chainMemoryOffForSavedValues, HYPERFLOW_WIDGETS, DUAL_WIDGETS, DUAL_MODE, isHyperflowMode, dualWidgetValue, hyperflowWidgetValue, normalizeReasoningBudget, pass2ChunkWhenValue, pass2SlaSparsityValue, pass2SchedulerValue, pass2AudioValue, flashStepsValue, flashFileValue, flashLoraValue, flashLoraStrengthValue, handoffStepValue, pih3StepsValue, pih3BaseFileValue, pass2EngineValue, cacheClipsValue, PASS2_ENGINE_PIH3, pih3RefineStepsValue, pih3RefineTailValue, visibleAccelModes, pass1CfgValue, cfgStepsValue, cfgHandoffStepsValue, negativePromptValue, diversityLoraValue, diversityStrengthValue, diversityStepsValue } from "./widget_migration.js";
+import { migrateSavedValues, tstOffForSavedValues, chainMemoryOffForSavedValues, HYPERFLOW_WIDGETS, DUAL_WIDGETS, DUAL_MODE, isHyperflowMode, dualWidgetValue, hyperflowWidgetValue, normalizeReasoningBudget, pass2ChunkWhenValue, pass2SlaSparsityValue, pass2SchedulerValue, pass2AudioValue, flashStepsValue, flashFileValue, flashLoraValue, flashLoraStrengthValue, handoffStepValue, pih3StepsValue, pih3BaseFileValue, pih3RecipeValue, pass2EngineValue, cacheClipsValue, PASS2_ENGINE_PIH3, pih3RefineStepsValue, pih3RefineTailValue, visibleAccelModes, pass1CfgValue, cfgStepsValue, cfgHandoffStepsValue, negativePromptValue, diversityLoraValue, diversityStrengthValue, diversityStepsValue } from "./widget_migration.js";
 
 // Optional: if presets.js fails to load the panel simply has no Preset row.
 let presetsMod = null;
@@ -496,6 +496,8 @@ function repairDualWidgets(node, defaults) {
     if (chainMemory && !["off", "picture", "context", "picture + context"].includes(chainMemory.value)) chainMemory.value = "off";
     const pih3File = node.widgets?.find(x => x.name === "pih3_base_file");
     if (pih3File) pih3File.value = pih3BaseFileValue(pih3File.value, comboValues(pih3File));
+    const pih3Recipe = node.widgets?.find(x => x.name === "pih3_recipe");
+    if (pih3Recipe) pih3Recipe.value = pih3RecipeValue(pih3Recipe.value, comboValues(pih3Recipe));
     const pih3Steps = node.widgets?.find(x => x.name === "pih3_steps");
     if (pih3Steps) pih3Steps.value = pih3StepsValue(pih3Steps.value);
     const cacheClips = node.widgets?.find(x => x.name === "cache_clips");
@@ -1392,6 +1394,8 @@ app.registerExtension({
                         { hint: "2 or 4 steps: picks the adapter and the pi-Flow schedule. Euler, CFG 1. Needs the ComfyUI-piFlow node pack." }));
                     if (W("pih3_version")) wrap.appendChild(uiRow("pi-H3 version", bindSelect("pih3_version"),
                         { hint: "1.0 / 1.5 DWD: frames from the DWD head, no video VAE decode. LoRA (Kijai): no pixel head, the video VAE decodes the clip." }));
+                    if (W("pih3_recipe")) wrap.appendChild(uiRow("pi-H3 recipe", bindSelect("pih3_recipe"),
+                        { hint: "Built-in adapter recipe (audio fix, balanced look, Audio-Post / Audio-First). A 'MiniMax H3 pi-H3 Recipe' node wired to pih3_adapter_json overrides it." }));
                     if (pass2On()) wrap.appendChild(uiHint("Pass 2 is the refine LoRA on the base model (pick DMAD)."));
                 } else if (isFlash()) {
                     wrap.appendChild(uiRow("flash file", bindSelect("hyperflow_flash_file", { render: shortModelName }),

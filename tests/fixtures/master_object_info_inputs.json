@@ -1237,5 +1237,24 @@
    "1.5 LoRA (Kijai, VAE decode)",
    "1.0 LoRA (Kijai, VAE decode)"
   ]
+ },
+ "pih3_recipe": {
+  "options": [
+   "stock (adapter as shipped)",
+   "4-step audio-only (s4o_g14, picture = stock)",
+   "4-step audio fix + cinematic (2026-12-02 best)",
+   "1.5 DWD 4-step audio-only (d15a)",
+   "1.5 DWD 4-step audio (d15a4m1, stronger)",
+   "1.5 DWD 4-step audio (d15a4m1 + colour drop 25%)",
+   "1.5 DWD 4-step \u00b7 Audio-Post 384p CFG4 + balanced look (recommended)",
+   "1.5 DWD 4-step \u00b7 Audio-Post 384p CFG4 + balanced look + prompt boost",
+   "1.5 DWD 4-step \u00b7 Audio-First CFG4 + balanced look (recommended)",
+   "1.5 DWD 4-step \u00b7 Audio-First CFG4 + balanced look + prompt boost",
+   "1.5 DWD 4-step \u00b7 base audio_out + balanced look (weight-only, no static)",
+   "1.5 DWD 4-step clean audio + balanced look (opt_v2, recommended)",
+   "1.5 DWD 4-step clean audio + balanced look + prompt boost (opt_v2_prompt)",
+   "1.5 DWD 4-step clean audio + balanced look, faster (opt_v3_crisp)",
+   "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)"
+  ]
  }
 }
