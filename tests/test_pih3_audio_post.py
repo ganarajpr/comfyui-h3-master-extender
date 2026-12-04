@@ -235,17 +235,21 @@ class Orchestration(unittest.TestCase):
         nodes = types.SimpleNamespace(NODE_CLASS_MAPPINGS={"H3FrozenVideoCache": Cache, "H3AudioRefineSampler": Sampler})
         eng._unload_pass1_model = lambda m, label: ev.append("unload:" + label)
         eng._free_gpu = lambda: ev.append("free")
+        eng._release_node_scoped_vram = lambda: ev.append("release")
         eng._finish_model = lambda m, sparse=True, **k: (ev.append("finish"), m)[1]
         eng._apply_sigma_shift = lambda m: m
         eng.motion_ram = types.SimpleNamespace(apply=lambda *a: calls.apply.append(a) or (
             [["ctx", {"minimax_keyframes": [{"latent": 1}, {"audio_latent": 2}]}]],))
         ns = dict(NS); ns["comfy"] = types.SimpleNamespace(nested_tensor=NS["comfy"].nested_tensor,
-                                                           model_management=types.SimpleNamespace(get_torch_device=lambda: "cpu"))
+                                                           model_management=types.SimpleNamespace(
+                                                               get_torch_device=lambda: "cpu", get_free_memory=lambda d: 2**30,
+                                                               free_memory=lambda n, d, keep_loaded=None: ev.append(("free_memory", keep_loaded)),
+                                                               soft_empty_cache=lambda force=False: None))
         ns.update(MiniMaxH3ReferenceToVideo=Ref, nodes=nodes, gc=__import__("gc"), _PIH3_BASE_CACHE={"base.safetensors": base},
                                  _streams_from_latent=lambda lat, name: lat["samples"].unbind(),
                                  _safe_get_output=lambda out, i, name: out[i])
         for n in ("_audio_post_active", "_encode_audio_post", "_audio_post_small_video_latent", "_initialize_pih3_audio_post_model",
-                  "_sample_pih3_audio_post", "_apply_audio_post", "_audio_first_context"):
+                  "_sample_pih3_audio_post", "_apply_audio_post", "_audio_first_context", "_reclaim_vram_all"):
             setattr(eng, n, types.MethodType(_method_exec(ns, n), eng))
         eng.calls, eng.ev = calls, ev
         return eng
@@ -364,7 +368,18 @@ class Orchestration(unittest.TestCase):
         self.assertLess(i, ev.index("finish")); self.assertLess(ev.index("finish"), ev.index("patch"))
         self.assertLess(ev.index("patch"), ev.index("refine"))
         j = ev.index("unload:audio-post")
-        self.assertLess(ev.index("refine"), j); self.assertEqual(ev[j + 1], "free"); self.assertEqual(ev[-1], "free")
+        self.assertLess(ev.index("refine"), j); self.assertEqual(ev[j + 1:], ["release", "free"])
+
+    def test_full_vram_reclaim_before_the_audio_model_loads(self):
+        eng = self.make()
+        sampled, _ = self.sampled()
+        eng._last_dwd_frames = torch.rand(21, 64, 96, 3)
+        eng._sample_pih3_audio_post([["p", {}]], None, sampled, 1, 0)
+        ev = eng.ev
+        i = ev.index(("free_memory", []))  # keep_loaded=[]: nothing is spared
+        self.assertGreater(i, ev.index("unload:pi-H3 (before audio-post)"))
+        self.assertEqual(ev[i + 1], "release")
+        self.assertLess(i, ev.index("finish")); self.assertLess(i, ev.index("patch"))
 
     def test_cleanup_runs_when_sampling_fails(self):
         eng = self.make()
@@ -494,9 +509,10 @@ class AudioPostKvBackend(unittest.TestCase):
         self.assertEqual(f("bf16"), 50 * 2 * 7168 * 2)
         self.assertAlmostEqual(f("fp8"), 50 * 2 * 7172, delta=1)
 
-    def test_384x224_two_slots_32gb_vram(self):
-        # ~11.6k + ~10.2k rows -> ~8 GB, fits 32 - 20 - 2 = 10 GB
-        self.assertEqual(self.choose("auto", self.lat(14, 24), self.cond(1926), self.cond(800), "int4", 32 * self.GB), "vram")
+    def test_384x224_two_slots_32gb_auto_48gb_vram(self):
+        # ~11.6k + ~10.2k rows -> ~8 GB; 32 - 20 - 6 = 6 GB headroom-adjusted budget does not fit, 48 GB does
+        self.assertEqual(self.choose("auto", self.lat(14, 24), self.cond(1926), self.cond(800), "int4", 32 * self.GB), "auto")
+        self.assertEqual(self.choose("auto", self.lat(14, 24), self.cond(1926), self.cond(800), "int4", 48 * self.GB), "vram")
         est = NS["_audio_post_kv_estimate_bytes"](self.lat(14, 24), self.cond(1926), self.cond(800), "int4") / self.GB
         self.assertTrue(7.0 < est < 9.0, est)
 
@@ -507,8 +523,9 @@ class AudioPostKvBackend(unittest.TestCase):
         self.assertEqual(self.choose("auto", self.lat(22, 38), self.cond(), self.cond(), "int4", 32 * self.GB), "auto")
 
     def test_single_slot_counts_once(self):
-        # 608x352 one slot ~8.9 GB fits in 10 GB; two do not
-        self.assertEqual(self.choose("auto", self.lat(22, 38), self.cond(), None, "int4", 32 * self.GB), "vram")
+        # 608x352 one slot ~8.9 GB: no room on 32 GB with 6 GB headroom, fits 48 GB
+        self.assertEqual(self.choose("auto", self.lat(22, 38), self.cond(), None, "int4", 32 * self.GB), "auto")
+        self.assertEqual(self.choose("auto", self.lat(22, 38), self.cond(), None, "int4", 48 * self.GB), "vram")
 
     def test_explicit_override(self):
         for req in ("ram", "vram"):

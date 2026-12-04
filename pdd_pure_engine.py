@@ -460,14 +460,17 @@ def _audio_post_cond_text_rows(cond):
 def _choose_audio_post_kv_backend(requested, v_small_lat, pos_ap, neg_ap, precision, free_vram_bytes,
                                   model_vram_bytes=20 * 1024**3):
     """Pick the H3FrozenVideoCache backend. "vram" / "ram" are returned as asked. "auto" returns "vram" when the packed KV of ALL
-    slots (pos, plus neg when present) + 1 GB activations + 1 GB safety fits in free_vram_bytes - model_vram_bytes, else "auto"
+    slots (pos, plus neg when present) fits in free_vram_bytes - model_vram_bytes - 6 GB headroom, else "auto"
     (the cache's own logic, which spills with its fixed 4 GB margin). free_vram_bytes is the VRAM the pass may occupy
     (device total on the caller), not what is free while pi-H3 is still resident. Video rows = T * (H // 2) * (W // 2) of the
     latent (2x2 patchify; 384x224 -> latent 14x24 -> 7*12 per step)."""
     if requested in ("vram", "ram"):
         return requested
     total = _audio_post_kv_estimate_bytes(v_small_lat, pos_ap, neg_ap, precision)
-    budget = max(0.0, float(free_vram_bytes) - float(model_vram_bytes) - 2.0 * 2**30)
+    # 6 GiB headroom: ComfyUI's dynamic VRAM loader + transient activations need it. With less (2 GiB measured on a 32 GB
+    # 5090), pinning the KV slots evicted 4.8-15.7 GB of the 20 GB DiT, so every step re-streamed weights over PCIe
+    # (audio-post 21.1 s -> 38.2 s at 352p). 48 GB+ (20 + 7.5 + 6 = 33.5) still upgrades "auto" to "vram".
+    budget = max(0.0, float(free_vram_bytes) - float(model_vram_bytes) - 6.0 * 2**30)
     return "vram" if total <= budget else "auto"
 
 
@@ -3394,6 +3397,9 @@ class MasterEngine:
             frames = None
             self._unload_pass1_model(self.pih3_model, "pi-H3 (before audio-post)")
             self._free_gpu()
+            if getattr(v_small, "is_cuda", False):
+                v_small = v_small.cpu()  # tiny, but keep it off the GPU while everything else is evicted
+            self._reclaim_vram_all("before audio-post")
             dev = comfy.model_management.get_torch_device()
             try:
                 total_vram = int(torch.cuda.get_device_properties(dev).total_memory)
@@ -3423,6 +3429,7 @@ class MasterEngine:
             if ap_model is not None:
                 self._unload_pass1_model(ap_model, "audio-post")
             del ap_model
+            self._release_node_scoped_vram()
             self._free_gpu()
         _LOG.info("Clip %d: audio-post sampling %.1f s (%dx%d, %d steps, cfg %g, denoise %g)", clip_index + 1, time.time() - started,
                   ap["width"], ap["height"], ap["steps"], ap["cfg"], ap["denoise"])
@@ -4210,6 +4217,24 @@ class MasterEngine:
         except ImportError:
             return
         comfy.model_prefetch.cleanup_prefetch_queues()
+
+    def _reclaim_vram_all(self, label):
+        """Evict EVERY model ComfyUI still holds (video VAE, DWD, text encoder, ...) and release the node-scoped VRAM (bypass-LoRA
+        adapter weights, CUDA graphs, prefetch queues). pi-H3's own pinned token-MLP base weights are pinned HOST memory (copied
+        to the GPU transiently per forward), so they cost no VRAM here. Never raises: unit tests / CPU-only hosts skip cleanly."""
+        import gc
+        try:
+            mm = comfy.model_management
+            dev = mm.get_torch_device()
+            before = mm.get_free_memory(dev)
+            mm.free_memory(1e30, dev, keep_loaded=[])
+            self._release_node_scoped_vram()
+            gc.collect()
+            mm.soft_empty_cache(force=True)
+            _LOG.info("audio-post: full VRAM reclaim (%s): free %.1f -> %.1f GB", label, before / 1024 ** 3,
+                      mm.get_free_memory(dev) / 1024 ** 3)
+        except Exception as exc:
+            _LOG.warning("audio-post: full VRAM reclaim skipped (%s)", exc)
 
     def _reclaim_vram(self, model_patcher, samples=None, tokens=None):
         import gc
