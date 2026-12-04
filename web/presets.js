@@ -10,6 +10,7 @@ const DMAD = "h3\\minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors";
 // pih3_recipe (the Master node's built-in pi-H3 adapter recipe dropdown): every preset sets it, so picking a preset always resets it.
 const NO_RECIPE = "stock (adapter as shipped)";
 const AUDIO_POST = "1.5 DWD 4-step \u00b7 Audio-Post 384p CFG4 + balanced look (recommended)";
+const AUDIO_POST_FAST = "1.5 DWD 4-step \u00b7 Audio-Post 320p 8-step CFG4 + balanced look (fast)";
 
 const PIH3_REFINE = "pi-H3 refine (DWD, no VAE decode)";
 // sol-attn on both passes, tuned on CHOODI c35 (founder 2026-11-30): tau 1.3 and no dense blocks saved 4.8 s per clip
@@ -211,14 +212,14 @@ export const MASTER_PRESETS = [
     {
         id: "pih3_15_dwd_single_4_720_audiopost",
         label: "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol + Audio-Post 384p CFG4 (recommended)",
-        hint: "One click: the single-pass 720p pi-H3 1.5 DWD 4-step preset (sol-attn tau 1.3) with the built-in 'Audio-Post 384p CFG4 + balanced look' recipe in pih3_recipe: the video comes from the 4-step pass, then the audio is sampled on the undistilled base at CFG 4 against the finished clip shrunk to 384x224 (frozen KV cache) and swapped in, video untouched. Needs ComfyUI-H3-AudioRefine. Pick the base in pih3_base_file (FL2VA pruned int8). A wired pih3_adapter_json socket overrides the recipe.",
+        hint: "One click: the single-pass 720p pi-H3 1.5 DWD 4-step preset (sol-attn tau 1.3) with the built-in 'Audio-Post 384p CFG4 + balanced look' recipe in pih3_recipe: the video comes from the 4-step pass, then the audio is sampled on the undistilled base at CFG 4 against the finished clip shrunk to 384x224 (frozen KV cache) and swapped in, video untouched. Needs ComfyUI-H3-AudioRefine. Pick the base in pih3_base_file (FL2VA pruned int8). Measured ~22 s audio-post, ~105-110 s per 15 s 720p clip. A wired pih3_adapter_json socket overrides the recipe.",
         values: { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.5 DWD", accel_mode: "pi-H3 (FL2VA adapter)", pih3_steps: 4, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine", ...SOL, pih3_recipe: AUDIO_POST },
     },
     {
         id: "pih3_15_dwd_single_4_720_fast_audiopost",
-        label: "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol fast (tau 1.6) + Audio-Post 384p CFG4",
-        hint: "The Audio-Post preset above with sol-attn tau 1.6 (faster video pass, ~82-83 s vs ~88 s per 15 s clip; slight quiet-floor trade-off on long 30 s fight chains). Same built-in 'Audio-Post 384p CFG4 + balanced look' recipe; needs ComfyUI-H3-AudioRefine.",
-        values: { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.5 DWD", accel_mode: "pi-H3 (FL2VA adapter)", pih3_steps: 4, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine", ...SOL, sparse_tau: 1.6, pih3_recipe: AUDIO_POST },
+        label: "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol fast (tau 1.6) + Audio-Post 320p 8-step CFG4 (fastest)",
+        hint: "The Audio-Post preset above with sol-attn tau 1.6 (faster video pass; slight quiet-floor trade-off on long 30 s fight chains) and the lighter built-in 'Audio-Post 320p 8-step CFG4 + balanced look (fast)' recipe: 320x192, 8 steps. Measured ~95 s per 15 s 720p clip, ~13 s audio-post, because both int4 KV slots fit in VRAM on a 32 GB GPU. Needs ComfyUI-H3-AudioRefine.",
+        values: { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.5 DWD", accel_mode: "pi-H3 (FL2VA adapter)", pih3_steps: 4, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine", ...SOL, sparse_tau: 1.6, pih3_recipe: AUDIO_POST_FAST },
     },
     {
         id: "pih3_15_lora_single_4_720",
