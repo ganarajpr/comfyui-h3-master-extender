@@ -1224,6 +1224,9 @@ class MiniMaxH3MasterExtender:
             p1_settings["pdd_nfe"] = "pi-h3"
             p1_settings["turbo_lora"], p1_settings["turbo_lora_strength"] = "none", 1.0
             p1_settings["sampler"], p1_settings["scheduler"] = "euler", "simple"
+            if engine.pih3_audio_first:
+                # Only when on, so existing pi-H3 pass-1 caches keep their fingerprint; the audio-first settings change the audio.
+                p1_settings["audio_first"] = engine.pih3_audio_first
 
         if accel_mode == HANDOFF_ACCEL_MODE:
             # Only in hand-off mode (the Pika parts are already in the base keys): a different Flash file / steps /

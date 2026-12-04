@@ -392,6 +392,77 @@ def _pih3_pack():
 FINAL_LAYER_PARTS = ("adaln_proj", "norm", "video_out")
 
 
+PIH3_AUDIO_FIRST_DEFAULTS = {"width": 128, "height": 64, "steps": 12, "cfg": 4.0, "scheduler": "simple", "negative_prompt": ""}
+
+
+def parse_pih3_audio_first(value):
+    """pih3_adapter_json "audio_first": true (defaults) or an object with any of width / height (int, multiple of 32, 32-512),
+    steps (int, 2-50), cfg (1-12), scheduler (non-empty str), negative_prompt (str). Returns the full settings dict.
+    Audio-first: the audio is sampled FIRST on the undistilled model with real CFG on a tiny (128x64) video latent, then frozen
+    while the pi-H3 4-step pass makes the video; the clean audio latent is carried into the result bit-exact."""
+    if value is True:
+        return dict(PIH3_AUDIO_FIRST_DEFAULTS)
+    if not isinstance(value, dict):
+        raise ValueError("pih3_adapter_json: audio_first must be true, false, null or an object")
+    bad = set(value) - set(PIH3_AUDIO_FIRST_DEFAULTS)
+    if bad:
+        raise ValueError(f"pih3_adapter_json: audio_first unknown keys {sorted(bad)}")
+    af = dict(PIH3_AUDIO_FIRST_DEFAULTS)
+    af.update(value)
+
+    def _int(name, lo, hi, multiple=None):
+        v = af[name]
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(f"pih3_adapter_json: audio_first.{name} must be an integer")
+        if not lo <= v <= hi:
+            raise ValueError(f"pih3_adapter_json: audio_first.{name} must be in [{lo}, {hi}]")
+        if multiple and v % multiple:
+            raise ValueError(f"pih3_adapter_json: audio_first.{name} must be a multiple of {multiple}")
+        return v
+    out = {"width": _int("width", 32, 512, 32), "height": _int("height", 32, 512, 32), "steps": _int("steps", 2, 50)}
+    cfg = af["cfg"]
+    if isinstance(cfg, bool) or not isinstance(cfg, (int, float)) or not 1.0 <= float(cfg) <= 12.0:
+        raise ValueError("pih3_adapter_json: audio_first.cfg must be a number in [1.0, 12.0]")
+    out["cfg"] = float(cfg)
+    if not isinstance(af["scheduler"], str) or not af["scheduler"].strip():
+        raise ValueError("pih3_adapter_json: audio_first.scheduler must be a non-empty string")
+    out["scheduler"] = af["scheduler"].strip()
+    if not isinstance(af["negative_prompt"], str):
+        raise ValueError("pih3_adapter_json: audio_first.negative_prompt must be a string")
+    out["negative_prompt"] = af["negative_prompt"]
+    return out
+
+
+def freeze_audio_in_av_latent(latent_dict, a_clean):
+    """Shallow copy of an AV latent whose audio stream is `a_clean` and whose noise_mask freezes it (audio mask 0, so the
+    sampler never changes it); the video mask is kept when the latent already has one (motion context), else all ones."""
+    v_lat, _a_old = latent_dict["samples"].unbind()
+    a_cast = a_clean.to(device=v_lat.device, dtype=v_lat.dtype)
+    a_mask = torch.zeros((1, 1, a_cast.shape[2], a_cast.shape[3]), dtype=torch.float32)
+    old = latent_dict.get("noise_mask")
+    if old is not None and getattr(old, "is_nested", False):
+        v_mask = old.unbind()[0]
+    else:
+        v_mask = torch.ones((1, 1, v_lat.shape[2], v_lat.shape[3], v_lat.shape[4]), dtype=torch.float32)
+    out = dict(latent_dict)
+    out["samples"] = comfy.nested_tensor.NestedTensor((v_lat, a_cast))
+    out["noise_mask"] = comfy.nested_tensor.NestedTensor((v_mask, a_mask))
+    return out
+
+
+def strip_video_guides_from_conditioning(conditioning):
+    """Keep only the AUDIO continuation guide MiniMaxH3MotionContextRAM.apply attached: the native API stores video blocks and the
+    audio tail in one `minimax_keyframes` list (audio entries carry `audio_latent`), the legacy API puts audio in `minimax_refs`.
+    Used by audio-first, whose draft video latent is 128x64 and cannot take the previous clip's full-size video context."""
+    out = []
+    for cond, opts in conditioning:
+        opts = dict(opts)
+        if "minimax_keyframes" in opts:
+            opts["minimax_keyframes"] = [k for k in opts["minimax_keyframes"] if isinstance(k, dict) and "audio_latent" in k]
+        out.append([cond, opts])
+    return out
+
+
 def parse_pih3_adapter_opts(text):
     """pih3_adapter_json (experiments, founder 2026-12-01). Empty = the adapter as shipped. Keys:
     strength (float, scales the adapter's LoRA tensors only; its full 'set' tensors are applied as they are),
@@ -418,7 +489,7 @@ def parse_pih3_adapter_opts(text):
                     "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
                     "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context", "colour_neurons",
                     "audio_token_mlp", "video_token_mlp", "audio_final_adaln", "dwd_norm_scale", "dwd_rgb_fold",
-                    "text_attn_boost"}
+                    "text_attn_boost", "audio_first"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -672,6 +743,8 @@ def parse_pih3_adapter_opts(text):
         out["text_attn_boost"] = {"blocks": blk_str, "k_scale": k_scale, "v_scale": v_scale, "sigma_min": sigma_min}
     if "raw_context" in o:
         out["raw_context"] = bool(o["raw_context"])
+    if o.get("audio_first") not in (None, False):
+        out["audio_first"] = parse_pih3_audio_first(o["audio_first"])
     return out
 
 
@@ -2751,6 +2824,10 @@ class MasterEngine:
         self.pih3_adapter_opts = parse_pih3_adapter_opts(pih3_adapter_json)
         self.pih3_probe_cfg = self.pih3_adapter_opts.pop("activation_probe", None)
         self.pih3_raw_context = bool(self.pih3_adapter_opts.pop("raw_context", False))
+        # audio_first does not change any adapter weight: keep it out of pih3_adapter_key (the _PIH3_CACHE patch key).
+        _audio_first = self.pih3_adapter_opts.pop("audio_first", None)
+        self.pih3_audio_first = _audio_first if self.pih3_mode else None
+        self.pih3_af_model = None
         self.handover_steps = 0
         self.handover_sigma = None
         self.pih3_probe = None
@@ -3001,6 +3078,79 @@ class MasterEngine:
         self.pih3_refine_raw = patcher
         self.pih3_refine_model = self._finish_model(self._apply_sigma_shift(patcher), pih3=True)
         return self.pih3_refine_model
+
+    # ------------------------------------------------------------------
+    # Audio-first (pih3_adapter_json "audio_first"): audio at real CFG on a tiny video latent, frozen into the pi-H3 4-step pass
+    # ------------------------------------------------------------------
+    def _audio_first_active(self):
+        return bool(self.pih3_mode and getattr(self, "pih3_audio_first", None))
+
+    def _encode_audio_first(self, prompt, frame_count, ref_video_audios=None, ref_audios=None):
+        """Audio-first conditioning at the tiny size, encoded while the text encoder is resident: (pos, neg, latent). No
+        reference pictures (they only matter for the video; at 128x64 they would cost tokens for nothing). neg is None at cfg 1."""
+        af = self.pih3_audio_first
+
+        def encode(text):
+            return MiniMaxH3ReferenceToVideo.execute(
+                clip=self.clip, vae=self.vae, audio_vae=self.audio_vae, prompt=text,
+                width=af["width"], height=af["height"], length=frame_count, ref_image_size="match",
+                ref_images={}, ref_videos=None,
+                ref_video_audios=ref_video_audios or None, ref_audios=ref_audios or None)
+        out_pos = encode(prompt)
+        pos_af = _safe_get_output(out_pos, 0, "positive")
+        latent_af = _safe_get_output(out_pos, 1, "latent")
+        neg_af = None
+        if af["cfg"] > 1.0 + 1e-6:
+            neg_af = _safe_get_output(encode(af["negative_prompt"]), 0, "positive")
+        return pos_af, neg_af, latent_af
+
+    def _initialize_pih3_audio_first_model(self):
+        """The undistilled base (the SAME cached load the pi-H3 patch is cloned from: no second disk load), SigmaShift, dense
+        attention (no sparse attention: the video latent is tiny)."""
+        if self.pih3_af_model is not None:
+            return self.pih3_af_model
+        import comfy.sd
+        import folder_paths
+        base = _PIH3_BASE_CACHE.get(self.pih3_base_file)
+        if base is None:
+            base = comfy.sd.load_diffusion_model(folder_paths.get_full_path_or_raise("diffusion_models", self.pih3_base_file), model_options={})
+            _PIH3_BASE_CACHE.clear()
+            _PIH3_BASE_CACHE[self.pih3_base_file] = base
+        shifted = self._apply_sigma_shift(base.clone())
+        self.pih3_af_model = self._finish_model(shifted, sparse=False)
+        return self.pih3_af_model
+
+    def _audio_first_context(self, conditioning, latent_af, previous_draft, context_length, audio_context_length):
+        """Audio-only continuation for a clip > 0. MiniMaxH3MotionContextRAM.apply insists the previous video latent has the
+        TARGET's spatial size (it raises on 1280x736 vs 128x64), so it gets the previous clip's real audio plus a zero video of the
+        target's size, and the video guides it attaches are stripped again. The audio tail and its end alignment are exactly what
+        the real pass would carry (same context_length / audio_context_length)."""
+        v_prev, a_prev = _streams_from_latent(previous_draft, "previous_draft")
+        v_target, _ = _streams_from_latent(latent_af, "latent")
+        dummy = torch.zeros((v_prev.shape[0], v_prev.shape[1], v_prev.shape[2], v_target.shape[3], v_target.shape[4]),
+                            dtype=v_prev.dtype, device=v_prev.device)
+        ctx = {"samples": comfy.nested_tensor.NestedTensor((dummy, a_prev))}
+        out = self.motion_ram.apply(conditioning, latent_af, ctx, str(context_length), int(audio_context_length))[0]
+        return strip_video_guides_from_conditioning(out)
+
+    def _sample_pih3_audio_first(self, pos_af, neg_af, latent_af, seed, clip_index, previous_draft=None,
+                                 audio_context_length=0, context_length=22):
+        """Sample the audio on the undistilled model at real CFG with a tiny video latent; returns the clean audio latent."""
+        af = self.pih3_audio_first
+        model = self._initialize_pih3_audio_first_model()
+        if clip_index > 0 and previous_draft is not None:
+            # Same audio carry the real pass applies (audio_context_length 0 = the whole motion-context span).
+            pos_af = self._audio_first_context(pos_af, latent_af, previous_draft, context_length, audio_context_length)
+            if neg_af is not None:
+                neg_af = self._audio_first_context(neg_af, latent_af, previous_draft, context_length, audio_context_length)
+            _LOG.info("Clip %d: audio-first carries the previous clip's audio tail (video guides stripped)", clip_index + 1)
+        sigmas = self._basic_sigmas(model, af["steps"], 1.0, scheduler=af["scheduler"])
+        started = time.time()
+        sampled = self._sample_euler(model, pos_af, latent_af, sigmas, seed, sampler_name="euler", cfg=af["cfg"], negative=neg_af)
+        a_clean = _streams_from_latent(sampled, "samples")[1]
+        _LOG.info("Clip %d: audio-first sampling %.1f s (%dx%d, %d steps, cfg %g)", clip_index + 1, time.time() - started,
+                  af["width"], af["height"], af["steps"], af["cfg"])
+        return a_clean
 
     def _collect_dwd_pixels(self, latent, clip_index):
         """Move the DWD pixels of the pass-2 run that returned `latent` out of lakonlab's stash (found by the fingerprint of its
@@ -4267,11 +4417,16 @@ class MasterEngine:
                 ref_video_audios=ref_video_audios or None,
                 ref_audios=ref_audios or None,
             )
-        return {
+        result = {
             "out_p1": _move_nested_to_cpu(out_p1),
             "out_p2": _move_nested_to_cpu(out_p2),
             "neg_p1": _move_nested_to_cpu(neg_p1),
         }
+        if self._audio_first_active():
+            pos_af, neg_af, latent_af = self._encode_audio_first(prompt, frame_count, ref_video_audios, ref_audios)
+            result.update(pos_af=_move_nested_to_cpu(pos_af), neg_af=_move_nested_to_cpu(neg_af),
+                          latent_af=_move_nested_to_cpu(latent_af))
+        return result
 
     def render_clip(
         self,
@@ -4364,6 +4519,7 @@ class MasterEngine:
         out_p1 = out_p2 = None
         pos_p1 = latent_p1 = None
         neg_p1 = None
+        pos_af = neg_af = latent_af = None
         trim_p1 = 0
         used_preencoded = False
         if cached:
@@ -4372,6 +4528,7 @@ class MasterEngine:
             out_p1 = preencoded.get("out_p1")
             out_p2 = preencoded.get("out_p2")
             neg_p1 = preencoded.get("neg_p1")
+            pos_af, neg_af, latent_af = preencoded.get("pos_af"), preencoded.get("neg_af"), preencoded.get("latent_af")
             used_preencoded = out_p1 is not None
             if used_preencoded:
                 _LOG.info("Clip %d: reusing pre-encoded text/reference conditioning (skipping text encoder reload)", clip_index + 1)
@@ -4437,6 +4594,15 @@ class MasterEngine:
             del out_neg
             _LOG.info("Clip %d: CFG %g with %s negative prompt (same references, %dx%d)", clip_index + 1, self.pass1_cfg,
                       "a" if self.negative_prompt.strip() else "an empty", w1, h1)
+
+        # Audio-first conditioning, encoded now while the text encoder is resident (preencoded clips already carry it).
+        if not cached and self._audio_first_active() and latent_af is None:
+            pos_af, neg_af, latent_af = self._encode_audio_first(prompt, frame_count, ref_video_audios, ref_audios)
+            _LOG.info("Clip %d: audio-first conditioning encoded at %dx%d (cfg %g)", clip_index + 1,
+                      self.pih3_audio_first["width"], self.pih3_audio_first["height"], self.pih3_audio_first["cfg"])
+        if not cached and self._audio_first_active() and pass2_enabled and not getattr(self, "pass2_audio_from_p1", False):
+            _LOG.warning("Clip %d: audio-first with a pass 2 keeps its audio bit-exact only through pass 1; the refine pass resamples "
+                         "audio unless pass2_audio = pass 1", clip_index + 1)
 
         # If extending (clip_index > 0) and previous latent available: attach motion context
         self.last_trim_frames = 0
@@ -4515,7 +4681,9 @@ class MasterEngine:
             if self.flash_mode:
                 model = self.initialize_flash_model()
                 sigmas_p1 = self.pass1_sigmas
-            elif self.pih3_mode:
+            elif self.pih3_mode and not (self._audio_first_active() and latent_af is not None):
+                # With audio-first the pi-H3 model loads once, AFTER the audio pass (model / sigmas_p1 from initialize_model()
+                # above stay defined until then).
                 model = self.initialize_pih3_model(keep_head=not pass2_enabled)
                 sigmas_p1 = self.pass1_sigmas
             # Sample Pass 1 with the pass-1 sigmas
@@ -4534,6 +4702,19 @@ class MasterEngine:
                           [round(float(x), 4) for x in sigmas_p1])
             if self.handover_steps > 0 and pass2_enabled:
                 sigmas_p1 = self._handover_sigmas(model, clip_index)
+            a_clean = None
+            if self._audio_first_active() and latent_af is not None:
+                af = self.pih3_audio_first
+                if progress_cb:
+                    progress_cb("audio_first", f"Clip {clip_index + 1} - Audio-first CFG{af['cfg']:g} ({af['width']}x{af['height']}, {af['steps']} steps)...", 0.15)
+                a_clean = self._sample_pih3_audio_first(pos_af, neg_af, latent_af, seed, clip_index, previous_draft=previous_draft,
+                                                        audio_context_length=audio_context_length, context_length=int(context_length))
+                latent_p1 = freeze_audio_in_av_latent(latent_p1, a_clean)
+                self._unload_pass1_model(self.pih3_af_model, "audio-first")
+                if getattr(self, "audio_refine_steps", 0) > 0:
+                    _LOG.warning("Clip %d: audio-first and audio_refine_steps are both on; the refine re-samples the audio again", clip_index + 1)
+                model = self.initialize_pih3_model(keep_head=not pass2_enabled)
+                sigmas_p1 = self.pass1_sigmas
             with self._time_gate_scope(model, clip_index, trim_p1), self._pih3_probe_scope(model):
                 if self.handoff_mode:
                     sampled_p1 = self._sample_handoff(model, sigmas_p1, pos_p1, latent_p1, seed)
@@ -4554,6 +4735,13 @@ class MasterEngine:
                         cfg=self.pass1_cfg if self.cfg_mode else 1.0,
                         negative=neg_p1,
                     )
+            if a_clean is not None:
+                # Only the audio is swapped, bit-exact. The video tensor is carried verbatim, so the DWD pixels (keyed by its
+                # fingerprint, collected later) stay valid.
+                video_after = _streams_from_latent(sampled_p1, "samples")[0]
+                sampled_p1 = dict(sampled_p1)
+                sampled_p1.pop("noise_mask", None)
+                sampled_p1["samples"] = comfy.nested_tensor.NestedTensor((video_after, a_clean.to(video_after.device)))
             if (self.flash_mode or self.handoff_mode) and pass2_enabled:
                 self._unload_flash()
             elif self.pih3_mode and pass2_enabled:
