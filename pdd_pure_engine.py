@@ -1417,6 +1417,7 @@ def edit_pih3_modality(patched, modality, blocks, parts, mix, gain, chroma=None)
             sel.add(int(part))
     dm = patched.model.diffusion_model; n = 0
     hidden = comfy.utils.get_attr(dm, "final_layer.audio_out.weight").shape[1]
+    chans = set(chroma_channels(patched, chroma)) if chroma else None
     for key, plist in patched.patches.items():
         m = re.match(r"diffusion_model\.blocks\.(\d+)\.adaln_proj\.linear\.(weight|bias)$", key) if isinstance(key, str) else None
         if not m or int(m.group(1)) not in sel:

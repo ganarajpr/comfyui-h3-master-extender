@@ -111,6 +111,9 @@ class AudioTokenGateParseTests(unittest.TestCase):
         e = SRC.index("\ndef ", s + 5)
         body = SRC[s:e]
         self.assertNotIn("chroma_channels", body)
+        s2 = SRC.index("def edit_pih3_modality")
+        e2 = SRC.index("\ndef ", s2 + 5)
+        self.assertIn("chans = set(chroma_channels(patched, chroma)) if chroma else None", SRC[s2:e2])
 
     def test_pih3_recipes_parse_cleanly(self):
         import importlib.util
