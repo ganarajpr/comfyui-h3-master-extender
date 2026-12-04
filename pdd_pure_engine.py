@@ -435,14 +435,53 @@ def parse_pih3_audio_first(value):
 
 
 PIH3_AUDIO_POST_DEFAULTS = {"width": 384, "height": 224, "steps": 12, "cfg": 4.0, "denoise": 1.0, "scheduler": "simple",
-                            "negative_prompt": "", "cache_precision": "int4"}
+                            "negative_prompt": "", "cache_precision": "int4", "cache_backend": "auto"}
 PIH3_AUDIO_POST_PRECISIONS = ("int4", "fp8", "bf16")
+PIH3_AUDIO_POST_BACKENDS = ("auto", "vram", "ram")
+_AP_KV_D = 7168          # K / V width per block
+_AP_KV_BLOCKS = 50
+_AP_KV_AUDIO_ROWS = 400  # audio tokens packed next to the video rows (~400 at 362 frames)
+_AP_KV_TEXT_ROWS_FALLBACK = 2048
+
+
+def _audio_post_kv_bytes_per_row(precision):
+    """Packed KV bytes per cached row: blocks x (K,V) x width x bytes/elem. int4 group-128 = d/2 + (d/128)*2 bytes per d elems."""
+    per_elem = {"int4": 0.5 + 2.0 / 128, "fp8": 1.0 + 4.0 / _AP_KV_D, "bf16": 2.0}[precision]
+    return _AP_KV_BLOCKS * 2 * _AP_KV_D * per_elem
+
+
+def _audio_post_cond_text_rows(cond):
+    try:
+        return int(cond[0][0].shape[1])
+    except Exception:
+        return _AP_KV_TEXT_ROWS_FALLBACK
+
+
+def _choose_audio_post_kv_backend(requested, v_small_lat, pos_ap, neg_ap, precision, free_vram_bytes,
+                                  model_vram_bytes=20 * 1024**3):
+    """Pick the H3FrozenVideoCache backend. "vram" / "ram" are returned as asked. "auto" returns "vram" when the packed KV of ALL
+    slots (pos, plus neg when present) + 1 GB activations + 1 GB safety fits in free_vram_bytes - model_vram_bytes, else "auto"
+    (the cache's own logic, which spills with its fixed 4 GB margin). free_vram_bytes is the VRAM the pass may occupy
+    (device total on the caller), not what is free while pi-H3 is still resident. Video rows = T * (H // 2) * (W // 2) of the
+    latent (2x2 patchify; 384x224 -> latent 14x24 -> 7*12 per step)."""
+    if requested in ("vram", "ram"):
+        return requested
+    total = _audio_post_kv_estimate_bytes(v_small_lat, pos_ap, neg_ap, precision)
+    budget = max(0.0, float(free_vram_bytes) - float(model_vram_bytes) - 2.0 * 2**30)
+    return "vram" if total <= budget else "auto"
+
+
+def _audio_post_kv_estimate_bytes(v_small_lat, pos_ap, neg_ap, precision):
+    # H3 patchify_video(patch_size=(1, 2, 2)): latent [B, C, T, H, W] -> T * (H // 2) * (W // 2) video rows
+    video_rows = int(v_small_lat.shape[2]) * max(1, int(v_small_lat.shape[3]) // 2) * max(1, int(v_small_lat.shape[4]) // 2)
+    return sum((video_rows + _AP_KV_AUDIO_ROWS + _audio_post_cond_text_rows(c)) * _audio_post_kv_bytes_per_row(precision)
+               for c in (pos_ap, neg_ap) if c is not None)
 
 
 def parse_pih3_audio_post(value):
     """pih3_adapter_json "audio_post": true (defaults) or an object with any of width / height (int, multiple of 32, 32-640),
     steps (int, 2-50), cfg (1-12), denoise ((0, 1]), scheduler (non-empty str), negative_prompt (str), cache_precision
-    (int4 / fp8 / bf16). Returns the full settings dict. Audio-post: the pi-H3 4-step pass makes the video; its finished frames
+    (int4 / fp8 / bf16), cache_backend (auto / vram / ram). Returns the full settings dict. Audio-post: the pi-H3 4-step pass makes the video; its finished frames
     are shrunk and re-encoded, and the audio is then sampled on the undistilled base at real CFG against the frozen small video
     (H3FrozenVideoCache + H3AudioRefineSampler). The video is carried bit-exact, only the audio stream is replaced."""
     if value is True:
@@ -465,6 +504,8 @@ def parse_pih3_audio_post(value):
             raise ValueError(f"pih3_adapter_json: audio_post.{name} must be a multiple of {multiple}")
         return v
     out = {"width": _int("width", 32, 640, 32), "height": _int("height", 32, 640, 32), "steps": _int("steps", 2, 50)}
+    if ap["cache_backend"] not in PIH3_AUDIO_POST_BACKENDS:
+        raise ValueError(f"pih3_adapter_json: audio_post.cache_backend must be one of {list(PIH3_AUDIO_POST_BACKENDS)}")
     cfg = ap["cfg"]
     if isinstance(cfg, bool) or not isinstance(cfg, (int, float)) or not 1.0 <= float(cfg) <= 12.0:
         raise ValueError("pih3_adapter_json: audio_post.cfg must be a number in [1.0, 12.0]")
@@ -482,6 +523,7 @@ def parse_pih3_audio_post(value):
     if ap["cache_precision"] not in PIH3_AUDIO_POST_PRECISIONS:
         raise ValueError(f"pih3_adapter_json: audio_post.cache_precision must be one of {list(PIH3_AUDIO_POST_PRECISIONS)}")
     out["cache_precision"] = ap["cache_precision"]
+    out["cache_backend"] = ap["cache_backend"]
     return out
 
 
@@ -3310,7 +3352,7 @@ class MasterEngine:
             raise ValueError(f"audio-post: the small video encodes to {int(enc.shape[2])} latent steps, the clip has {int(video_p1.shape[2])}")
         return enc
 
-    def _initialize_pih3_audio_post_model(self, ap):
+    def _initialize_pih3_audio_post_model(self, ap, backend="auto"):
         """Undistilled base from the shared _PIH3_BASE_CACHE (no second disk load), SigmaShift, dense attention, then the frozen
         video cache. A fresh model per clip: the cache belongs to one pass."""
         cache_cls = nodes.NODE_CLASS_MAPPINGS.get("H3FrozenVideoCache")
@@ -3324,7 +3366,7 @@ class MasterEngine:
             _PIH3_BASE_CACHE.clear()
             _PIH3_BASE_CACHE[self.pih3_base_file] = base
         model = self._finish_model(self._apply_sigma_shift(base.clone()), sparse=False)
-        kwargs = dict(enabled=True, cache_contents="kv", backend="auto", precision=ap["cache_precision"], refresh_interval=0,
+        kwargs = dict(enabled=True, cache_contents="kv", backend=backend, precision=ap["cache_precision"], refresh_interval=0,
                       verbose=False, allow_disk=False, free_after_pass=True, vram_margin_gb=0.5)
         patch = cache_cls().patch
         params = inspect.signature(patch).parameters
@@ -3352,7 +3394,18 @@ class MasterEngine:
             frames = None
             self._unload_pass1_model(self.pih3_model, "pi-H3 (before audio-post)")
             self._free_gpu()
-            ap_model = self._initialize_pih3_audio_post_model(ap)
+            dev = comfy.model_management.get_torch_device()
+            try:
+                total_vram = int(torch.cuda.get_device_properties(dev).total_memory)
+            except Exception:
+                total_vram = 0
+            model_bytes = 20 * 1024**3
+            backend = _choose_audio_post_kv_backend(ap.get("cache_backend", "auto"), v_small, pos_ap, neg_ap, ap["cache_precision"],
+                                                    total_vram, model_bytes)
+            _LOG.info("Clip %d: audio-post KV cache backend=%s (est %.1f GB for %d slot(s), model %.1f GB / GPU %.1f GB)",
+                      clip_index + 1, backend, _audio_post_kv_estimate_bytes(v_small, pos_ap, neg_ap, ap["cache_precision"]) / 2**30,
+                      1 if neg_ap is None else 2, model_bytes / 2**30, total_vram / 2**30)
+            ap_model = self._initialize_pih3_audio_post_model(ap, backend)
             v_small = v_small.to(device=video_p1.device, dtype=video_p1.dtype)
             a_init = torch.zeros_like(a_p1) if ap["denoise"] >= 1.0 - 1e-6 else a_p1
             av_small = {"samples": comfy.nested_tensor.NestedTensor((v_small, a_init.to(device=v_small.device, dtype=v_small.dtype)))}
