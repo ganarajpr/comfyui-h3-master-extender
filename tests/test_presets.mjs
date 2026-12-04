@@ -1,22 +1,41 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { MASTER_PRESETS, matchPreset } from "../web/presets.js";
+import { MASTER_PRESETS, matchPreset, presetSelectEntries, CUSTOM_PRESET_ID } from "../web/presets.js";
 import { pih3RecipeValue, PIH3_RECIPE_DEFAULT } from "../web/widget_migration.js";
 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 assert.equal(new Set(MASTER_PRESETS.map(p => p.id)).size, MASTER_PRESETS.length, "unique ids");
-assert.deepEqual(MASTER_PRESETS.map(p => p.id), ["standard", "pika_single_720", "standard_sol", "pika_pih3_refine_2", "pika_pih3_refine_4", "pika720_pih3_refine_4_same", "pika2_pih3_2_handover_720", "pih3_full_2", "pih3_full_4", "pih3_single_2_720", "pih3_single_4_720", "pih3_15_dwd_single_4_720", "pih3_15_dwd_single_4_720_fast", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost", "pih3_15_lora_single_4_720", "pih3_15_lora_single_2_720"]);
-assert.equal(MASTER_PRESETS[0].label, "Standard \u00b7 Pika + DMAD", "Standard stays first");
-assert.deepEqual(MASTER_PRESETS.map(p => p.label).slice(1), ["Pika \u00b7 single pass 720p", "Standard \u00b7 Pika + DMAD + Sol", "Pika + pi-H3 refine 2-step + Sol", "Pika + pi-H3 refine 4-step + Sol",
-    "Pika 720p + pi-H3 refine 4-step \u00b7 no upscale + Sol", "Pika 2 + pi-H3 2 \u00b7 handover 720p + Sol",
-    "pi-H3 2-step \u00b7 both passes + Sol", "pi-H3 4-step \u00b7 both passes + Sol",
-    "pi-H3 2-step \u00b7 single pass 720p + Sol", "pi-H3 4-step \u00b7 single pass 720p + Sol",
-    "pi-H3 1.5 DWD 4-step \u00b7 single pass 720p + Sol",
-    "pi-H3 1.5 DWD 4-step \u00b7 single pass 720p + Sol fast (tau 1.6)",
-    "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol + Audio-Post 384p CFG4 (recommended)",
-    "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol fast (tau 1.6) + Audio-Post 320p 8-step CFG4 (fastest)",
-    "pi-H3 1.5 4-step LoRA (Kijai) \u00b7 single pass 720p + Sol", "pi-H3 1.5 2-step LoRA (Kijai) \u00b7 single pass 720p + Sol"]);
+const PRIMARY = ["pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost", "pih3_15_dwd_single_4_720", "pih3_15_dwd_single_4_720_fast", "pika_single_720", "standard_sol"];
+const OTHER = ["standard", "pih3_15_lora_single_4_720", "pih3_15_lora_single_2_720", "pika_pih3_refine_4", "pika_pih3_refine_2", "pika720_pih3_refine_4_same", "pika2_pih3_2_handover_720", "pih3_single_4_720", "pih3_single_2_720", "pih3_full_4", "pih3_full_2"];
+assert.deepEqual(MASTER_PRESETS.map(p => p.id), [...PRIMARY, ...OTHER], "exact dropdown order");
+assert.deepEqual(MASTER_PRESETS.filter(p => p.group === "primary").map(p => p.id), PRIMARY);
+assert.deepEqual(MASTER_PRESETS.filter(p => p.group === "other").map(p => p.id), OTHER);
+assert(MASTER_PRESETS.every(p => p.group === "primary" || p.group === "other"), "every preset has a group");
+const LABEL = Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label]));
+assert.equal(LABEL.pih3_15_dwd_single_4_720_audiopost, "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol + Audio-Post 384p CFG4 (recommended)");
+assert.equal(LABEL.pih3_15_dwd_single_4_720_fast_audiopost, "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol fast (tau 1.6) + Audio-Post 320p 8-step CFG4 (fastest)");
+assert.equal(LABEL.pih3_15_dwd_single_4_720, "pi-H3 1.5 DWD 4-step \u00b7 single pass 720p + Sol");
+assert.equal(LABEL.pih3_15_dwd_single_4_720_fast, "pi-H3 1.5 DWD 4-step \u00b7 single pass 720p + Sol fast (tau 1.6)");
+assert.equal(LABEL.pika_single_720, "Pika \u00b7 single pass 720p");
+assert.equal(LABEL.standard_sol, "Standard \u00b7 Pika + DMAD + Sol");
+assert.equal(LABEL.standard, "Standard \u00b7 Pika + DMAD");
+
+// every preset still uniquely matches itself after the reorder (matchPreset returns the first hit, so order must not matter)
+for (const p of MASTER_PRESETS) {
+    const hits = MASTER_PRESETS.filter(q => matchPreset((n) => p.values[n], [q]));
+    assert.deepEqual(hits.map(q => q.id), [p.id], `${p.id} matches only itself`);
+    assert.equal(matchPreset((n) => p.values[n])?.id, p.id, `${p.id} matches itself`);
+}
+
+// dropdown entries: separator strictly between primary and other
+for (const matched of [MASTER_PRESETS[0], null]) {
+    const e = presetSelectEntries(matched);
+    const ids = e.map(x => (x.separator ? "--sep--" : x.id));
+    assert.deepEqual(ids, [...(matched ? [] : [CUSTOM_PRESET_ID]), ...PRIMARY, "--sep--", ...OTHER]);
+    assert.equal(e.filter(x => x.separator).length, 1, "exactly one separator");
+}
+assert.deepEqual(presetSelectEntries(null, [{ id: "a", group: "primary" }]).map(x => x.id), ["custom", "a"], "no separator without other presets");
 
 // every preset value is valid for the live node
 for (const p of MASTER_PRESETS) {
