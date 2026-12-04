@@ -6,7 +6,7 @@ import { pih3RecipeValue, PIH3_RECIPE_DEFAULT } from "../web/widget_migration.js
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 assert.equal(new Set(MASTER_PRESETS.map(p => p.id)).size, MASTER_PRESETS.length, "unique ids");
-const PRIMARY = ["pih3_15_dwd_single_4_720_audiopost", "standard_sol", "pih3_15_dwd_single_4_720_fast_audiopost", "pih3_15_dwd_single_4_720", "pih3_15_dwd_single_4_720_fast"];
+const PRIMARY = ["pih3_15_dwd_single_4_720_audiopost", "standard_sol", "pika_single_4_720", "pih3_15_dwd_single_4_720_fast_audiopost", "pih3_15_dwd_single_4_720", "pih3_15_dwd_single_4_720_fast"];
 const OTHER = ["standard", "pika_single_720", "pih3_15_lora_single_4_720", "pih3_15_lora_single_2_720"];
 const DELETED = ["pih3_full_2", "pih3_full_4", "pih3_single_2_720", "pih3_single_4_720", "pika_pih3_refine_2", "pika_pih3_refine_4", "pika720_pih3_refine_4_same", "pika2_pih3_2_handover_720"];
 for (const id of DELETED) assert(!MASTER_PRESETS.some(p => p.id === id), `${id} was removed`);
@@ -18,6 +18,7 @@ const LABEL = Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label]));
 const EXPECTED_LABEL = {
     pih3_15_dwd_single_4_720_audiopost: "pi-H3 1.5 \u00b7 Best Audio (384p 12-step CFG4) \u00b7 ~110 s",
     standard_sol: "Standard \u00b7 Pika + DMAD + Sol \u00b7 ~84 s",
+    pika_single_4_720: "Pika \u00b7 Single-Pass 720p (4-step, tau 1.6) \u00b7 ~95 s",
     pih3_15_dwd_single_4_720_fast_audiopost: "pi-H3 1.5 \u00b7 Fast Audio (320p 8-step CFG4) \u00b7 ~95 s",
     pih3_15_dwd_single_4_720: "pi-H3 1.5 \u00b7 Stock Audio (no audio-post) \u00b7 ~88 s",
     pih3_15_dwd_single_4_720_fast: "pi-H3 1.5 \u00b7 Stock Audio Fast (tau 1.6, no audio-post) \u00b7 ~81 s",
