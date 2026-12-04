@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { MASTER_PRESETS, matchPreset } from "../web/presets.js";
+import { pih3RecipeValue, PIH3_RECIPE_DEFAULT } from "../web/widget_migration.js";
 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 assert.equal(new Set(MASTER_PRESETS.map(p => p.id)).size, MASTER_PRESETS.length, "unique ids");
-assert.deepEqual(MASTER_PRESETS.map(p => p.id), ["standard", "pika_single_720", "standard_sol", "pika_pih3_refine_2", "pika_pih3_refine_4", "pika720_pih3_refine_4_same", "pika2_pih3_2_handover_720", "pih3_full_2", "pih3_full_4", "pih3_single_2_720", "pih3_single_4_720", "pih3_15_dwd_single_4_720", "pih3_15_dwd_single_4_720_fast", "pih3_15_lora_single_4_720", "pih3_15_lora_single_2_720"]);
+assert.deepEqual(MASTER_PRESETS.map(p => p.id), ["standard", "pika_single_720", "standard_sol", "pika_pih3_refine_2", "pika_pih3_refine_4", "pika720_pih3_refine_4_same", "pika2_pih3_2_handover_720", "pih3_full_2", "pih3_full_4", "pih3_single_2_720", "pih3_single_4_720", "pih3_15_dwd_single_4_720", "pih3_15_dwd_single_4_720_fast", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost", "pih3_15_lora_single_4_720", "pih3_15_lora_single_2_720"]);
 assert.equal(MASTER_PRESETS[0].label, "Standard \u00b7 Pika + DMAD", "Standard stays first");
 assert.deepEqual(MASTER_PRESETS.map(p => p.label).slice(1), ["Pika \u00b7 single pass 720p", "Standard \u00b7 Pika + DMAD + Sol", "Pika + pi-H3 refine 2-step + Sol", "Pika + pi-H3 refine 4-step + Sol",
     "Pika 720p + pi-H3 refine 4-step \u00b7 no upscale + Sol", "Pika 2 + pi-H3 2 \u00b7 handover 720p + Sol",
@@ -13,6 +14,8 @@ assert.deepEqual(MASTER_PRESETS.map(p => p.label).slice(1), ["Pika \u00b7 single
     "pi-H3 2-step \u00b7 single pass 720p + Sol", "pi-H3 4-step \u00b7 single pass 720p + Sol",
     "pi-H3 1.5 DWD 4-step \u00b7 single pass 720p + Sol",
     "pi-H3 1.5 DWD 4-step \u00b7 single pass 720p + Sol fast (tau 1.6)",
+    "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol + Audio-Post 384p CFG4 (recommended)",
+    "pi-H3 1.5 DWD 4-step \u00b7 720p + Sol fast (tau 1.6) + Audio-Post 384p CFG4",
     "pi-H3 1.5 4-step LoRA (Kijai) \u00b7 single pass 720p + Sol", "pi-H3 1.5 2-step LoRA (Kijai) \u00b7 single pass 720p + Sol"]);
 
 // every preset value is valid for the live node
@@ -88,3 +91,22 @@ assert(/try \{ presetsMod = await import\("\.\/presets\.js"\)/.test(js), "guarde
 assert(!/from "\.\/presets\.js"/.test(js), "no static import of presets.js");
 
 console.log("presets ok");
+
+// pih3_recipe: every preset sets it (so a preset switch never leaves an Audio-Post recipe sticky); only the Audio-Post ones pick one
+const STOCK = "stock (adapter as shipped)";
+const AUDIO_POST = "1.5 DWD 4-step \u00b7 Audio-Post 384p CFG4 + balanced look (recommended)";
+for (const p of MASTER_PRESETS) {
+    const audio = p.id.endsWith("_audiopost");
+    assert.equal(p.values.pih3_recipe, audio ? AUDIO_POST : STOCK, `${p.id}: pih3_recipe`);
+}
+const ap = MASTER_PRESETS.find(p => p.id === "pih3_15_dwd_single_4_720_audiopost");
+const apFast = MASTER_PRESETS.find(p => p.id === "pih3_15_dwd_single_4_720_fast_audiopost");
+const single = MASTER_PRESETS.find(p => p.id === "pih3_15_dwd_single_4_720");
+assert.deepEqual({ ...ap.values, pih3_recipe: STOCK }, single.values, "Audio-Post = the single-pass 720p preset + a recipe");
+assert.equal(apFast.values.sparse_tau, 1.6);
+assert.equal(matchPreset((n) => (n === "pih3_recipe" ? STOCK : ap.values[n]))?.id, "pih3_15_dwd_single_4_720", "dropping the recipe falls back to the plain preset");
+assert.equal(pih3RecipeValue("", [AUDIO_POST]), PIH3_RECIPE_DEFAULT);
+assert.equal(pih3RecipeValue(undefined, [AUDIO_POST]), STOCK);
+assert.equal(pih3RecipeValue("gone", [AUDIO_POST]), STOCK);
+assert.equal(pih3RecipeValue(AUDIO_POST, [STOCK, AUDIO_POST]), AUDIO_POST);
+console.log("pih3_recipe presets ok");

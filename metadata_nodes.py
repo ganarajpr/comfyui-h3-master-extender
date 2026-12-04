@@ -20,6 +20,8 @@ from typing import Any
 
 import folder_paths
 
+from .pih3_recipes import resolve_pih3_adapter_json
+
 log = logging.getLogger("MiniMaxH3Master.metadata")
 
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
@@ -217,10 +219,11 @@ def _settings_summary(inputs: dict | None, clips: list[dict]) -> str:
             refit = "curve refit on" if inputs.get("hyperflow_curve_refit", True) else "curve refit off"
             label = "HyperFlow · dual sampling" if "dual sampling" in str(accel) else "HyperFlow 8-step"
             lines.append(f"Engine: {label} {inputs.get('hyperflow_file', '')} x{inputs.get('hyperflow_strength', 1.0)} · {refit} · {inputs.get('hyperflow_lora_mode', 'bypass')} · euler{' · pass 1 stops at step ' + str(inputs.get('pass1_steps')) + ' of 8' if int(inputs.get('pass1_steps', 0) or 0) > 0 and 'dual sampling' not in str(accel) else ''}")
-        af_note = _audio_first_note(inputs.get("pih3_adapter_json"))
+        adapter_json = resolve_pih3_adapter_json(inputs.get("pih3_adapter_json"), inputs.get("pih3_recipe"))
+        af_note = _audio_first_note(adapter_json)
         if af_note and str(accel).startswith("pi-H3"):
             lines.append(af_note)
-        ap_note = _audio_post_note(inputs.get("pih3_adapter_json"))
+        ap_note = _audio_post_note(adapter_json)
         if ap_note and str(accel).startswith("pi-H3"):
             lines.append(ap_note)
         if str(inputs.get("pass2_engine") or "").startswith("pi-H3 refine"):

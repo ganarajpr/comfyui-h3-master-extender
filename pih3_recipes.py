@@ -53,6 +53,14 @@ PIH3_RECIPES = {
 }
 
 
+def resolve_pih3_adapter_json(socket_value, recipe_name):
+    """The pih3_adapter_json the engine runs: a non-empty wired socket wins, else the built-in recipe named in the pih3_recipe
+    dropdown ('' for stock or an unknown / empty name, e.g. a workflow saved before the widget existed)."""
+    if str(socket_value or "").strip():
+        return socket_value
+    return PIH3_RECIPES.get(str(recipe_name or ""), "")
+
+
 class MiniMaxH3PiH3Recipe:
     @classmethod
     def INPUT_TYPES(cls):

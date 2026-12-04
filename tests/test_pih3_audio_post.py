@@ -400,5 +400,66 @@ class Orchestration(unittest.TestCase):
         self.assertIn('self._unload_pass1_model(self.pih3_af_model, "audio-first")\n                self._free_gpu()', rc)
 
 
+class RecipeDropdown(unittest.TestCase):
+    """pih3_recipe: the Master node's built-in recipe dropdown (a wired pih3_adapter_json socket overrides it)."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("pih3_recipes", ROOT / "pih3_recipes.py")
+        cls.mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(cls.mod)
+        cls.AP = "1.5 DWD 4-step · Audio-Post 384p CFG4 + balanced look (recommended)"
+
+    def test_resolution(self):
+        r = self.mod.resolve_pih3_adapter_json
+        self.assertEqual(r("", self.AP), self.mod.PIH3_RECIPES[self.AP])
+        self.assertEqual(r(None, self.AP), self.mod.PIH3_RECIPES[self.AP])
+        self.assertEqual(r("   \n", self.AP), self.mod.PIH3_RECIPES[self.AP])
+        self.assertEqual(r("", "stock (adapter as shipped)"), "")
+        self.assertEqual(r("", ""), ""); self.assertEqual(r("", None), ""); self.assertEqual(r(None, "no such recipe"), "")
+
+    def test_socket_overrides_the_dropdown(self):
+        wired = '{"keep_base_audio_out": true}'
+        self.assertEqual(self.mod.resolve_pih3_adapter_json(wired, self.AP), wired)
+        self.assertNotIn("audio_post", P(self.mod.resolve_pih3_adapter_json(wired, self.AP)))
+
+    def test_every_dropdown_entry_resolves_to_parseable_json(self):
+        for name in self.mod.PIH3_RECIPES:
+            with self.subTest(recipe=name):
+                P(self.mod.resolve_pih3_adapter_json("", name))
+        self.assertEqual(P(self.mod.resolve_pih3_adapter_json("", self.AP))["audio_post"], DEFAULTS)
+
+    def test_widget_sits_right_after_pih3_version_before_the_sockets(self):
+        mn = (ROOT / "master_node.py").read_text()
+        keys = re.findall(r'^                "([a-z0-9_]+)": \(', mn, re.M)
+        i = keys.index("pih3_version")
+        self.assertEqual(keys[i + 1:i + 5], ["pih3_recipe", "time_gate_json", "pih3_adapter_json", "clips_in"])
+        self.assertIn('"default": "stock (adapter as shipped)"', mn[mn.index('"pih3_recipe": ('):][:200])
+        self.assertIn("from .pih3_recipes import PIH3_RECIPES, resolve_pih3_adapter_json", mn)
+        self.assertIn('resolve_pih3_adapter_json(_adapter_socket, kwargs.get("pih3_recipe"))', mn)
+        self.assertIn("pih3_adapter_json=effective_pih3_adapter_json,", mn)
+        self.assertNotIn('pih3_adapter_json=kwargs.get("pih3_adapter_json")', mn)
+        fix = json.loads((ROOT / "tests/fixtures/master_object_info_inputs.json").read_text())
+        self.assertEqual(fix["pih3_recipe"]["options"], list(self.mod.PIH3_RECIPES))
+
+    def test_metadata_resolves_recipe_or_socket(self):
+        src = (ROOT / "metadata_nodes.py").read_text()
+        ns = {"json": json, "Any": object}
+        for fn in ("_audio_first_note", "_audio_post_note"):
+            s = src.index(f"def {fn}"); e = src.index("\ndef ", s + 5); exec(src[s:e], ns)
+        r = self.mod.resolve_pih3_adapter_json
+        inputs = {"pih3_recipe": self.AP}  # the dropdown, no socket
+        note = ns["_audio_post_note"](r(inputs.get("pih3_adapter_json"), inputs.get("pih3_recipe")))
+        self.assertIn("Audio-post", note); self.assertIn("384x224", note)
+        self.assertEqual(ns["_audio_first_note"](r(None, self.AP)), "")
+        first = "1.5 DWD 4-step · Audio-First CFG4 + balanced look (recommended)"
+        self.assertIn("Audio-first", ns["_audio_first_note"](r("", first)))
+        wired = {"pih3_adapter_json": '{"audio_first": true}', "pih3_recipe": self.AP}  # the socket wins
+        j = r(wired["pih3_adapter_json"], wired["pih3_recipe"])
+        self.assertIn("Audio-first", ns["_audio_first_note"](j)); self.assertEqual(ns["_audio_post_note"](j), "")
+        self.assertEqual(ns["_audio_post_note"](r(None, "stock (adapter as shipped)")), "")
+        self.assertIn("resolve_pih3_adapter_json(inputs.get(\"pih3_adapter_json\"), inputs.get(\"pih3_recipe\"))", src)
+        self.assertIn("from .pih3_recipes import resolve_pih3_adapter_json", src)
+
+
 if __name__ == "__main__":
     unittest.main()
