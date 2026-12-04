@@ -417,7 +417,8 @@ def parse_pih3_adapter_opts(text):
                     "final_layer_mix_parts", "pre_loras", "block_strength",
                     "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
                     "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context", "colour_neurons",
-                    "audio_token_mlp", "video_token_mlp", "audio_final_adaln", "dwd_norm_scale", "dwd_rgb_fold"}
+                    "audio_token_mlp", "video_token_mlp", "audio_final_adaln", "dwd_norm_scale", "dwd_rgb_fold",
+                    "text_attn_boost"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -643,6 +644,32 @@ def parse_pih3_adapter_opts(text):
         if not 0.0 <= sat <= 2.0:
             raise ValueError("pih3_adapter_json: dwd_rgb_fold.sat must be in [0.0, 2.0]")
         out["dwd_rgb_fold"] = {"contrast": contrast, "lift": lift, "sat": sat}
+    if o.get("text_attn_boost") is not None:
+        tab = dict(o["text_attn_boost"])
+        bad_tab = set(tab) - {"blocks", "k_scale", "v_scale", "sigma_min"}
+        if bad_tab:
+            raise ValueError(f"pih3_adapter_json: text_attn_boost unknown keys {sorted(bad_tab)}")
+        blk_str = str(tab.get("blocks", "0-20"))
+        idx = set()
+        for part in blk_str.split(","):
+            part = part.strip()
+            if "-" in part:
+                lo, hi = (int(x) for x in part.split("-"))
+                idx.update(range(lo, hi + 1))
+            elif part:
+                idx.add(int(part))
+        if not idx or min(idx) < 0 or max(idx) > 49:
+            raise ValueError("pih3_adapter_json: text_attn_boost.blocks must name blocks within 0-49")
+        k_scale = float(tab.get("k_scale", 1.15))
+        v_scale = float(tab.get("v_scale", 1.0))
+        sigma_min = float(tab.get("sigma_min", 0.85))
+        if not 0.2 <= k_scale <= 3.0:
+            raise ValueError("pih3_adapter_json: text_attn_boost.k_scale must be in [0.2, 3.0]")
+        if not 0.2 <= v_scale <= 3.0:
+            raise ValueError("pih3_adapter_json: text_attn_boost.v_scale must be in [0.2, 3.0]")
+        if not 0.0 <= sigma_min <= 1.0:
+            raise ValueError("pih3_adapter_json: text_attn_boost.sigma_min must be in [0.0, 1.0]")
+        out["text_attn_boost"] = {"blocks": blk_str, "k_scale": k_scale, "v_scale": v_scale, "sigma_min": sigma_min}
     if "raw_context" in o:
         out["raw_context"] = bool(o["raw_context"])
     return out
@@ -2139,6 +2166,112 @@ def patch_pih3_audio_final_adaln(patched, mix, parts=("shift", "scale"), sigma_m
     return patched
 
 
+def _pih3_text_spans(transformer_options):
+    """Extract contiguous (start, stop) slices for text tokens from minimax_h3_layout (or text_len fallback)."""
+    if not isinstance(transformer_options, dict):
+        return []
+    layout = transformer_options.get("minimax_h3_layout")
+    if layout is not None and hasattr(layout, "segments"):
+        return [(int(a), int(b)) for a, b, kind in layout.segments if kind == "text" and int(b) > int(a)]
+    tl = transformer_options.get("text_len")
+    if tl is not None and int(tl) > 0:
+        return [(0, int(tl))]
+    return []
+
+
+def _pih3_attn_runtime():
+    """Return (AttentionTensorContainer, optimized_attention, model_management, quant_ops) with a clean PyTorch fallback."""
+    try:
+        import comfy.ldm.minimax.model as mm_mod
+        import comfy.model_management as mm_mgmt
+        import comfy.quant_ops as q_ops
+        return mm_mod.AttentionTensorContainer, mm_mod.optimized_attention, mm_mgmt, q_ops
+    except ImportError:
+        import torch.nn.functional as F
+
+        def _identity_wrap(t):
+            return t
+
+        def _eager_attn(q, k, v, heads, preferred_attention=None, mask=None, skip_reshape=True, transformer_options={}):
+            override = transformer_options.get("optimized_attention_override") if isinstance(transformer_options, dict) else None
+            if override is not None:
+                return override(
+                    lambda qq, kk, vv, hh, **kw: F.scaled_dot_product_attention(qq, kk, vv).transpose(1, 2).reshape(qq.shape[0], qq.shape[2], -1),
+                    q, k, v, heads, mask=mask, skip_reshape=skip_reshape, transformer_options=transformer_options,
+                )
+            out = F.scaled_dot_product_attention(q, k, v)
+            return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
+
+        return _identity_wrap, _eager_attn, None, None
+
+
+def patch_pih3_text_attn_boost(patched, blocks, k_scale=1.15, v_scale=1.0, sigma_min=0.85):
+    """text_attn_boost: wrap diffusion_model.blocks.{n}.attn.forward via ModelPatcher.add_object_patch so on early
+    layout steps (sigma >= sigma_min), text token keys (and optionally values) are scaled IN PLACE AFTER k_norm/RoPE.
+    Because scaling happens post-k_norm, video->text attention logits scale directly by k_scale while video->video
+    attention, audio tokens, sol-attn / BlockSparseAttention, and comfy-aimdo malloc graphs stay 100% intact."""
+    dm = patched.model.diffusion_model
+    sel = sorted(_parse_block_set(blocks))
+    n_blocks = len(dm.blocks)
+    ks, vs, smin = float(k_scale), float(v_scale), float(sigma_min)
+    wrap_tc, opt_attn, mm_mgmt, q_ops = _pih3_attn_runtime()
+    n_patched = 0
+
+    for n in sel:
+        if not 0 <= n < n_blocks:
+            continue
+        attn_mod = dm.blocks[n].attn
+
+        def _make_attn_forward(attn):
+            def _boosted_attn_forward(x, rope_freqs=None, transformer_options={}):
+                s = x.shape[0]
+                q, k, v = attn.qkv_proj(x).split(attn.heads * attn.head_dim, dim=-1)
+                v = v.view(s, attn.heads, attn.head_dim)
+                if rope_freqs is not None and mm_mgmt is not None and q_ops is not None:
+                    q = q.view(1, s, attn.heads, attn.head_dim)
+                    k = k.view(1, s, attn.heads, attn.head_dim)
+                    qw = mm_mgmt.cast_to(attn.q_norm.weight, device=x.device)
+                    kw = mm_mgmt.cast_to(attn.k_norm.weight, device=x.device)
+                    rot = rope_freqs.shape[-3] * 2
+                    if mm_mgmt.in_training:
+                        q, k = q_ops.ck.rms_rope_split_half(
+                            q, k, rope_freqs, qw, kw, epsilon=attn.q_norm.eps, rot_dim=rot)
+                    else:
+                        q_ops.ck.rms_rope_split_half_(
+                            q, k, rope_freqs, qw, kw, epsilon=attn.q_norm.eps, rot_dim=rot)
+                    q = q[0]
+                    k = k[0]
+                else:
+                    q = attn.q_norm(q.view(s, attn.heads, attn.head_dim))
+                    k = attn.k_norm(k.view(s, attn.heads, attn.head_dim))
+
+                sig = _pih3_step_sigma(transformer_options)
+                if (sig is None or sig >= smin) and (ks != 1.0 or vs != 1.0):
+                    for a, b in _pih3_text_spans(transformer_options):
+                        if ks != 1.0:
+                            k[a:b].mul_(ks)
+                        if vs != 1.0:
+                            v[a:b].mul_(vs)
+
+                q = wrap_tc(q.transpose(0, 1).unsqueeze(0))
+                k = wrap_tc(k.transpose(0, 1).unsqueeze(0))
+                v = wrap_tc(v.transpose(0, 1).unsqueeze(0))
+                out = opt_attn(
+                    q, k, v, attn.heads,
+                    preferred_attention=getattr(attn, "comfy_attention", None),
+                    mask=None, skip_reshape=True, transformer_options=transformer_options,
+                )
+                return attn.out_proj(out.squeeze(0))
+            return _boosted_attn_forward
+
+        patched.add_object_patch(f"diffusion_model.blocks.{n}.attn.forward", _make_attn_forward(attn_mod))
+        n_patched += 1
+
+    _LOG.info("pi-H3: text_attn_boost blocks=%s k_scale=%.3f v_scale=%.3f sigma_min=%.3f patched %d attn modules",
+              blocks, ks, vs, smin, n_patched)
+    return patched
+
+
 def filter_pih3_adapter_sd(adapter_sd, opts):
     """Drop adapter tensors per parse_pih3_adapter_opts (the dwd_ head is never touched here). Returns the dropped keys."""
     dropped = []
@@ -2283,6 +2416,9 @@ def _apply_pih3_post_opts(patched, opts):
     if opts.get("audio_final_adaln"):
         afa = opts["audio_final_adaln"]
         patch_pih3_audio_final_adaln(patched, afa["mix"], afa.get("parts", ["shift", "scale"]), afa.get("sigma_max", 1.0))
+    if opts.get("text_attn_boost"):
+        tab = opts["text_attn_boost"]
+        patch_pih3_text_attn_boost(patched, tab["blocks"], tab["k_scale"], tab["v_scale"], tab["sigma_min"])
 
 
 def pih3_dwd_module(pack):
