@@ -24,6 +24,7 @@ NS = {
     "_LOG": logging.getLogger("t"),
     "AUDIO_MOD_TAG": 2,
     "BLOCK_MOD_ORDER": ("shift", "scale", "gate", "shift", "scale", "gate"),
+    "_PIH3_LINEAR_FALLBACK_WARNED": False,
 }
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
 for fn in (
@@ -559,10 +560,9 @@ class Pih3SpeedOptTests(unittest.TestCase):
         # Phase mismatch (total_t=108 -> (108 - 7) % 5 != 0): stays at tail_frames
         self.assertEqual(fn(108, 39, 22), 39)
 
-    def test_ff_chunk_high_vram_constants(self):
+    def test_ff_chunk_stays_at_27k_sweet_spot(self):
         import math
-        self.assertIn("FF_TOKENS_PER_CHUNK_HIGH_VRAM = 52000", SRC)
-        self.assertEqual(math.ceil(98440 / 52000), 2)
+        self.assertIn("FF_TOKENS_PER_CHUNK = 27000", SRC)
         self.assertEqual(math.ceil(98440 / 27000), 4)
 
     def test_pending_preencode_indices_skips_cached_prefix(self):

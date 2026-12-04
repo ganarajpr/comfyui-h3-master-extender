@@ -1643,38 +1643,35 @@ def _pih3_is_quantized_tensor(t):
 
 
 def _pih3_mlp_chunk_size(dev):
-    """Adaptive token chunk size for base SwiGLU MLP passes.
-    On 24-32 GB GPUs with ample free VRAM, 32768 tokens cuts 95k-token 720p step-4 passes
-    from 12 kernel launches down to 3 while keeping activation peaks modest; smaller GPUs stay at 8192."""
+    """Token chunk size for base SwiGLU MLP passes.
+    Keeping 8192 tokens (~0.47 GB fc1 activation peak) avoids pushing comfy-aimdo dynamic VRAM
+    into evicting staged 20 GB transformer weights during step 4; override via PIH3_TOKEN_MLP_CHUNK."""
     forced = os.environ.get("PIH3_TOKEN_MLP_CHUNK")
     if forced:
         try:
             return max(512, int(forced))
         except ValueError:
             pass
-    import torch
-    if dev is not None and getattr(dev, "type", None) == "cuda" and torch.cuda.is_available():
-        try:
-            free_b, _ = torch.cuda.mem_get_info(dev)
-            if free_b >= 6 * (1 << 30):
-                return 32768
-            if free_b >= 3 * (1 << 30):
-                return 16384
-        except Exception:
-            pass
     return 8192
+
+
+_PIH3_LINEAR_FALLBACK_WARNED = False
 
 
 def _pih3_linear_safe(x, w, b):
     """Run F.linear(x, w, b), using native GPU QuantizedTensor kernels when available
     (half PCIe transfer + 2x INT8 Tensor Core GEMM + zero fp16 weight alloc), with clean
     dequantize fallback if the layout/device does not support direct linear dispatch."""
+    global _PIH3_LINEAR_FALLBACK_WARNED
     import torch.nn.functional as F
     if _pih3_is_quantized_tensor(w):
         xin = x if x.dtype == w.dtype else x.to(w.dtype)
         try:
             return F.linear(xin, w, b)
-        except Exception:
+        except Exception as exc:
+            if not _PIH3_LINEAR_FALLBACK_WARNED:
+                _PIH3_LINEAR_FALLBACK_WARNED = True
+                _LOG.warning("pi-H3: native quantized F.linear fell back to dequantize (%s)", exc)
             w_fp = w.dequantize()
             if w_fp.dtype != x.dtype:
                 w_fp = w_fp.to(x.dtype)
@@ -1866,6 +1863,7 @@ def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
 
     n_patched = 0
     lowrank_blocks, dense_blocks = [], []
+    dense_quant_bytes, dense_fp16_bytes = 0, 0
     # PIH3_TOKEN_MLP_LOWRANK=0 forces the dense base-weight path everywhere (A/B against the low-rank path).
     allow_lowrank = os.environ.get("PIH3_TOKEN_MLP_LOWRANK", "1") != "0"
     for n in all_blocks:
@@ -1886,6 +1884,11 @@ def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
             base_fc2 = _pih3_pinned_copy(_pih3_base_raw(dm, f"blocks.{n}.mlp.fc2.weight"))
             base_b1 = _pih3_pinned_copy(_pih3_base_raw(dm, f"blocks.{n}.mlp.fc1.bias")) if b1_attr is not None else None
             base_b2 = _pih3_pinned_copy(_pih3_base_raw(dm, f"blocks.{n}.mlp.fc2.bias")) if b2_attr is not None else None
+            for bw in (base_fc1, base_fc2):
+                if _pih3_is_quantized_tensor(bw):
+                    dense_quant_bytes += int(bw._qdata.nbytes)
+                else:
+                    dense_fp16_bytes += int(bw.nbytes)
             dense_blocks.append(n)
 
         specs = []
@@ -1991,8 +1994,9 @@ def patch_pih3_token_mlps(patched, audio_cfg=None, video_cfg=None):
         patched.add_object_patch(f"diffusion_model.blocks.{n}.forward",
                                  _make_forward(blk, base_fc1, base_fc2, base_b1, base_b2, tuple(specs), lowrank))
         n_patched += 1
-    _LOG.info("pi-H3: token_mlp audio=%s video=%s patched %d blocks (low-rank base path: %s; pinned dense base weights: %s)",
-              audio_cfg, video_cfg, n_patched, lowrank_blocks or "none", dense_blocks or "none")
+    _LOG.info("pi-H3: token_mlp audio=%s video=%s patched %d blocks (low-rank base path: %s; pinned dense base weights: %s, quant=%d MB, fp16=%d MB)",
+              audio_cfg, video_cfg, n_patched, lowrank_blocks or "none", dense_blocks or "none",
+              dense_quant_bytes // (1 << 20), dense_fp16_bytes // (1 << 20))
     return patched
 
 
@@ -3541,25 +3545,11 @@ class MasterEngine:
     ACTIVATION_LIVE_TENSORS = 3
     # Feed-forward chunking: one chunk per this many packed tokens, so the fc1
     # peak stays roughly constant (~1.6 GB) whatever the clip length/resolution.
-    # On >=28 GiB GPUs (e.g. RTX 5090 32 GB), 52000 tokens/chunk halves 720p FFN
-    # chunks (4 -> 2, ~3.0 GB fc1 peak) with ample headroom after VRAM reclaim.
+    # Tested 2 chunks (52k tokens/chunk) on RTX 5090 32 GB: +1.5 GB activation peak
+    # pushed comfy-aimdo dynamic VRAM into extra weight paging (+0.8s slower on step 4),
+    # so 27000 (4 chunks at 720p) stays the optimal sweet spot.
     FF_TOKENS_PER_CHUNK = 27000
-    FF_TOKENS_PER_CHUNK_HIGH_VRAM = 52000
-    FF_HIGH_VRAM_BYTES = 28 * (1 << 30)
     FF_CHUNK_THRESHOLD = 16384
-
-    @classmethod
-    def _ff_tokens_per_chunk(cls):
-        if torch.cuda.is_available():
-            try:
-                dev = comfy.model_management.get_torch_device()
-                if getattr(dev, "type", None) == "cuda":
-                    total_b = int(torch.cuda.get_device_properties(dev).total_memory)
-                    if total_b >= cls.FF_HIGH_VRAM_BYTES:
-                        return cls.FF_TOKENS_PER_CHUNK_HIGH_VRAM
-            except Exception:
-                pass
-        return cls.FF_TOKENS_PER_CHUNK
 
     @staticmethod
     def _packed_tokens(samples):
@@ -3594,7 +3584,7 @@ class MasterEngine:
         if forced:
             chunks = int(forced)
         else:
-            chunks = max(2, min(64, math.ceil(tokens / self._ff_tokens_per_chunk())))
+            chunks = max(2, min(64, math.ceil(tokens / self.FF_TOKENS_PER_CHUNK)))
         if chunks <= 1:
             return model
         try:
