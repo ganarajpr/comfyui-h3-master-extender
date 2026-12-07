@@ -54,15 +54,34 @@ PIH3_RECIPES = {
     "1.5 DWD 4-step clean audio + balanced look, faster (opt_v3_crisp)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.4}, "audio_final_adaln": {"mix": 0.35, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
     # Runner-up (opt_v1_clean): pure token-gated trunk without RGB fold (keeps raw FL2VA teacher chroma & 30/30w Egyptian recall).
     "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "audio_final_adaln": {"mix": 0.45, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}}',
-    # ULTRAFRAME (pih3_version "UltraFrame DWD (Ref2VA)", Ref2VA base; audio shift 6 is automatic). chain_overlap_stab = closed-loop overlap
-    # stabilizer (on by default for UltraFrame, written out so the recipe is explicit). v2 polish = 50/50 merge of pi-H3 1.5's 4-step adapter
-    # (blocks 0-45 attn + mlp only) + RGB fold + text-attention boost + step-4 video_token_mlp on 46-49 + audio_token_mlp on 46-49.
+    # ULTRAFRAME (pih3_version "UltraFrame DWD (Ref2VA)", Ref2VA base; audio shift 6 is automatic). v3 clean chain: PURE DWD_Ultraframe (no adapter
+    # merge: merging pi-H3 1.5 / FL2VA into it, even 30 %, compounds into oil-painting sharpening and saturation drift over chained clips,
+    # 10-arm ablation on 4- and 6-clip chains) + a gentle RGB fold + the text-attention boost. chain_overlap_stab lut_hf false = no LUT / HF
+    # blur, only the 4-frame boundary crossfade (which forces seam shift 0 and skips the legacy photometric fix, so the 2 conditioned overlap
+    # frames never strobe at joins).
+    # Stock keeps `chain_overlap_stab: true` = the legacy LUT + HF-blur stabilizer, for anyone who explicitly wants it.
     "UltraFrame \u00b7 stock (Ref2VA, overlap stab)": '{"chain_overlap_stab": true}',
-    "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish (recommended)": '{"adapter_blend": {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.50, "blocks": "0-45", "modules": ["attn", "mlp"]}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.5}, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "chain_overlap_stab": true}',
+    "UltraFrame \u00b7 v3 clean chain + polish (recommended)": '{"dwd_rgb_fold": {"contrast": 0.96, "lift": -0.006, "sat": 0.96}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "chain_overlap_stab": {"lut_hf": false, "xfade_frames": 4}}',
     # + RealismSlider 1.2 merged into the base: removes the glossy / oily skin sheen on live-action portraits and dialogue.
-    "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)": '{"adapter_blend": {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.50, "blocks": "0-45", "modules": ["attn", "mlp"]}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.5}, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "pre_loras": [["h3\\\\MMH3-RealismSlider-V1.safetensors", 1.2]], "chain_overlap_stab": true}',
+    "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)": '{"dwd_rgb_fold": {"contrast": 0.96, "lift": -0.006, "sat": 0.96}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "pre_loras": [["h3\\\\MMH3-RealismSlider-V1.safetensors", 1.2]], "chain_overlap_stab": {"lut_hf": false, "xfade_frames": 4}}',
     # Audio-Post replaces the audio anyway, so audio_token_mlp stays off here.
-    "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + Audio-Post 320p 8-step CFG4": '{"adapter_blend": {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.50, "blocks": "0-45", "modules": ["attn", "mlp"]}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.5}, "audio_post": {"width": 320, "height": 192, "steps": 8, "cfg": 4.0}, "chain_overlap_stab": true}',
+    "UltraFrame \u00b7 v3 clean chain + Audio-Post 320p 8-step CFG4": '{"dwd_rgb_fold": {"contrast": 0.96, "lift": -0.006, "sat": 0.96}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "audio_post": {"width": 320, "height": 192, "steps": 8, "cfg": 4.0}, "chain_overlap_stab": {"lut_hf": false, "xfade_frames": 4}}',
+}
+
+
+# Retired UltraFrame recipe names -> the recipe that replaced them (the 50/50 and 70/30 pi-H3 1.5 merges were superseded by the pure
+# DWD_Ultraframe v3 clean chain). A saved workflow that still holds an old name runs the new recipe instead of failing validation.
+_UF_NEW = {
+    "polish (recommended)": "UltraFrame \u00b7 v3 clean chain + polish (recommended)",
+    "RealismSlider (photoreal)": "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)",
+    "Audio-Post 320p 8-step CFG4": "UltraFrame \u00b7 v3 clean chain + Audio-Post 320p 8-step CFG4",
+}
+PIH3_RECIPE_ALIASES = {
+    f"UltraFrame \u00b7 {mix} pi-H3 1.5 + v2 {old}": new
+    for mix in ("50/50", "70/30")
+    for old, new in (("polish (recommended)", _UF_NEW["polish (recommended)"]),
+                     ("polish + RealismSlider (photoreal)", _UF_NEW["RealismSlider (photoreal)"]),
+                     ("polish + Audio-Post 320p 8-step CFG4", _UF_NEW["Audio-Post 320p 8-step CFG4"]))
 }
 
 
@@ -71,7 +90,8 @@ def resolve_pih3_adapter_json(socket_value, recipe_name):
     dropdown ('' for stock or an unknown / empty name, e.g. a workflow saved before the widget existed)."""
     if str(socket_value or "").strip():
         return socket_value
-    return PIH3_RECIPES.get(str(recipe_name or ""), "")
+    name = str(recipe_name or "")
+    return PIH3_RECIPES.get(PIH3_RECIPE_ALIASES.get(name, name), "")
 
 
 class MiniMaxH3PiH3Recipe:

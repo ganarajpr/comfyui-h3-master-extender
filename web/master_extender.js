@@ -450,6 +450,14 @@ function repairStoryEngine(node) {
     if (w && (w.value === "e4" || w.value === "e4.8")) w.value = "e4.10";
 }
 
+// Retired UltraFrame recipe names (the 50/50 and 70/30 pi-H3 1.5 merges) -> the v3 clean chain recipe that replaced them (mirrors
+// PIH3_RECIPE_ALIASES in pih3_recipes.py), so a saved workflow's dropdown lands on the recipe the server will actually run.
+const PIH3_RECIPE_ALIASES = Object.fromEntries(["50/50", "70/30"].flatMap((mix) => [
+    [`UltraFrame \u00b7 ${mix} pi-H3 1.5 + v2 polish (recommended)`, "UltraFrame \u00b7 v3 clean chain + polish (recommended)"],
+    [`UltraFrame \u00b7 ${mix} pi-H3 1.5 + v2 polish + RealismSlider (photoreal)`, "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)"],
+    [`UltraFrame \u00b7 ${mix} pi-H3 1.5 + v2 polish + Audio-Post 320p 8-step CFG4`, "UltraFrame \u00b7 v3 clean chain + Audio-Post 320p 8-step CFG4"],
+]));
+
 function repairDualWidgets(node, defaults) {
     for (const name of DUAL_WIDGETS) {
         const w = node.widgets?.find(x => x.name === name);
@@ -497,7 +505,7 @@ function repairDualWidgets(node, defaults) {
     const pih3File = node.widgets?.find(x => x.name === "pih3_base_file");
     if (pih3File) pih3File.value = pih3BaseFileValue(pih3File.value, comboValues(pih3File));
     const pih3Recipe = node.widgets?.find(x => x.name === "pih3_recipe");
-    if (pih3Recipe) pih3Recipe.value = pih3RecipeValue(pih3Recipe.value, comboValues(pih3Recipe));
+    if (pih3Recipe) pih3Recipe.value = pih3RecipeValue(PIH3_RECIPE_ALIASES[pih3Recipe.value] ?? pih3Recipe.value, comboValues(pih3Recipe));
     const pih3Steps = node.widgets?.find(x => x.name === "pih3_steps");
     if (pih3Steps) pih3Steps.value = pih3StepsValue(pih3Steps.value);
     const cacheClips = node.widgets?.find(x => x.name === "cache_clips");

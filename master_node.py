@@ -23,7 +23,7 @@ from server import PromptServer
 import folder_paths
 import nodes
 from .master_projects import load_reference_images, clip_picture_keys, _clip_identity, _chain_key, _clip_fingerprint, _pass1_fingerprint, _audio_refine_signature
-from .pih3_recipes import PIH3_RECIPES, resolve_pih3_adapter_json
+from .pih3_recipes import PIH3_RECIPES, PIH3_RECIPE_ALIASES, resolve_pih3_adapter_json
 from . import prompt_rewriter
 from . import clips_metadata
 from . import chain_memory
@@ -649,7 +649,11 @@ class MiniMaxH3MasterExtender:
     def VALIDATE_INPUTS(cls, hyperflow_file=None, final_decode=None, rewrite_reasoning_budget=None, semantic_bridge=None, accel_mode=None,
                         hyperflow_flash_file=None, hyperflow_flash_steps=None, hyperflow_flash_lora=None, turbo_lora=None,
                         pih3_base_file=None, pih3_steps=None, pass2_engine=None,
-                        pih3_refine_steps=None, pih3_refine_tail=None, diversity_lora=None, pih3_version=None):
+                        pih3_refine_steps=None, pih3_refine_tail=None, diversity_lora=None, pih3_version=None, pih3_recipe=None):
+        # pih3_recipe: a retired UltraFrame recipe name (see PIH3_RECIPE_ALIASES) is accepted and resolved to its replacement at run time.
+        # Naming the input here skips core's combo check, so unknown non-empty names are rejected below.
+        if pih3_recipe not in (None, "") and pih3_recipe not in PIH3_RECIPES and pih3_recipe not in PIH3_RECIPE_ALIASES:
+            return f"pih3_recipe: '{pih3_recipe}' not in {list(PIH3_RECIPES)}"
         # accel_mode: API graphs saved before PDD mode was removed still send "PDD 8-step"; normalize_accel_mode maps
         # it to HyperFlow 8-step at run time. Naming it here skips core's combo check, so anything else unknown is rejected.
         if accel_mode is not None and accel_mode not in ACCEL_MODES and not is_legacy_accel_mode(accel_mode):

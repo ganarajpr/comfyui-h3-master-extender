@@ -307,6 +307,7 @@ PIH3_VERSIONS = {
     PIH3_VERSION_ULTRAFRAME: ({2: "DWD_Ultraframe.safetensors", 3: "DWD_Ultraframe.safetensors", 4: "DWD_Ultraframe.safetensors"},
                               PIH3_SCHEDULE_ULTRAFRAME),
 }
+UF_DEFAULT_CHAIN_STAB = {"lut_hf": False, "hf_radius": 2.0, "hf_max": 0.45, "xfade_frames": 4}
 PIH3_UF_SHIFT_AUDIO = 6.0      # UltraFrame is trained with audio shift 6 (the other pi-H3 versions use 3)
 PIH3_DEFAULT_SHIFT_AUDIO = 3.0
 
@@ -620,19 +621,24 @@ def strip_video_guides_from_conditioning(conditioning):
 
 
 def parse_chain_overlap_stab(value):
-    """pih3_adapter_json "chain_overlap_stab": true / false / null, or an object {"enabled": true, "hf_radius": 0.85, "hf_max": 0.35,
-    "xfade_frames": 12}. Returns the normalized settings dict. It changes no adapter weight (the engine pops it before the
-    adapter cache key is built); UltraFrame turns it on by default unless it is explicitly false here."""
+    """pih3_adapter_json "chain_overlap_stab": true / false / null, or an object {"enabled": true, "lut_hf": true, "hf_radius": 0.85,
+    "hf_max": 0.35, "xfade_frames": 12}. Returns the normalized settings dict. It changes no adapter weight (the engine pops it before
+    the adapter cache key is built). lut_hf = the closed-loop LUT + HF-blur stabilizer: opt-in (true for an explicit `true` or object
+    unless it says otherwise). Left unset, UltraFrame runs with lut_hf off and only the 4-frame boundary crossfade; an explicit false
+    turns the whole thing off."""
     if value is None:
         return {"enabled": None}          # not set: the engine's default (on for UltraFrame)
     if isinstance(value, bool):
-        return {"enabled": value}
+        return {"enabled": value, "lut_hf": True} if value else {"enabled": False}
     if not isinstance(value, dict):
         raise ValueError("pih3_adapter_json: chain_overlap_stab must be true, false, null or an object")
-    bad = set(value) - {"enabled", "hf_radius", "hf_max", "xfade_frames"}
+    bad = set(value) - {"enabled", "lut_hf", "hf_radius", "hf_max", "xfade_frames"}
     if bad:
         raise ValueError(f"pih3_adapter_json: chain_overlap_stab unknown keys {sorted(bad)}")
-    out = {"enabled": True if value.get("enabled") is None else bool(value["enabled"])}
+    if value.get("lut_hf") is not None and not isinstance(value["lut_hf"], bool):
+        raise ValueError("pih3_adapter_json: chain_overlap_stab.lut_hf must be true or false")
+    out = {"enabled": True if value.get("enabled") is None else bool(value["enabled"]),
+           "lut_hf": True if value.get("lut_hf") is None else value["lut_hf"]}
     try:
         hf_radius = float(value.get("hf_radius", 0.85))
         hf_max = float(value.get("hf_max", 0.35))
@@ -3034,8 +3040,13 @@ class MasterEngine:
         if _stab_on is None:
             _stab_on = pih3_is_ultraframe(self.pih3_version)
         self.chain_overlap_stab = None
-        if self.pih3_mode and _stab_on:
-            self.chain_overlap_stab = {"hf_radius": _stab.get("hf_radius", uf_overlap.DEFAULT_HF_RADIUS),
+        if self.pih3_mode and _stab.get("enabled") is None and _stab_on:
+            # UltraFrame default (pure DWD_Ultraframe chains cleanly): no LUT / HF blur, just the 4-frame boundary crossfade, which also
+            # makes the disk join force shift 0 and skip the legacy photometric fix so the 2 conditioned overlap frames never strobe
+            self.chain_overlap_stab = dict(UF_DEFAULT_CHAIN_STAB)
+        elif self.pih3_mode and _stab_on:
+            self.chain_overlap_stab = {"lut_hf": bool(_stab.get("lut_hf", True)),
+                                       "hf_radius": _stab.get("hf_radius", uf_overlap.DEFAULT_HF_RADIUS),
                                        "hf_max": _stab.get("hf_max", uf_overlap.DEFAULT_HF_MAX),
                                        "xfade_frames": _stab.get("xfade_frames", uf_overlap.DEFAULT_XFADE_FRAMES)}
         self._uf_prev_tail = None          # previous clip's registered (stabilized) DWD tail
@@ -3555,7 +3566,7 @@ class MasterEngine:
             ok = bool(sink(video, pixels, xfade_frames=xfade)) if takes_xfade else bool(sink(video, pixels))
         else:
             ok = bool(sink(video, pixels))
-        if ok and getattr(self, "chain_overlap_stab", None) is not None:
+        if ok and (getattr(self, "chain_overlap_stab", None) or {}).get("lut_hf", True) and getattr(self, "chain_overlap_stab", None) is not None:
             # the next clip's stabilizer reference: what was just registered (the stabilized pixels)
             self._uf_prev_tail = pixels[-max(int(self._uf_overlap), 8) - 2:].detach().float().cpu().clone()
         # audio-post shrinks these same frames (a reference, not a copy); consumed and cleared by _sample_pih3_audio_post
@@ -3569,6 +3580,9 @@ class MasterEngine:
         if cfg is None:
             return None
         overlap = int(self._uf_overlap)
+        if not cfg.get("lut_hf", True):
+            # boundary crossfade only: no LUT / HF blur, no floor or previous-tail bookkeeping
+            return cfg if clip_index > 0 else None
         try:
             if clip_index == 0 or self._uf_prev_tail is None:
                 if clip_index == 0 and pixels.shape[0] > overlap:
@@ -5010,7 +5024,7 @@ class MasterEngine:
         # the 3D latent upscaler; pass 2 finishes the last `tail` steps at full size on the SAME hot model.
         uf_two_pass = self._uf_two_pass_active(pass2_enabled)
         self._uf_overlap = int(context_length)
-        if getattr(self, "chain_overlap_stab", None) is not None and clip_index > 0 and previous_latent is not None:
+        if (getattr(self, "chain_overlap_stab", None) or {}).get("lut_hf") and clip_index > 0 and previous_latent is not None:
             try:
                 from . import motion_context_disk as _mcd
                 _tail = _mcd._dwd_tail(_streams_from_latent(previous_latent, "previous_latent")[0])

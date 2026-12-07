@@ -28,7 +28,7 @@ _spec.loader.exec_module(ufo)
 def _ns():
     tree = ast.parse(SRC)
     names = {"PIH3_STEPS", "PIH3_SCHEDULE", "PIH3_SCHEDULE_15", "PIH3_SCHEDULE_ULTRAFRAME", "PIH3_VERSION_ULTRAFRAME",
-             "PIH3_VERSION_DEFAULT", "PIH3_VERSIONS", "PIH3_UF_SHIFT_AUDIO", "PIH3_DEFAULT_SHIFT_AUDIO", "FINAL_LAYER_PARTS",
+             "PIH3_VERSION_DEFAULT", "PIH3_VERSIONS", "UF_DEFAULT_CHAIN_STAB", "PIH3_UF_SHIFT_AUDIO", "PIH3_DEFAULT_SHIFT_AUDIO", "FINAL_LAYER_PARTS",
              "PIH3_AUDIO_FIRST_DEFAULTS", "PIH3_AUDIO_POST_DEFAULTS", "PIH3_AUDIO_POST_PRECISIONS", "PIH3_AUDIO_POST_BACKENDS",
              "_AP_KV_D", "_AP_KV_BLOCKS", "_AP_KV_AUDIO_ROWS", "_AP_KV_TEXT_ROWS_FALLBACK"}
     funcs = {"check_pih3_steps", "check_pih3_version", "pih3_is_ultraframe", "pih3_steps_for", "pih3_shift_audio_for",
@@ -129,16 +129,18 @@ class AdapterJson(unittest.TestCase):
 
     def test_chain_overlap_stab_forms(self):
         P = self.P
-        self.assertEqual(P('{"chain_overlap_stab": true}'), {"chain_overlap_stab": {"enabled": True}})
+        self.assertEqual(P('{"chain_overlap_stab": true}'), {"chain_overlap_stab": {"enabled": True, "lut_hf": True}})
         self.assertEqual(P('{"chain_overlap_stab": false}'), {"chain_overlap_stab": {"enabled": False}})
         self.assertEqual(P('{"chain_overlap_stab": null}'), {"chain_overlap_stab": {"enabled": None}})
         full = P('{"chain_overlap_stab": {"enabled": true, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 12}}')
-        self.assertEqual(full["chain_overlap_stab"], {"enabled": True, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 12})
+        self.assertEqual(full["chain_overlap_stab"], {"enabled": True, "lut_hf": True, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 12})
         self.assertEqual(P('{"chain_overlap_stab": {"hf_max": 0.2}}')["chain_overlap_stab"],
-                         {"enabled": True, "hf_radius": 0.85, "hf_max": 0.2, "xfade_frames": 12})
+                         {"enabled": True, "lut_hf": True, "hf_radius": 0.85, "hf_max": 0.2, "xfade_frames": 12})
+        self.assertEqual(P('{"chain_overlap_stab": {"lut_hf": false, "xfade_frames": 4}}')["chain_overlap_stab"],
+                         {"enabled": True, "lut_hf": False, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 4})
         for bad in ('{"chain_overlap_stab": "yes"}', '{"chain_overlap_stab": {"oops": 1}}', '{"chain_overlap_stab": {"hf_max": 2}}',
                     '{"chain_overlap_stab": {"xfade_frames": -1}}', '{"chain_overlap_stab": {"xfade_frames": 1.5}}',
-                    '{"chain_overlap_stab": {"hf_radius": 0}}'):
+                    '{"chain_overlap_stab": {"hf_radius": 0}}', '{"chain_overlap_stab": {"lut_hf": "no"}}'):
             with self.assertRaises(ValueError, msg=bad):
                 P(bad)
 
@@ -162,34 +164,163 @@ class AdapterJson(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         stock = "UltraFrame \u00b7 stock (Ref2VA, overlap stab)"
-        v2 = "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish (recommended)"
-        real = "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)"
-        ap = "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + Audio-Post 320p 8-step CFG4"
-        self.assertEqual([k for k in mod.PIH3_RECIPES if k.startswith("UltraFrame")], [stock, v2, real, ap], "exactly the four, superseded ones gone")
-        for n in (stock, v2, real, ap):
-            self.assertTrue(self.P(mod.PIH3_RECIPES[n])["chain_overlap_stab"]["enabled"], n)
-        merge = {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.50, "blocks": list(range(46)), "modules": ["attn", "mlp"], "nonblock": False}
-        polish = {"dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93},
-                  "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}}
-        for n in (v2, real, ap):
+        v3 = "UltraFrame \u00b7 v3 clean chain + polish (recommended)"
+        real = "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)"
+        ap = "UltraFrame \u00b7 v3 clean chain + Audio-Post 320p 8-step CFG4"
+        self.assertEqual([k for k in mod.PIH3_RECIPES if k.startswith("UltraFrame")], [stock, v3, real, ap], "exactly the four, superseded ones gone")
+        # stock keeps the legacy LUT + HF stabilizer opt-in
+        self.assertEqual(self.P(mod.PIH3_RECIPES[stock])["chain_overlap_stab"], {"enabled": True, "lut_hf": True})
+        gentle = {"contrast": 0.96, "lift": -0.006, "sat": 0.96}
+        for n in (v3, real, ap):
             o = self.P(mod.PIH3_RECIPES[n])
-            self.assertEqual(o["adapter_blend"], merge, n)
-            for k, v in polish.items():
-                self.assertEqual({kk: o[k][kk] for kk in v}, v, (n, k))
-            self.assertEqual(o["video_token_mlp"]["blocks"], "46-49")
-            self.assertEqual(o["video_token_mlp"]["mix"], 0.5)
-            self.assertEqual(o["video_token_mlp"]["sigma_max"], 0.5)
-        for n in (v2, real):
+            self.assertNotIn("adapter_blend", o, "pure DWD_Ultraframe: no pi-H3 1.5 / FL2VA merge")
+            self.assertNotIn("video_token_mlp", o)
+            self.assertEqual({k: o["dwd_rgb_fold"][k] for k in gentle}, gentle, n)
+            self.assertEqual(o["text_attn_boost"]["blocks"], "0-20")
+            self.assertEqual(o["text_attn_boost"]["k_scale"], 1.25)
+            self.assertEqual(o["text_attn_boost"]["sigma_min"], 0.85)
+            cs = o["chain_overlap_stab"]
+            self.assertEqual((cs["enabled"], cs["lut_hf"], cs["xfade_frames"]), (True, False, 4), n)
+        for n in (v3, real):
             self.assertEqual(self.P(mod.PIH3_RECIPES[n])["audio_token_mlp"]["mix"], -0.35)
+            self.assertEqual(self.P(mod.PIH3_RECIPES[n])["audio_token_mlp"]["blocks"], "46-49")
             self.assertNotIn("audio_post", self.P(mod.PIH3_RECIPES[n]))
         # RealismSlider: ONE backslash after parsing the JSON text
         self.assertEqual(self.P(mod.PIH3_RECIPES[real])["pre_loras"], [["h3\\MMH3-RealismSlider-V1.safetensors", 1.2]])
         self.assertEqual(json.loads(mod.PIH3_RECIPES[real])["pre_loras"][0][0], "h3\\MMH3-RealismSlider-V1.safetensors")
-        self.assertNotIn("pre_loras", self.P(mod.PIH3_RECIPES[v2]))
+        self.assertNotIn("pre_loras", self.P(mod.PIH3_RECIPES[v3]))
         # Audio-Post replaces the audio, so audio_token_mlp stays off there
         o = self.P(mod.PIH3_RECIPES[ap])
         self.assertNotIn("audio_token_mlp", o)
         self.assertEqual({k: o["audio_post"][k] for k in ("width", "height", "steps", "cfg")}, {"width": 320, "height": 192, "steps": 8, "cfg": 4.0})
+        # nothing in any UltraFrame recipe names the old merge
+        for n, text in mod.PIH3_RECIPES.items():
+            if n.startswith("UltraFrame"):
+                self.assertNotIn("pi_h3_1_5_4step", text, n)
+
+
+class RecipeAliases(unittest.TestCase):
+    OLD = {mix: [f"UltraFrame \u00b7 {mix} pi-H3 1.5 + v2 {k}" for k in ("polish (recommended)", "polish + RealismSlider (photoreal)", "polish + Audio-Post 320p 8-step CFG4")]
+           for mix in ("50/50", "70/30")}
+    NEW = ["UltraFrame \u00b7 v3 clean chain + polish (recommended)", "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)",
+           "UltraFrame \u00b7 v3 clean chain + Audio-Post 320p 8-step CFG4"]
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("pih3_recipes", ROOT / "pih3_recipes.py")
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+        node = (ROOT / "master_node.py").read_text(encoding="utf-8")
+        check = node[node.index("        # pih3_recipe: a retired"):node.index("        # accel_mode: API graphs saved before PDD mode was removed")]
+        cls.node = node
+        cls.check_src = check
+
+    def validate(self, name):
+        """Run master_node's pih3_recipe validation lines on their own."""
+        import textwrap
+        ns = {"PIH3_RECIPES": self.mod.PIH3_RECIPES, "PIH3_RECIPE_ALIASES": self.mod.PIH3_RECIPE_ALIASES, "pih3_recipe": name}
+        src = "def f():\n" + textwrap.indent(textwrap.dedent(self.check_src), "    ") + "    return None\n"
+        exec(src, ns)
+        return ns["f"]()
+
+    def test_alias_table_is_exactly_the_six_retired_names(self):
+        al = self.mod.PIH3_RECIPE_ALIASES
+        self.assertEqual(len(al), 6)
+        for mix in ("50/50", "70/30"):
+            self.assertEqual([al[n] for n in self.OLD[mix]], self.NEW)
+        for old in al:
+            self.assertNotIn(old, self.mod.PIH3_RECIPES)
+        for new in al.values():
+            self.assertIn(new, self.mod.PIH3_RECIPES)
+
+    def test_retired_names_resolve_to_the_exact_v3_json(self):
+        for mix in ("50/50", "70/30"):
+            for old, new in zip(self.OLD[mix], self.NEW):
+                got = self.mod.resolve_pih3_adapter_json("", old)
+                self.assertEqual(got, self.mod.PIH3_RECIPES[new], old)
+                self.assertNotIn("adapter_blend", got)
+        # a wired socket still wins, unknown / empty names still mean stock, current names are unchanged
+        self.assertEqual(self.mod.resolve_pih3_adapter_json('{"x": 1}', self.OLD["50/50"][0]), '{"x": 1}')
+        self.assertEqual(self.mod.resolve_pih3_adapter_json("", "gone"), "")
+        self.assertEqual(self.mod.resolve_pih3_adapter_json("", None), "")
+        self.assertEqual(self.mod.resolve_pih3_adapter_json("", self.NEW[0]), self.mod.PIH3_RECIPES[self.NEW[0]])
+
+    def test_validate_inputs_accepts_current_retired_and_empty_names_but_not_bogus_ones(self):
+        self.assertIn("pih3_version=None, pih3_recipe=None):", self.node)
+        for name in list(self.mod.PIH3_RECIPES) + self.OLD["50/50"] + self.OLD["70/30"] + ["", None]:
+            self.assertIsNone(self.validate(name), name)
+        for bad in ("UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish (typo)", "nope", "UltraFrame \u00b7 90/10 pi-H3 1.5 + v2 polish (recommended)"):
+            err = self.validate(bad)
+            self.assertIsInstance(err, str)
+            self.assertIn("pih3_recipe", err)
+            self.assertIn(bad, err)
+
+    def test_frontend_migrates_the_same_names(self):
+        js = (ROOT / "web" / "master_extender.js").read_text(encoding="utf-8")
+        self.assertIn('["50/50", "70/30"]', js)
+        self.assertIn("pih3RecipeValue(PIH3_RECIPE_ALIASES[pih3Recipe.value] ?? pih3Recipe.value, comboValues(pih3Recipe))", js)
+        for new in self.NEW:
+            self.assertIn(new.replace("\u00b7", "\\u00b7"), js)
+
+
+class ChainStabModes(unittest.TestCase):
+    """lut_hf false = boundary crossfade only: the LUT / HF stabilizer is never called but xfade_frames still reaches register_dwd_frames."""
+
+    def build(self, cfg):
+        tree = ast.parse(SRC)
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
+        fns = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ("_collect_dwd_pixels", "_stabilize_dwd_pixels")]
+        self.calls = []
+        self.registered = []
+        calls = self.calls
+        fake_ufo = types.SimpleNamespace(
+            stabilize_dwd_overlap_frames=lambda *a, **k: (calls.append(("stabilize", a[2])), {"applied": True, "hf_a": 0.1, "src_lap_v": 1, "ref_lap_v": 1, "target_lap_v": 1})[1],
+            tail_floor_lap_v=lambda frames: (calls.append(("floor",)), 7.0)[1])
+        pix = torch.rand(30, 8, 8, 3)
+        dwd = types.SimpleNamespace(DWD_PIXELS={"fp": pix}, latent_fingerprint=lambda v: "fp")
+        ns = {"inspect": __import__("inspect"), "_LOG": logging.getLogger("t"), "uf_overlap": fake_ufo,
+              "pih3_dwd_module": lambda pack: dwd, "_pih3_pack": lambda: None,
+              "_streams_from_latent": lambda latent, name: (latent["video"], None)}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=fns, type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+
+        def sink(video, pixels, xfade_frames=None):
+            self.registered.append(xfade_frames)
+            return True
+        eng = types.SimpleNamespace(chain_overlap_stab=cfg, dwd_sink=sink, _uf_overlap=22, _uf_prev_tail=None, _uf_floor_lap_v=None, pih3_audio_post=None,
+                                    _last_dwd_frames=None)
+        eng._stabilize_dwd_pixels = types.MethodType(ns["_stabilize_dwd_pixels"], eng)
+        eng._collect = types.MethodType(ns["_collect_dwd_pixels"], eng)
+        return eng, pix
+
+    def test_lut_hf_false_skips_the_stabilizer_but_passes_xfade_4(self):
+        eng, pix = self.build(dict(NS["UF_DEFAULT_CHAIN_STAB"]))
+        for clip_index in (0, 1, 2):
+            eng._collect({"video": "v"}, clip_index)
+            # re-arm the stash for the next clip (the engine pops it)
+            eng._collect.__func__.__globals__["pih3_dwd_module"](None).DWD_PIXELS["fp"] = torch.rand(30, 8, 8, 3)
+        self.assertEqual(self.calls, [], "no LUT / HF call, no floor bookkeeping")
+        self.assertEqual(self.registered, [None, 4, 4])         # clip 1: plain register; clips 2+: xfade_frames=4
+        self.assertIsNone(eng._uf_prev_tail)
+        self.assertIsNone(eng._uf_floor_lap_v)
+
+    def test_lut_hf_true_still_runs_the_stabilizer(self):
+        cfg = {"lut_hf": True, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 12}
+        eng, pix = self.build(cfg)
+        eng._collect({"video": "v"}, 0)
+        self.assertEqual(self.calls, [("floor",)])
+        self.assertIsNotNone(eng._uf_prev_tail)                  # the next clip's reference was kept
+        dwd = eng._collect.__func__.__globals__["pih3_dwd_module"](None)
+        dwd.DWD_PIXELS["fp"] = torch.rand(30, 8, 8, 3)
+        eng._collect({"video": "v"}, 1)
+        self.assertIn(("stabilize", 22), self.calls)
+        self.assertEqual(self.registered, [None, 12])
+
+    def test_defaults_and_wiring(self):
+        self.assertEqual(NS["UF_DEFAULT_CHAIN_STAB"], {"lut_hf": False, "hf_radius": 2.0, "hf_max": 0.45, "xfade_frames": 4})
+        self.assertIn("self.chain_overlap_stab = dict(UF_DEFAULT_CHAIN_STAB)", SRC)
+        self.assertIn('(getattr(self, "chain_overlap_stab", None) or {}).get("lut_hf")', SRC)     # render_clip tail capture only for lut_hf
+        # an explicit false still turns the whole thing off, and the default is only for UltraFrame
+        self.assertIn('_stab.get("enabled") is None and _stab_on', SRC)
 
 
 def _lora(sd, root, out_f, in_f, rank, seed):

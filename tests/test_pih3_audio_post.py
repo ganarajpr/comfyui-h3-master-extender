@@ -463,7 +463,7 @@ class RecipeDropdown(unittest.TestCase):
         i = keys.index("pih3_version")
         self.assertEqual(keys[i + 1:i + 7], ["pih3_recipe", "ref_image_size", "ref_codec_prune", "time_gate_json", "pih3_adapter_json", "clips_in"])
         self.assertIn('"default": "stock (adapter as shipped)"', mn[mn.index('"pih3_recipe": ('):][:200])
-        self.assertIn("from .pih3_recipes import PIH3_RECIPES, resolve_pih3_adapter_json", mn)
+        self.assertIn("from .pih3_recipes import PIH3_RECIPES, PIH3_RECIPE_ALIASES, resolve_pih3_adapter_json", mn)
         self.assertIn('resolve_pih3_adapter_json(_adapter_socket, kwargs.get("pih3_recipe"))', mn)
         self.assertIn("pih3_adapter_json=effective_pih3_adapter_json,", mn)
         self.assertNotIn('pih3_adapter_json=kwargs.get("pih3_adapter_json")', mn)

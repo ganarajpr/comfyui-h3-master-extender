@@ -85,8 +85,8 @@ for (const p of MASTER_PRESETS) {
 const UF = "UltraFrame DWD (Ref2VA)";
 const UF_BASE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
 const REFINE = "pi-H3 refine (DWD, no VAE decode)";
-const UF_V2 = "UltraFrame · 50/50 pi-H3 1.5 + v2 polish (recommended)";
-const UF_V2_REAL = "UltraFrame · 50/50 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)";
+const UF_V2 = "UltraFrame · v3 clean chain + polish (recommended)";
+const UF_V2_REAL = "UltraFrame · v3 clean chain + RealismSlider (photoreal)";
 const byId = (id) => MASTER_PRESETS.find(p => p.id === id);
 const ufs = MASTER_PRESETS.filter(p => p.values.pih3_version === UF);
 assert.deepEqual(ufs.map(p => p.id), IDS.slice(0, 4));
