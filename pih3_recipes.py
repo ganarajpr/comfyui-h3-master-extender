@@ -56,16 +56,17 @@ PIH3_RECIPES = {
     "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "audio_final_adaln": {"mix": 0.45, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}}',
     # ULTRAFRAME (pih3_version "UltraFrame DWD (Ref2VA)", Ref2VA base; audio shift 6 is automatic). v3 clean chain: PURE DWD_Ultraframe (no adapter
     # merge: merging pi-H3 1.5 / FL2VA into it, even 30 %, compounds into oil-painting sharpening and saturation drift over chained clips,
-    # 10-arm ablation on 4- and 6-clip chains) + a gentle RGB fold + the text-attention boost. chain_overlap_stab lut_hf false = no LUT / HF
-    # blur, only the 4-frame boundary crossfade (which forces seam shift 0 and skips the legacy photometric fix, so the 2 conditioned overlap
-    # frames never strobe at joins).
+    # 10-arm ablation on 4- and 6-clip chains) + a gentle RGB fold + the text-attention boost. chain_overlap_stab lut_hf true +
+    # hf_max 0.0 = LUT only (black-anchored, +-18-level clamp, scene-cut guarded tone / contrast / colour match, ZERO Gaussian blur) plus the
+    # 4-frame boundary crossfade (which forces seam shift 0 and skips the legacy photometric fix, so the 2 conditioned overlap frames never
+    # strobe at joins).
     # Stock keeps `chain_overlap_stab: true` = the legacy LUT + HF-blur stabilizer, for anyone who explicitly wants it.
     "UltraFrame \u00b7 stock (Ref2VA, overlap stab)": '{"chain_overlap_stab": true}',
-    "UltraFrame \u00b7 v3 clean chain + polish (recommended)": '{"dwd_rgb_fold": {"contrast": 0.96, "lift": -0.006, "sat": 0.96}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "chain_overlap_stab": {"lut_hf": false, "xfade_frames": 4}}',
+    "UltraFrame \u00b7 v3 clean chain + polish (recommended)": '{"dwd_rgb_fold": {"contrast": 0.96, "lift": -0.006, "sat": 0.96}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "chain_overlap_stab": {"lut_hf": true, "hf_max": 0.0, "xfade_frames": 4}}',
     # + RealismSlider 1.2 merged into the base: removes the glossy / oily skin sheen on live-action portraits and dialogue.
-    "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)": '{"dwd_rgb_fold": {"contrast": 0.96, "lift": -0.006, "sat": 0.96}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "pre_loras": [["h3\\\\MMH3-RealismSlider-V1.safetensors", 1.2]], "chain_overlap_stab": {"lut_hf": false, "xfade_frames": 4}}',
+    "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)": '{"dwd_rgb_fold": {"contrast": 0.96, "lift": -0.006, "sat": 0.96}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "pre_loras": [["h3\\\\MMH3-RealismSlider-V1.safetensors", 1.2]], "chain_overlap_stab": {"lut_hf": true, "hf_max": 0.0, "xfade_frames": 4}}',
     # Audio-Post replaces the audio anyway, so audio_token_mlp stays off here.
-    "UltraFrame \u00b7 v3 clean chain + Audio-Post 320p 8-step CFG4": '{"dwd_rgb_fold": {"contrast": 0.96, "lift": -0.006, "sat": 0.96}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "audio_post": {"width": 320, "height": 192, "steps": 8, "cfg": 4.0}, "chain_overlap_stab": {"lut_hf": false, "xfade_frames": 4}}',
+    "UltraFrame \u00b7 v3 clean chain + Audio-Post 320p 8-step CFG4": '{"dwd_rgb_fold": {"contrast": 0.96, "lift": -0.006, "sat": 0.96}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "audio_post": {"width": 320, "height": 192, "steps": 8, "cfg": 4.0}, "chain_overlap_stab": {"lut_hf": true, "hf_max": 0.0, "xfade_frames": 4}}',
 }
 
 

@@ -229,6 +229,11 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
     sh, rh = _histograms(src), _histograms(ref)
     luts = np.stack([fit_cdf_lut(sh[c], rh[c]) for c in range(3)])
     info["lut"] = luts
+    if float(hf_max) <= 0.0:
+        # LUT only: black-anchored, clamped, scene-cut-guarded tone / contrast / colour matching. No sharpness measure, no blur.
+        apply_luts_inplace(pixels, luts)
+        info.update(applied=True, hf_a=0.0)
+        return info
     # Colour first on the overlap probe, then the sharpness fit against what the colour step leaves.
     col = src.clone()
     apply_luts_inplace(col, luts)

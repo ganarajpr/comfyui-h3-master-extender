@@ -180,7 +180,7 @@ class AdapterJson(unittest.TestCase):
             self.assertEqual(o["text_attn_boost"]["k_scale"], 1.25)
             self.assertEqual(o["text_attn_boost"]["sigma_min"], 0.85)
             cs = o["chain_overlap_stab"]
-            self.assertEqual((cs["enabled"], cs["lut_hf"], cs["xfade_frames"]), (True, False, 4), n)
+            self.assertEqual((cs["enabled"], cs["lut_hf"], cs["hf_max"], cs["xfade_frames"]), (True, True, 0.0, 4), n)   # LUT only, zero blur
         for n in (v3, real):
             self.assertEqual(self.P(mod.PIH3_RECIPES[n])["audio_token_mlp"]["mix"], -0.35)
             self.assertEqual(self.P(mod.PIH3_RECIPES[n])["audio_token_mlp"]["blocks"], "46-49")
@@ -197,6 +197,52 @@ class AdapterJson(unittest.TestCase):
         for n, text in mod.PIH3_RECIPES.items():
             if n.startswith("UltraFrame"):
                 self.assertNotIn("pi_h3_1_5_4step", text, n)
+
+
+class LutOnly(unittest.TestCase):
+    """hf_max <= 0: the LUT runs, no sharpness measure and no blur at all."""
+
+    def test_hf_max_zero_runs_the_lut_without_blurring(self):
+        ref = _frames(t=40, seed=1, tex_amp=0.02)
+        pix = _drift(_frames(t=60, seed=1, tex_amp=0.02), tint=(1.15, 1.05, 0.9), contrast=1.0)
+        calls = []
+        saved = (ufo.gaussian_blur_frames, ufo.lap_variance, ufo.fit_hf_attenuation, ufo.apply_hf_attenuation_inplace)
+        for name in ("gaussian_blur_frames", "lap_variance", "fit_hf_attenuation", "apply_hf_attenuation_inplace"):
+            setattr(ufo, name, (lambda n: lambda *a, **k: calls.append(n))(name))
+        try:
+            out = pix.clone()
+            info = ufo.stabilize_dwd_overlap_frames(out, ref, 22, floor_lap_v=123.0, hf_radius=2.0, hf_max=0.0)
+        finally:
+            (ufo.gaussian_blur_frames, ufo.lap_variance, ufo.fit_hf_attenuation, ufo.apply_hf_attenuation_inplace) = saved
+        self.assertEqual(calls, [], "no blur, no lapV, no HF fit")
+        self.assertTrue(info["applied"])
+        self.assertEqual(info["hf_a"], 0.0)
+        self.assertNotIn("src_lap_v", info)
+        self.assertFalse(torch.equal(out, pix), "the LUT still changed the pixels")
+        # the cast moves back toward the reference
+        before = (pix[24:40].mean((0, 1, 2)) - ref[-16:].mean((0, 1, 2))).abs().max()
+        after = (out[24:40].mean((0, 1, 2)) - ref[-16:].mean((0, 1, 2))).abs().max()
+        self.assertLess(float(after), float(before))
+
+    def test_lut_only_equals_the_lut_step_of_the_full_path_and_keeps_every_guard(self):
+        ref = _frames(t=40, seed=1, tex_amp=0.02)
+        pix = _drift(_frames(t=60, seed=1, tex_amp=0.02), tint=(1.15, 1.05, 0.9), contrast=1.0)
+        lut_only, full = pix.clone(), pix.clone()
+        a = ufo.stabilize_dwd_overlap_frames(lut_only, ref, 22, hf_max=0.0)
+        b = ufo.stabilize_dwd_overlap_frames(full, ref, 22, hf_max=0.35)
+        self.assertTrue(np.array_equal(a["lut"], b["lut"]))
+        self.assertEqual(float(np.abs(a["lut"] - np.arange(256)).max()) <= 18.0 + 1e-9, True)
+        self.assertTrue(np.all(a["lut"][:, 0] == 0.0))
+        # the scene-cut guard still applies in LUT-only mode
+        cut = _frames(t=60, seed=9) * 0.4
+        before = cut.clone()
+        info = ufo.stabilize_dwd_overlap_frames(cut, _frames(t=40, seed=1) * 0.5 + 0.35, 22, hf_max=0.0)
+        self.assertFalse(info["applied"])
+        self.assertTrue(torch.equal(cut, before))
+
+    def test_engine_logs_lut_only_and_skips_the_floor(self):
+        self.assertIn('float(cfg.get("hf_max", 0.0)) > 0.0', SRC)
+        self.assertIn("LUT only (no HF blur)", SRC)
 
 
 class RecipeAliases(unittest.TestCase):
@@ -274,7 +320,7 @@ class ChainStabModes(unittest.TestCase):
         self.registered = []
         calls = self.calls
         fake_ufo = types.SimpleNamespace(
-            stabilize_dwd_overlap_frames=lambda *a, **k: (calls.append(("stabilize", a[2])), {"applied": True, "hf_a": 0.1, "src_lap_v": 1, "ref_lap_v": 1, "target_lap_v": 1})[1],
+            stabilize_dwd_overlap_frames=lambda *a, **k: (calls.append(("stabilize", a[2], a[3], a[5])), {"applied": True, "hf_a": 0.1, "src_lap_v": 1, "ref_lap_v": 1, "target_lap_v": 1})[1],
             tail_floor_lap_v=lambda frames: (calls.append(("floor",)), 7.0)[1])
         pix = torch.rand(30, 8, 8, 3)
         dwd = types.SimpleNamespace(DWD_PIXELS={"fp": pix}, latent_fingerprint=lambda v: "fp")
@@ -293,7 +339,7 @@ class ChainStabModes(unittest.TestCase):
         return eng, pix
 
     def test_lut_hf_false_skips_the_stabilizer_but_passes_xfade_4(self):
-        eng, pix = self.build(dict(NS["UF_DEFAULT_CHAIN_STAB"]))
+        eng, pix = self.build({"lut_hf": False, "hf_radius": 2.0, "hf_max": 0.45, "xfade_frames": 4})
         for clip_index in (0, 1, 2):
             eng._collect({"video": "v"}, clip_index)
             # re-arm the stash for the next clip (the engine pops it)
@@ -312,11 +358,23 @@ class ChainStabModes(unittest.TestCase):
         dwd = eng._collect.__func__.__globals__["pih3_dwd_module"](None)
         dwd.DWD_PIXELS["fp"] = torch.rand(30, 8, 8, 3)
         eng._collect({"video": "v"}, 1)
-        self.assertIn(("stabilize", 22), self.calls)
+        self.assertIn(("stabilize", 22, 7.0, 0.35), self.calls)      # hf_max > 0: the floor was recorded on clip 1 and is used
         self.assertEqual(self.registered, [None, 12])
 
+    def test_default_is_lut_only_no_floor_no_blur_and_xfade_4(self):
+        self.assertEqual(NS["UF_DEFAULT_CHAIN_STAB"], {"lut_hf": True, "hf_radius": 2.0, "hf_max": 0.0, "xfade_frames": 4})
+        eng, pix = self.build(dict(NS["UF_DEFAULT_CHAIN_STAB"]))
+        for clip_index in (0, 1):
+            eng._collect({"video": "v"}, clip_index)
+            eng._collect.__func__.__globals__["pih3_dwd_module"](None).DWD_PIXELS["fp"] = torch.rand(30, 8, 8, 3)
+        self.assertNotIn(("floor",), self.calls, "no blur floor is needed without a blur")
+        self.assertEqual(self.calls, [("stabilize", 22, None, 0.0)])
+        self.assertIsNone(eng._uf_floor_lap_v)
+        self.assertIsNotNone(eng._uf_prev_tail)                        # the LUT matches against the previous clip's registered tail
+        self.assertEqual(self.registered, [None, 4])
+
     def test_defaults_and_wiring(self):
-        self.assertEqual(NS["UF_DEFAULT_CHAIN_STAB"], {"lut_hf": False, "hf_radius": 2.0, "hf_max": 0.45, "xfade_frames": 4})
+        self.assertEqual(NS["UF_DEFAULT_CHAIN_STAB"], {"lut_hf": True, "hf_radius": 2.0, "hf_max": 0.0, "xfade_frames": 4})
         self.assertIn("self.chain_overlap_stab = dict(UF_DEFAULT_CHAIN_STAB)", SRC)
         self.assertIn('(getattr(self, "chain_overlap_stab", None) or {}).get("lut_hf")', SRC)     # render_clip tail capture only for lut_hf
         # an explicit false still turns the whole thing off, and the default is only for UltraFrame

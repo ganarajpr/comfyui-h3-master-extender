@@ -307,7 +307,7 @@ PIH3_VERSIONS = {
     PIH3_VERSION_ULTRAFRAME: ({2: "DWD_Ultraframe.safetensors", 3: "DWD_Ultraframe.safetensors", 4: "DWD_Ultraframe.safetensors"},
                               PIH3_SCHEDULE_ULTRAFRAME),
 }
-UF_DEFAULT_CHAIN_STAB = {"lut_hf": False, "hf_radius": 2.0, "hf_max": 0.45, "xfade_frames": 4}
+UF_DEFAULT_CHAIN_STAB = {"lut_hf": True, "hf_radius": 2.0, "hf_max": 0.0, "xfade_frames": 4}   # LUT-only: tone / colour match, zero blur
 PIH3_UF_SHIFT_AUDIO = 6.0      # UltraFrame is trained with audio shift 6 (the other pi-H3 versions use 3)
 PIH3_DEFAULT_SHIFT_AUDIO = 3.0
 
@@ -3041,8 +3041,9 @@ class MasterEngine:
             _stab_on = pih3_is_ultraframe(self.pih3_version)
         self.chain_overlap_stab = None
         if self.pih3_mode and _stab.get("enabled") is None and _stab_on:
-            # UltraFrame default (pure DWD_Ultraframe chains cleanly): no LUT / HF blur, just the 4-frame boundary crossfade, which also
-            # makes the disk join force shift 0 and skip the legacy photometric fix so the 2 conditioned overlap frames never strobe
+            # UltraFrame default (pure DWD_Ultraframe chains cleanly): LUT-only stabilizer (hf_max 0: no Gaussian blur) plus the 4-frame
+            # boundary crossfade, which also makes the disk join force shift 0 and skip the legacy photometric fix so the 2 conditioned
+            # overlap frames never strobe
             self.chain_overlap_stab = dict(UF_DEFAULT_CHAIN_STAB)
         elif self.pih3_mode and _stab_on:
             self.chain_overlap_stab = {"lut_hf": bool(_stab.get("lut_hf", True)),
@@ -3574,7 +3575,7 @@ class MasterEngine:
         return ok
 
     def _stabilize_dwd_pixels(self, pixels, clip_index):
-        """Closed-loop overlap stabilizer (see uf_overlap): clip 1 records the sharpness floor; later clips are matched in place to
+        """Closed-loop overlap stabilizer (see uf_overlap): with hf_max > 0 clip 1 records the sharpness floor (LUT-only needs none); later clips are matched in place to
         the previous clip's registered tail, BEFORE the pixels are registered. Returns the settings dict when active, else None."""
         cfg = self.chain_overlap_stab
         if cfg is None:
@@ -3585,13 +3586,15 @@ class MasterEngine:
             return cfg if clip_index > 0 else None
         try:
             if clip_index == 0 or self._uf_prev_tail is None:
-                if clip_index == 0 and pixels.shape[0] > overlap:
+                if clip_index == 0 and pixels.shape[0] > overlap and float(cfg.get("hf_max", 0.0)) > 0.0:
                     self._uf_floor_lap_v = uf_overlap.tail_floor_lap_v(pixels[-overlap:])
                     _LOG.info("Clip %d: overlap stabilizer: sharpness floor lapV %.2f (0.92 x this clip's tail)", clip_index + 1, self._uf_floor_lap_v)
                 return cfg if clip_index > 0 else None
             info = uf_overlap.stabilize_dwd_overlap_frames(pixels, self._uf_prev_tail, overlap, self._uf_floor_lap_v,
                                                            cfg["hf_radius"], cfg["hf_max"])
-            if info["applied"]:
+            if info["applied"] and float(cfg.get("hf_max", 0.0)) <= 0.0:
+                _LOG.info("Clip %d: overlap stabilizer: LUT only (no HF blur)", clip_index + 1)
+            elif info["applied"]:
                 _LOG.info("Clip %d: overlap stabilizer: LUT + HF attenuation %.3f (lapV src %.1f ref %.1f target %.1f)", clip_index + 1,
                           info["hf_a"], info["src_lap_v"], info["ref_lap_v"], info["target_lap_v"])
             else:
