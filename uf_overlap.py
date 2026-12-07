@@ -84,8 +84,15 @@ def _histograms(frames):
     return out
 
 
-def fit_cdf_lut(sh, rh):
-    """Smooth black-anchored histogram-matching LUT (256 entries on the 0-255 scale) taking histogram `sh` to `rh`."""
+MAX_LUT_DELTA = 18.0       # a LUT entry never moves more than this many levels from identity (real per-clip drift is ~5-12)
+CUT_SEAM_MAD = 0.16        # downsampled mean |prev last frame - first fit frame| above this = a different camera shot
+CUT_LUMA_DIFF = 0.10       # |mean luma(fit window) - mean luma(reference)| above this = a lighting / shot jump (> 25 levels)
+
+
+def fit_cdf_lut(sh, rh, max_delta=MAX_LUT_DELTA):
+    """Smooth histogram-matching LUT (256 entries on the 0-255 scale) taking histogram `sh` to `rh`. ALWAYS anchored at 0 -> 0 and
+    255 -> 255 (a reference without pure blacks must never lift the shadows, clip after clip), and clamped to +-`max_delta`
+    around the identity so a moving subject or a different shot can never wash a clip out."""
     sh = np.asarray(sh, dtype=np.float64)
     rh = np.asarray(rh, dtype=np.float64)
     if sh.sum() <= 0 or rh.sum() <= 0:
@@ -93,17 +100,15 @@ def fit_cdf_lut(sh, rh):
     scdf = (np.cumsum(sh) - 0.5 * sh) / sh.sum()
     rcdf = (np.cumsum(rh) - 0.5 * rh) / rh.sum()
     lut = np.interp(scdf, rcdf, np.arange(256, dtype=np.float64))
-    anchor0 = rh[0] > 0
-    if anchor0:
-        lut[0] = 0.0
+    ident = np.arange(256, dtype=np.float64)
+    lut = np.clip(lut, ident - max_delta, ident + max_delta)
+    lut[0], lut[255] = 0.0, 255.0
     xs = np.arange(-LUT_RADIUS, LUT_RADIUS + 1)
     ker = np.exp(-0.5 * (xs / LUT_SIGMA) ** 2)
     ker /= ker.sum()
     padded = np.pad(lut, LUT_RADIUS, mode="edge")
     lut = np.convolve(padded, ker, mode="valid")
-    if anchor0:
-        lut[0] = 0.0
-    lut[255] = 255.0
+    lut[0], lut[255] = 0.0, 255.0
     return np.maximum.accumulate(np.clip(lut, 0.0, 255.0))
 
 
@@ -211,6 +216,16 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
     if not (torch.isfinite(src).all() and torch.isfinite(ref).all()):
         info["reason"] = "non-finite"
         return info
+    if info.get("window") == "body":
+        # Scene-cut guard: a hard cut to another shot right at the join (or a big lighting jump) is not drift. Matching it would drag
+        # the new shot's histogram onto the old one (a dark close-up forced to a bright wide), so the clip keeps its native grade.
+        seam_mad = float((prev_tail[-1, ::8, ::8].float() - src[0, ::8, ::8].float()).abs().mean().item())
+        luma_diff = abs(float(_luma(src).mean().item()) - float(_luma(ref).mean().item()))
+        info.update(seam_mad=seam_mad, luma_diff=luma_diff)
+        if seam_mad > CUT_SEAM_MAD or luma_diff > CUT_LUMA_DIFF:
+            info["reason"] = f"scene cut (mad={seam_mad:.3f}, dluma={luma_diff:.3f})"
+            info["lut_skipped"] = True
+            return info
     sh, rh = _histograms(src), _histograms(ref)
     luts = np.stack([fit_cdf_lut(sh[c], rh[c]) for c in range(3)])
     info["lut"] = luts

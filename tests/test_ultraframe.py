@@ -250,12 +250,12 @@ class Blend(unittest.TestCase):
         self.assertTrue(all(torch.equal(sd[k], ref[k]) for k in ref))
 
 
-def _frames(t=30, h=48, w=64, seed=0):
+def _frames(t=30, h=48, w=64, seed=0, tex_amp=0.25):
     """A structured clip: moving gradient + texture, with a patch of exact black (0) in every frame."""
     g = torch.Generator().manual_seed(seed)
     yy, xx = torch.meshgrid(torch.linspace(0, 1, h), torch.linspace(0, 1, w), indexing="ij")
     base = torch.stack([0.2 + 0.6 * xx, 0.15 + 0.6 * yy, 0.3 + 0.4 * (xx * yy)], dim=-1)
-    tex = (torch.rand(t, h, w, 3, generator=g) - 0.5) * 0.25
+    tex = (torch.rand(t, h, w, 3, generator=g) - 0.5) * tex_amp
     clip = (base.unsqueeze(0) + tex).clamp(0, 1)
     clip[:, :6, :8] = 0.0
     return clip
@@ -265,11 +265,12 @@ def _sharpen(frames, amount):
     return (frames + amount * (frames - ufo.gaussian_blur_frames(frames, 1.0))).clamp(0, 1)
 
 
-def _drift(frames):
-    """orange cast + extra contrast about mid-grey, black stays black, plus extra sharpness"""
-    x = frames * torch.tensor([1.18, 1.0, 0.82])
-    x = ((x - 0.5) * 1.25 + 0.5) * (frames > 0)
-    return _sharpen(x.clamp(0, 1), 1.0) * (frames > 0)      # exact blacks stay exact
+def _drift(frames, tint=(1.06, 1.0, 0.95), contrast=1.08, sharpen=1.0):
+    """A realistic per-clip grade drift (a few levels of orange cast and contrast, black stays black) plus extra sharpness. Stays inside
+    the stabilizer's +-18-level LUT clamp and below its scene-cut thresholds."""
+    x = frames * torch.tensor(list(tint))
+    x = ((x - 0.5) * contrast + 0.5) * (frames > 0)
+    return _sharpen(x.clamp(0, 1), sharpen) * (frames > 0)      # exact blacks stay exact
 
 
 class Stabilizer(unittest.TestCase):
@@ -293,7 +294,7 @@ class Stabilizer(unittest.TestCase):
         info = ufo.stabilize_dwd_overlap_frames(pix, self.ref, self.OVERLAP, floor_lap_v=self.floor)
         self.assertTrue(info["applied"])
         after = self.mad(pix[4:self.OVERLAP], ref_ovl)
-        self.assertLess(after, before * 0.6, (before, after))
+        self.assertLess(after, before * 0.85, (before, after))   # texture differs frame to frame; the cast is checked below
         # per-channel means (the orange cast) move back toward the reference
         cast_before = (self.pix[4:self.OVERLAP].mean((0, 1, 2)) - ref_ovl.mean((0, 1, 2))).abs().max()
         cast_after = (pix[4:self.OVERLAP].mean((0, 1, 2)) - ref_ovl.mean((0, 1, 2))).abs().max()
@@ -476,6 +477,87 @@ class CleanWindow(unittest.TestCase):
         src = (ROOT / "uf_overlap.py").read_text(encoding="utf-8")
         self.assertIn("torch.cuda.is_available()", src)
         self.assertGreaterEqual(src.count("_device()"), 4)
+
+
+class LutGuards(unittest.TestCase):
+    def hist(self, lo, hi, n=20000, seed=0):
+        v = np.random.default_rng(seed).integers(lo, hi + 1, n)
+        return np.bincount(v, minlength=256).astype(np.float64)
+
+    def test_lut_is_always_black_anchored_even_without_pure_blacks_in_the_reference(self):
+        src = self.hist(0, 200)                 # has blacks
+        ref = self.hist(5, 200, seed=1)         # a dusk reference: p0 = 5, rh[0] == 0
+        self.assertEqual(ref[0], 0)
+        lut = ufo.fit_cdf_lut(src, ref)
+        self.assertEqual(lut[0], 0.0)
+        self.assertEqual(lut[255], 255.0)
+        self.assertTrue(np.all(np.diff(lut) >= -1e-9))
+        # chained: re-fitting on its own output against the same raised-black reference never walks the blacks upward
+        pix = torch.zeros(4, 8, 8, 3)
+        pix[..., :] = torch.linspace(0, 0.8, 8).view(1, 1, 8, 1)
+        ufo.apply_luts_inplace(pix, np.stack([lut] * 3))
+        self.assertEqual(float(pix[:, :, 0].max()), 0.0)
+
+    def test_lut_shift_is_clamped_to_max_delta(self):
+        ident = np.arange(256, dtype=np.float64)
+        for src, ref in ((self.hist(0, 120), self.hist(100, 255, seed=2)), (self.hist(100, 255), self.hist(0, 80, seed=3)), (self.hist(0, 255), self.hist(0, 255, seed=4))):
+            lut = ufo.fit_cdf_lut(src, ref)
+            # the clamp is applied before the smoothing, which only averages neighbours: the bound holds (smoothing cannot exceed it)
+            self.assertLessEqual(float(np.abs(lut - ident).max()), 18.0 + 1e-9)
+        wide = ufo.fit_cdf_lut(self.hist(0, 120), self.hist(100, 255, seed=2), max_delta=40.0)
+        self.assertGreater(float(np.abs(wide - ident).max()), 18.0)
+        self.assertLessEqual(float(np.abs(wide - ident).max()), 40.0 + 1e-9)
+
+
+class SceneCutGuard(unittest.TestCase):
+    OVERLAP = 22
+
+    def clips(self, tail_luma, body_luma, same_content=True, T=60):
+        ref = _frames(t=40, seed=1)
+        body = _frames(t=T, seed=1 if same_content else 9)
+        ref = (ref * 0 + ref * 0.5 + tail_luma * 0.5).clamp(0, 1)
+        pix = (body * 0.5 + body_luma * 0.5).clamp(0, 1)
+        return ref, pix
+
+    def test_hard_cut_keeps_the_native_grade(self):
+        # a bright wide shot -> a dark close-up of different content right at the join
+        ref = _frames(t=40, seed=1) * 0.5 + 0.35
+        pix = _frames(t=60, seed=9) * 0.4
+        before = pix.clone()
+        info = ufo.stabilize_dwd_overlap_frames(pix, ref.clamp(0, 1), self.OVERLAP, floor_lap_v=1.0)
+        self.assertFalse(info["applied"])
+        self.assertTrue(info.get("lut_skipped"))
+        self.assertIn("scene cut", info["reason"])
+        self.assertTrue(info["seam_mad"] > 0.16 or info["luma_diff"] > 0.10, info)
+        self.assertTrue(torch.equal(pix, before), "pixels untouched: no cross-shot LUT, no forced blur")
+
+    def test_lighting_jump_alone_skips(self):
+        ref = _frames(t=40, seed=1)
+        pix = (_frames(t=60, seed=1) + 0.16).clamp(0, 1)        # same shot, +40 levels: dluma > 0.10
+        before = pix.clone()
+        info = ufo.stabilize_dwd_overlap_frames(pix, ref, self.OVERLAP)
+        self.assertFalse(info["applied"])
+        self.assertGreater(info["luma_diff"], 0.10)
+        self.assertTrue(torch.equal(pix, before))
+
+    def test_continuous_scene_with_mild_drift_is_still_stabilized(self):
+        # smooth content (real adjacent frames are near-identical; the default synthetic texture is frame-independent noise)
+        ref = _frames(t=40, seed=1, tex_amp=0.02)
+        pix = _drift(_frames(t=60, seed=1, tex_amp=0.02), tint=(1.15, 1.05, 0.9), contrast=1.0)
+        info = ufo.stabilize_dwd_overlap_frames(pix, ref, self.OVERLAP, floor_lap_v=0.0)
+        self.assertTrue(info["applied"], info)
+        self.assertLess(info["seam_mad"], 0.10)
+        self.assertGreater(info["luma_diff"], 0.02)       # a real drift (dluma ~ 0.03-0.06), not a cut
+        self.assertLess(info["luma_diff"], 0.10)
+
+    def test_overlap_fallback_window_has_no_cut_guard(self):
+        ref = _frames(t=40, seed=1)
+        info = ufo.stabilize_dwd_overlap_frames(_drift(_frames(t=25, seed=1)), ref, self.OVERLAP)
+        self.assertEqual(info["window"], "overlap")
+        self.assertNotIn("seam_mad", info)
+
+    def test_guard_thresholds(self):
+        self.assertEqual((ufo.CUT_SEAM_MAD, ufo.CUT_LUMA_DIFF, ufo.MAX_LUT_DELTA), (0.16, 0.10, 18.0))
 
 
 class DiskJoinUltraFrameBranch(unittest.TestCase):
