@@ -75,11 +75,15 @@ class MasterProjectTests(unittest.TestCase):
         for count in (0, 1, 9):
             refs = {f"ref_image_{i}": object() for i in range(count)}
             original = dict(refs)
-            exec(code, {"ref_images": refs, "last_frame_guide": guide})
+            continuity_keys = set()
+            exec(code, {"ref_images": refs, "last_frame_guide": guide, "continuity_keys": continuity_keys})
             for key, image in original.items():
                 self.assertIs(refs[key], image)
             if count < 9:
                 self.assertIs(refs[f"ref_image_{count}"], guide)
+                self.assertEqual(continuity_keys, {f"ref_image_{count}"})     # recorded so codec pruning never touches it
+            else:
+                self.assertEqual(continuity_keys, set())
             self.assertLessEqual(len(refs), 9)
 
     def test_clear_removes_active_cache_only(self):

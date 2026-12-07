@@ -228,7 +228,9 @@ class Ref2vaMaxDecoupling(unittest.TestCase):
         self.log = []
         self.Core.calls = []
         self.attached = []
+        self.should = True
         fake_cp = types.SimpleNamespace(
+            should_prune=lambda *a, **k: self.should,
             ensure_reader=lambda: self.log.append("ensure_reader"),
             install=lambda: self.log.append("install"),
             resized_picture=lambda img, w, h, mode: (torch.zeros(1, 64 if mode == "max" else 32, 96 if mode == "max" else 48, 3),
@@ -271,7 +273,7 @@ class Ref2vaMaxDecoupling(unittest.TestCase):
         cond, _ = self.call(self.engine("max", prune=True), blocks=[{"kind": "audio", "ref_audio_t": 3}])
         self.assertEqual(self.log, ["ensure_reader", "install"])
         self.assertEqual(self.attached[0][0], "max")
-        self.assertEqual(self.attached[0][1], {"ref_videos": None, "length": 121})
+        self.assertEqual(self.attached[0][1], {"ref_videos": None, "length": 121, "skip_image_indices": None})
         self.assertTrue(cond[0][1]["attached"])
         self.assertEqual([b["kind"] for b in cond[0][1]["minimax_refs"]], ["image", "image", "audio"])
         self.assertEqual(self.Core.calls[0]["ref_image_size"], "match")
@@ -304,6 +306,23 @@ class Ref2vaMaxDecoupling(unittest.TestCase):
         self.assertEqual([b["kind"] for b in shared[0][1]["minimax_refs"]], ["audio"])
         self.assertEqual([b["kind"] for b in cond[0][1]["minimax_refs"]], ["image", "image", "audio"])
 
+    def test_light_reference_set_never_touches_the_reader_or_the_patch(self):
+        self.should = False
+        for mode in ("max", "match"):
+            self.log.clear()
+            self.attached.clear()
+            self.call(self.engine(mode, prune=True), blocks=[{"kind": "image", "latent_h": 2, "latent_w": 3, "latent": "m"}] * 2)
+            self.assertEqual(self.log, [], mode)
+            self.assertEqual(self.attached, [], mode)
+
+    def test_continuity_indices_are_forwarded_to_attach_keep_and_not_to_core(self):
+        eng = self.engine("max", prune=True)
+        self.Core.blocks = []
+        self.ref2va(eng, width=1280, height=720, length=121, ref_images={"ref_image_0": self.img, "ref_image_1": self.img},
+                    ref_videos=None, vae=self.vae, skip_image_indices=frozenset({1}), prompt="p")
+        self.assertEqual(self.attached[0][1]["skip_image_indices"], frozenset({1}))
+        self.assertNotIn("skip_image_indices", self.Core.calls[0])
+
     def test_match_is_the_unchanged_core_call(self):
         out = self.call(self.engine("match"), blocks=[{"kind": "image", "latent_h": 2, "latent_w": 3, "latent": "m"}])
         kw = self.Core.calls[0]
@@ -325,6 +344,129 @@ class Ref2vaMaxDecoupling(unittest.TestCase):
     def test_prune_with_match_still_attaches_at_match(self):
         self.call(self.engine("match", prune=True), blocks=[{"kind": "image", "latent_h": 2, "latent_w": 3, "latent": "m"}] * 2)
         self.assertEqual(self.attached[0][0], "match")
+
+
+class PruneGating(unittest.TestCase):
+    """codec_prune.attach_keep / should_prune gating, with the picture sizing and the x264 mask stubbed (no reader, no ComfyUI)."""
+
+    SIZES = {"portrait": (736, 1184), "square": (1024, 1024), "wide": (1280, 736), "mid": (1664, 928), "sheet": (2304, 1312)}
+
+    def setUp(self):
+        self.saved = (cp.picture_size, cp.resized_picture, cp.picture_keep)
+        self.keep_frac = {}          # image tag -> fraction of tokens the stub mask keeps
+        self.masked = []
+        cp.picture_size = lambda img, w, h, mode: img.size_tag
+        cp.resized_picture = lambda img, w, h, mode: (img, *img.size_tag)
+
+        def fake_keep(resized):
+            tw, th = resized.size_tag
+            n = (tw // 32) * (th // 32)
+            self.masked.append((tw, th))
+            frac = self.keep_frac.get(resized.tag, 0.6)
+            m = torch.zeros(n, dtype=torch.bool)
+            m[: max(1, int(round(n * frac)))] = True
+            return m.reshape(1, th // 32, tw // 32)
+        cp.picture_keep = fake_keep
+
+    def tearDown(self):
+        cp.picture_size, cp.resized_picture, cp.picture_keep = self.saved
+
+    class Img:
+        def __init__(self, tag, size):
+            self.tag, self.size_tag = tag, size
+
+        def __getitem__(self, _):
+            return self
+
+    def img(self, name):
+        w, h = self.SIZES[name]
+        return self.Img(name, (w, h))
+
+    def refs(self, *names):
+        return {f"ref_image_{i}": self.img(n) for i, n in enumerate(names)}
+
+    def cond(self, n_images):
+        blocks = [{"kind": "image", "latent_h": 1, "latent_w": 1, "latent": i} for i in range(n_images)]
+        return [[torch.zeros(1), {"minimax_refs": blocks}]]
+
+    def kept(self, out):
+        return ["keep" in b for b in out[0][1]["minimax_refs"] if b["kind"] == "image"]
+
+    def test_constants(self):
+        self.assertEqual((cp.MIN_TOTAL_TOKENS, cp.MIN_PICTURE_TOKENS, cp.MIN_PICTURE_KEEP_FRAC), (5000, 1500, 0.35))
+        self.assertEqual([(w // 32) * (h // 32) for w, h in (self.SIZES[k] for k in ("portrait", "square", "wide", "mid", "sheet"))],
+                         [851, 1024, 920, 1508, 2952])
+
+    def test_light_set_is_skipped_untouched(self):
+        cond = self.cond(3)
+        out = cp.attach_keep(cond, self.refs("portrait", "square", "wide"), 1280, 720)
+        self.assertIs(out, cond)                                  # 851 + 1024 + 920 = 2795 < 5000
+        self.assertEqual(self.masked, [])
+        self.assertFalse(cp.should_prune(self.refs("portrait", "square", "wide"), 1280, 720))
+        self.assertEqual(cp.total_picture_tokens(self.refs("portrait", "square", "wide"), 1280, 720), 2795)
+
+    def test_heavy_set_prunes_big_pictures_only(self):
+        refs = self.refs("sheet", "sheet", "mid", "portrait", "wide")      # 2952 x2 + 1508 + 851 + 920 = 9183
+        self.assertTrue(cp.should_prune(refs, 1280, 720))
+        out = cp.attach_keep(self.cond(5), refs, 1280, 720)
+        self.assertEqual(self.kept(out), [True, True, True, False, False])  # 1508 >= 1500 pruned; 851 and 920 are under the picture floor
+        self.assertEqual(self.masked, [(2304, 1312), (2304, 1312), (1664, 928)])
+
+    def test_threshold_is_the_sum(self):
+        just_under = self.refs("sheet", "mid")                             # 2952 + 1508 = 4460
+        self.assertFalse(cp.should_prune(just_under, 1280, 720))
+        self.assertTrue(cp.should_prune(self.refs("sheet", "sheet"), 1280, 720))     # 5904
+        self.assertTrue(cp.should_prune(just_under, 1280, 720, min_total_tokens=4000))
+        self.assertIsNotNone(cp.attach_keep(self.cond(2), just_under, 1280, 720, min_total_tokens=4000))
+
+    def test_reference_video_always_enables_pruning(self):
+        self.assertTrue(cp.should_prune(self.refs("portrait"), 1280, 720, ref_videos={"ref_video_0": object()}))
+        self.assertFalse(cp.should_prune({}, 1280, 720))
+        self.assertFalse(cp.should_prune({"a": None}, 1280, 720))
+        self.assertFalse(cp.should_prune({}, 1280, 720, ref_videos={"v": None}))
+
+    def test_skip_image_indices_protect_continuity_frames_on_heavy_chains(self):
+        refs = self.refs("sheet", "sheet", "sheet", "mid")                  # the last is the continuity frame
+        out = cp.attach_keep(self.cond(4), refs, 1280, 720, skip_image_indices={3})
+        self.assertEqual(self.kept(out), [True, True, True, False])
+        self.assertNotIn((1664, 928), self.masked)
+        # indices count the NON-None pictures
+        refs2 = {"ref_image_0": self.img("sheet"), "ref_image_1": None, "ref_image_2": self.img("sheet"), "ref_image_3": self.img("sheet")}
+        out = cp.attach_keep(self.cond(3), refs2, 1280, 720, skip_image_indices=[1])
+        self.assertEqual(self.kept(out), [True, False, True])
+
+    def test_smooth_picture_below_the_keep_floor_stays_whole(self):
+        refs = self.refs("sheet", "sheet", "mid")
+        self.keep_frac = {"sheet": 0.30, "mid": 0.50}
+        out = cp.attach_keep(self.cond(3), refs, 1280, 720)
+        self.assertEqual(self.kept(out), [False, False, True])
+        self.keep_frac = {"sheet": 0.36, "mid": 0.36}                       # just above the floor is pruned
+        self.assertEqual(self.kept(cp.attach_keep(self.cond(3), refs, 1280, 720)), [True, True, True])
+
+    def test_explicit_zero_thresholds_restore_the_old_behaviour(self):
+        refs = self.refs("portrait", "wide")
+        self.keep_frac = {"portrait": 0.1}
+        out = cp.attach_keep(self.cond(2), refs, 1280, 720, min_total_tokens=0, min_picture_tokens=0, min_keep_frac=0.0)
+        self.assertEqual(self.kept(out), [True, True])
+
+    def test_videos_bypass_the_total_gate_but_not_the_picture_gates(self):
+        refs = self.refs("portrait", "sheet")
+        cond = self.cond(2)
+        cond[0][1]["minimax_refs"].append({"kind": "video", "latent_t": 5})
+        saved = (cp._video_frames, cp.video_keep)
+        cp._video_frames = lambda vid, n: (torch.zeros(9, 32, 32, 3), 32, 32)
+        cp.video_keep = lambda frames, t, drop: torch.ones(t, 1, 1, dtype=torch.bool)
+        try:
+            import comfy_extras  # noqa: F401
+            have = True
+        except Exception:      # noqa: BLE001
+            have = False
+        try:
+            if have:
+                out = cp.attach_keep(cond, refs, 1280, 720, ref_videos={"v": object()}, length=121)
+                self.assertEqual([("keep" in b) for b in out[0][1]["minimax_refs"]], [False, True, True])
+        finally:
+            cp._video_frames, cp.video_keep = saved
 
 
 if __name__ == "__main__":

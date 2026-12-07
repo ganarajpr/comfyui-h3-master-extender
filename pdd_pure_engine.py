@@ -3972,26 +3972,31 @@ class MasterEngine:
         self.semantic_bridge_alpha = float(alpha)
         self.semantic_bridge_match = str(magnitude_match or "per_token")
 
-    def _ref2va(self, *, width, height, length, ref_images=None, ref_videos=None, **kw):
+    def _ref2va(self, *, width, height, length, ref_images=None, ref_videos=None, skip_image_indices=None, **kw):
         """Core MiniMaxH3ReferenceToVideo with this render's ref_image_size; with ref_codec_prune the
         reference blocks also carry codec keep masks (and the runtime patch is installed first).
 
         ref_image_size "max" decouples the two consumers of the resized pictures: core feeds the SAME resized images to Qwen3-VL
         (vision tokens, +37 s and thousands of extra conditioning tokens at 2304x1312) and to the VAE (the minimax_refs blocks). Here
-        Qwen3-VL keeps the "match" size, and only the VAE image blocks are encoded at "max" (then pruned by the codec mask when on)."""
+        Qwen3-VL keeps the "match" size, and only the VAE image blocks are encoded at "max" (then pruned by the codec mask when on).
+
+        Pruning is gated (codec_prune.MIN_*): a light reference set (< MIN_TOTAL_TOKENS picture tokens, no reference video) never touches
+        the reader or the runtime patch, and `skip_image_indices` (0-based positions in the non-None ref_images: the continuity frames)
+        are never pruned."""
         size_mode = getattr(self, "ref_image_size", "match")
+        prune = bool(getattr(self, "ref_codec_prune", False)) and codec_prune.should_prune(ref_images, width, height, size_mode, ref_videos=ref_videos)
         vae = kw.get("vae")
         images = [img for img in (ref_images or {}).values() if img is not None]
         decouple = size_mode == "max" and bool(images) and vae is not None
         if not decouple:
             out = MiniMaxH3ReferenceToVideo.execute(width=width, height=height, length=length, ref_image_size=size_mode,
                                                     ref_images=ref_images, ref_videos=ref_videos, **kw)
-            if not getattr(self, "ref_codec_prune", False):
+            if not prune:
                 return out
             codec_prune.ensure_reader()
             codec_prune.install()
             cond = codec_prune.attach_keep(_safe_get_output(out, 0, "positive"), ref_images, width, height, size_mode,
-                                           ref_videos=ref_videos, length=length)
+                                           ref_videos=ref_videos, length=length, skip_image_indices=skip_image_indices)
             return cond, _safe_get_output(out, 1, "latent")
 
         has_videos = any(v is not None for v in (ref_videos or {}).values())
@@ -4023,10 +4028,11 @@ class MasterEngine:
         _LOG.info("[ref2va] ref_image_size=max: Qwen3-VL encoded at match (%dx%d), %d VAE ref image(s) encoded at max",
                   width, height, len(max_blocks))
         latent = _safe_get_output(out, 1, "latent")
-        if getattr(self, "ref_codec_prune", False):
+        if prune:
             codec_prune.ensure_reader()
             codec_prune.install()
-            new_cond = codec_prune.attach_keep(new_cond, ref_images, width, height, "max", ref_videos=ref_videos, length=length)
+            new_cond = codec_prune.attach_keep(new_cond, ref_images, width, height, "max", ref_videos=ref_videos, length=length,
+                                               skip_image_indices=skip_image_indices)
         return new_cond, latent
 
     def _pass1_from_pass2(self, out_p2, ref_images, w1, h1, frame_count, clip_index):
@@ -4051,6 +4057,8 @@ class MasterEngine:
         prune = bool(getattr(self, "ref_codec_prune", False))
         for slot, img in zip(image_slots, images):
             h, w = img.shape[1], img.shape[2]
+            # the pass-2 block decides: a picture pass 2 left whole (light set, continuity frame, small, smooth) stays whole here
+            had_keep = blocks[slot].get("keep") is not None
             if size_mode == "max":
                 # "max" sizing does not depend on the generation size: the pass-2 block (keep mask included) is already right
                 continue
@@ -4060,11 +4068,16 @@ class MasterEngine:
             resized = _resize(img[:1], tw, th, "disabled")
             blocks[slot] = {"kind": "image", "latent_h": th // 16, "latent_w": tw // 16,
                             "latent": self.vae.encode(resized)}
-            if prune:
+            if prune and had_keep and (tw // 32) * (th // 32) >= codec_prune.MIN_PICTURE_TOKENS:
                 keep = codec_prune.picture_keep(resized)
-                blocks[slot]["keep"] = keep
-                _LOG.info("[codecprune] pass-1 picture %dx%d: kept %d/%d tokens (%.1f%%)", tw, th,
-                          int(keep.sum()), keep.numel(), 100.0 * float(keep.float().mean()))
+                frac = float(keep.float().mean())
+                if frac < codec_prune.MIN_PICTURE_KEEP_FRAC:
+                    _LOG.info("[codecprune] pass-1 picture %dx%d: skipped (%.1f%% kept < %.0f%% floor)", tw, th, 100.0 * frac,
+                              100.0 * codec_prune.MIN_PICTURE_KEEP_FRAC)
+                else:
+                    blocks[slot]["keep"] = keep
+                    _LOG.info("[codecprune] pass-1 picture %dx%d: kept %d/%d tokens (%.1f%%)", tw, th,
+                              int(keep.sum()), keep.numel(), 100.0 * frac)
         cond_p1 = [[t.clone() if torch.is_tensor(t) else t, dict(d)] for t, d in cond]
         if blocks:
             cond_p1 = node_helpers.conditioning_set_values(cond_p1, {"minimax_refs": blocks})
@@ -5035,6 +5048,7 @@ class MasterEngine:
 
         # Chain memory: the previous clip's last frame that shows the people, one free picture slot, labelled in the prompt.
         # Every later encode below uses this prompt (the CFG negative keeps its own text).
+        continuity_keys = set()      # ref_images slots injected by continuity (memory picture, last-frame guide): never codec-pruned
         if memory_frame is not None:
             if len(ref_images) >= 9:
                 _LOG.warning("Clip %d: chain memory skipped, all nine picture slots are in use", clip_index + 1)
@@ -5043,6 +5057,7 @@ class MasterEngine:
                     key = f"ref_image_{index}"
                     if key not in ref_images:
                         ref_images[key] = memory_frame
+                        continuity_keys.add(key)
                         break
                 picture_number = list(ref_images).index(key) + 1
                 subject_number = chain_memory.next_subject_number(prompt)
@@ -5055,7 +5070,9 @@ class MasterEngine:
                 key = f"ref_image_{index}"
                 if key not in ref_images:
                     ref_images[key] = last_frame_guide
+                    continuity_keys.add(key)
                     break
+        continuity_skip = frozenset(n for n, k in enumerate(k for k, v in ref_images.items() if v is not None) if k in continuity_keys)
         _LOG.debug("Clip %d: %d reference picture(s)%s", clip_index + 1, len(ref_images),
                    " (the last is the previous clip's last frame)" if last_frame_guide is not None else "")
 
@@ -5107,6 +5124,7 @@ class MasterEngine:
                 height=enc_h,
                 length=frame_count,
                 ref_images=ref_images,
+                skip_image_indices=continuity_skip,
                 ref_videos=ref_videos or None,
                 ref_video_audios=ref_video_audios or None,
                 ref_audios=ref_audios or None,
@@ -5122,6 +5140,7 @@ class MasterEngine:
                 height=h1,
                 length=frame_count,
                 ref_images=ref_images,
+                skip_image_indices=continuity_skip,
                 ref_videos=ref_videos or None,
                 ref_video_audios=ref_video_audios or None,
                 ref_audios=ref_audios or None,
@@ -5144,6 +5163,7 @@ class MasterEngine:
                 height=h1,
                 length=frame_count,
                 ref_images=ref_images,
+                skip_image_indices=continuity_skip,
                 ref_videos=ref_videos or None,
                 ref_video_audios=ref_video_audios or None,
                 ref_audios=ref_audios or None,
@@ -5219,6 +5239,7 @@ class MasterEngine:
                 height=h2,
                 length=frame_count,
                 ref_images=ref_images,
+                skip_image_indices=continuity_skip,
                 ref_videos=ref_videos or None,
                 ref_video_audios=ref_video_audios or None,
                 ref_audios=ref_audios or None,

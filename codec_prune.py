@@ -36,6 +36,14 @@ _READER_EXE = os.path.join(_HERE, "bin", "codec_reader.exe")
 REF_SEGMENT_KINDS = ("ref_img", "ref_audio")
 VIDEO_DROP = 0.70
 
+# Smart gating. Pruning only pays on heavy reference sets and only helps textured pictures:
+#  * a light clip (1-3 normal pictures, a few thousand ref tokens against ~84k in pass 2) saves ~0 s and still pays the x264 reader;
+#  * smooth portraits fall to ~21-24 % kept tokens, which costs the face its identity;
+#  * continuity frames (the previous clip's last frame / memory picture) must keep their smooth shadows, or the join seam crushes.
+MIN_TOTAL_TOKENS = 5000        # total dense picture tokens below this (and no reference video) = no pruning at all, reader untouched
+MIN_PICTURE_TOKENS = 1500      # a picture with fewer dense tokens ((tw // 32) * (th // 32)) is never pruned: 736x1184 = 851, 1280x736 = 920
+MIN_PICTURE_KEEP_FRAC = 0.35   # a picture whose codec mask keeps less than this is left whole (smooth portrait skin)
+
 _reader_ready = False
 _patched = False
 _orig_layout_init = None
@@ -196,30 +204,73 @@ def _video_frames(video_frames, frame_count):
     return frames[:n], cw, ch
 
 
+def picture_tokens(img, width, height, ref_image_size="match"):
+    """Dense packed-layout tokens of one reference picture at its resized size: (tw // 32) * (th // 32)."""
+    tw, th = picture_size(img, width, height, ref_image_size)
+    return (tw // 32) * (th // 32)
+
+
+def total_picture_tokens(ref_images, width, height, ref_image_size="match"):
+    return sum(picture_tokens(img, width, height, ref_image_size) for img in (ref_images or {}).values() if img is not None)
+
+
+def should_prune(ref_images, width, height, ref_image_size="match", ref_videos=None, min_total_tokens=MIN_TOTAL_TOKENS):
+    """Is pruning worth running for this reference set? Always with a reference video; otherwise only when the pictures'
+    dense tokens add up to min_total_tokens. False means the caller must not touch the reader or install the runtime patch."""
+    if any(v is not None for v in (ref_videos or {}).values()):
+        return True
+    images = [img for img in (ref_images or {}).values() if img is not None]
+    if not images:
+        return False
+    return total_picture_tokens(ref_images, width, height, ref_image_size) >= int(min_total_tokens)
+
+
 def attach_keep(cond, ref_images, width, height, ref_image_size="match", ref_videos=None, length=None,
-                video_drop=VIDEO_DROP):
+                video_drop=VIDEO_DROP, skip_image_indices=None, min_total_tokens=MIN_TOTAL_TOKENS,
+                min_picture_tokens=MIN_PICTURE_TOKENS, min_keep_frac=MIN_PICTURE_KEEP_FRAC):
     """Return `cond` with "keep" masks on its image (and video) reference blocks.
 
     cond comes from the core MiniMaxH3ReferenceToVideo called with the same ref_images / width /
     height / ref_image_size (and ref_videos / length when videos are pruned). The conditioning and
     its blocks are copied, never mutated: a cached conditioning stays as it was.
+
+    Gating (see MIN_*): with no reference video and fewer than min_total_tokens picture tokens, cond comes back untouched. A picture
+    is left whole (no "keep" key) when its index in the non-None ref_images list is in `skip_image_indices` (continuity frames), when
+    it has fewer than min_picture_tokens dense tokens, or when its mask keeps less than min_keep_frac.
     """
     try:
         blocks = list(cond[0][1].get("minimax_refs") or [])
     except (TypeError, IndexError, AttributeError, KeyError):
         return cond
     images = [img for img in (ref_images or {}).values() if img is not None]
+    videos = [v for v in (ref_videos or {}).values() if v is not None]
+    if not videos:
+        total = total_picture_tokens(ref_images, width, height, ref_image_size)
+        if total < int(min_total_tokens):
+            _LOG.info("[codecprune] skipped: %d total ref tokens < %d threshold", total, int(min_total_tokens))
+            return cond
+    skip = set(int(i) for i in (skip_image_indices or ()))
     image_idx = [i for i, b in enumerate(blocks) if b.get("kind") == "image"]
     if len(image_idx) != len(images):
         raise RuntimeError("codec prune: %d image blocks for %d reference pictures" % (len(image_idx), len(images)))
-    for slot, img in zip(image_idx, images):
+    for n, (slot, img) in enumerate(zip(image_idx, images)):
         resized, tw, th = resized_picture(img, width, height, ref_image_size)
+        dense = (tw // 32) * (th // 32)
+        if n in skip:
+            _LOG.info("[codecprune] picture %dx%d: skipped (continuity frame, never pruned)", tw, th)
+            continue
+        if dense < int(min_picture_tokens):
+            _LOG.info("[codecprune] picture %dx%d: skipped (%d tokens < %d floor)", tw, th, dense, int(min_picture_tokens))
+            continue
         keep = picture_keep(resized)
+        frac = float(keep.float().mean())
+        if frac < float(min_keep_frac):
+            _LOG.info("[codecprune] picture %dx%d: skipped (%.1f%% kept < %.0f%% floor)", tw, th, 100.0 * frac, 100.0 * float(min_keep_frac))
+            continue
         blocks[slot] = {**blocks[slot], "keep": keep}
         _LOG.info("[codecprune] picture %dx%d: kept %d/%d tokens (%.1f%%)", tw, th,
-                  int(keep.sum()), keep.numel(), 100.0 * float(keep.float().mean()))
+                  int(keep.sum()), keep.numel(), 100.0 * frac)
 
-    videos = [v for v in (ref_videos or {}).values() if v is not None]
     video_idx = [i for i, b in enumerate(blocks) if b.get("kind") in ("video", "video_audio")]
     if videos:
         if len(video_idx) != len(videos) or length is None:
