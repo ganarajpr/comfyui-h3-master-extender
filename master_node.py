@@ -1499,8 +1499,25 @@ class MiniMaxH3MasterExtender:
             # insert is cut off the CONTEXT latents only. previous_proxy / previous_draft stay whole (they feed the disk join
             # and the final decode); the clip itself is kept whole and joined exactly as before.
             ctx_latent, ctx_draft = previous_proxy, previous_draft
+            engine._uf_ctx_tail = None          # per clip: set only when this clip's context was truncated (see below)
+            engine._uf_ctx_truncated = False
             if cm_context and i > 0:
                 ctx_latent, cinfo = chain_memory.truncate_context_latent_info(previous_proxy, memory_tail_frames, int(context_length))
+                if cinfo["applied"]:
+                    # The truncated latent is a new tensor: register the DWD frames that END at its last frame under its key, or the clean
+                    # context (the DWD pixels re-encoded, issue #21) would fall back to the raw uncleaned DWD latent.
+                    try:
+                        trunc_tail = motion_context_disk.register_dwd_truncated_tail(
+                            _streams_from_latent(previous_proxy, "previous_proxy")[0], _streams_from_latent(ctx_latent, "ctx_latent")[0],
+                            int(cinfo["context_end_frame"]))
+                    except Exception as exc:
+                        trunc_tail = None
+                        _LOG.warning("Clip %d: could not register the truncated DWD tail (%s)", i + 1, exc)
+                    if trunc_tail is not None:
+                        _LOG.info("Clip %d: pi-H3 context: registered %d truncated DWD tail frames ending at frame %d for chain memory context",
+                                  i + 1, int(trunc_tail.shape[0]), int(cinfo["context_end_frame"]))
+                        engine._uf_ctx_tail = trunc_tail
+                        engine._uf_ctx_truncated = True
                 if previous_draft is not None and cinfo["applied"]:
                     ctx_draft = chain_memory.truncate_context_latent(previous_draft, memory_tail_frames, int(context_length))
                 _LOG.info("Clip %d: chain memory %s: context from the previous clip's frames up to %d (tail asked %d frames, dropped %d frames = %d latent steps)%s",

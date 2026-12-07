@@ -245,6 +245,261 @@ class LutOnly(unittest.TestCase):
         self.assertIn("LUT only (no HF blur)", SRC)
 
 
+class ScenecutSafeSeam(unittest.TestCase):
+    """boundary_offset_decay and seam_hf_ease_inplace across cuts, blacks, whites and sharpness pops."""
+
+    def test_boundary_offset_decay_skips_a_scene_cut(self):
+        prev, cur = torch.full((4, 16, 16, 3), 0.80), torch.full((20, 16, 16, 3), 0.30)
+        before = cur.clone()
+        self.assertIsNone(ufo.boundary_offset_decay(prev, cur))
+        self.assertTrue(torch.equal(cur, before), "a hard cut is never offset")
+        # just under the threshold still corrects
+        cur2 = torch.full((20, 16, 16, 3), 0.80 - ufo.CUT_SEAM_MAD + 0.01)
+        self.assertIsNotNone(ufo.boundary_offset_decay(prev, cur2))
+
+    def test_boundary_offset_decay_keeps_pure_blacks_and_whites(self):
+        prev = torch.full((4, 64, 64, 3), 0.50)
+        cur = torch.full((60, 64, 64, 3), 0.44)
+        cur[:, :4, :4] = 0.0          # pure black patch
+        cur[:, 56:, 56:] = 1.0        # pure white patch
+        off = ufo.boundary_offset_decay(prev, cur, hold_frames=12, decay_frames=36)
+        self.assertEqual(float(cur[:, :4, :4].max()), 0.0, "blacks never lift into grey")
+        self.assertEqual(float(cur[:, 56:, 56:].min()), 1.0, "whites never clip flat or dim")
+        mid = cur[:, 30:34, 30:34]
+        self.assertGreater(float(off[0]), 0.0)
+        self.assertAlmostEqual(float(mid[0].mean()), 0.44 + float(off[0]), delta=1e-5)    # midtones are corrected in full
+        self.assertAlmostEqual(float(mid[59].mean()), 0.44, delta=1e-5)         # and decay back to the clip's own value
+        # shadows ramp in: a 0.04 pixel gets half the offset
+        shadow = torch.full((10, 64, 64, 3), 0.44)
+        shadow[:, :4, :4] = 0.04
+        ufo.boundary_offset_decay(prev, shadow, hold_frames=12, decay_frames=36)
+        self.assertAlmostEqual(float(shadow[0, 0, 0, 0]) - 0.04, 0.06 * 0.5, delta=1e-5)
+
+    def sharp_pair(self, jump):
+        base = _frames(t=40, seed=2, tex_amp=0.2)
+        prev = base[:8].clone()
+        cur = _sharpen(base[8:], jump)
+        return prev, cur
+
+    def test_seam_hf_ease_reduces_the_pop_and_leaves_the_body_bit_identical(self):
+        prev, cur = self.sharp_pair(2.0)
+        self.assertGreater(ufo.lap_variance(cur[:4]), ufo.lap_variance(prev[-4:]) * 1.12)
+        before = cur.clone()
+        a0 = ufo.seam_hf_ease_inplace(prev, cur, ease_frames=12, max_a=0.6)
+        self.assertGreater(a0, 0.01)
+        self.assertLessEqual(a0, 0.6)
+        self.assertLess(ufo.lap_variance(cur[:1]), ufo.lap_variance(before[:1]))      # frame 0 is softer
+        self.assertEqual(float((cur[12:] - before[12:]).abs().max()), 0.0)            # frames 12+ are bit-identical
+        self.assertTrue(torch.equal(cur[12:], before[12:]))
+        self.assertGreater(float((cur[0] - before[0]).abs().max()), 0.0)
+        # the ease fades out: frame 0 changes more than frame 8, which changes more than frame 11
+        d = [float((cur[i] - before[i]).abs().mean()) for i in (0, 8, 11)]
+        self.assertGreater(d[0], d[1])
+        self.assertGreater(d[1], d[2])
+        self.assertEqual(cur.shape[0], before.shape[0])
+
+    def test_seam_hf_ease_skips_cuts_and_non_pops(self):
+        prev, cur = self.sharp_pair(2.0)
+        before = cur.clone()
+        cut = torch.full_like(prev, 0.9)                                      # the previous clip ended on a very different shot
+        self.assertEqual(ufo.seam_hf_ease_inplace(cut, cur), 0.0)
+        self.assertTrue(torch.equal(cur, before))
+        prev2, cur2 = self.sharp_pair(0.0)                                    # no sharpness difference
+        b2 = cur2.clone()
+        self.assertEqual(ufo.seam_hf_ease_inplace(prev2, cur2), 0.0)
+        self.assertTrue(torch.equal(cur2, b2))
+        self.assertEqual(ufo.seam_hf_ease_inplace(prev, cur[:3]), 0.0)         # too few frames
+        self.assertEqual(ufo.seam_hf_ease_inplace(prev[:1], cur), 0.0)
+        self.assertEqual(ufo.seam_hf_ease_inplace(None, cur), 0.0)
+        flat = torch.full((8, 16, 16, 3), 0.5)                                # ref_lv <= 1: nothing to match
+        self.assertEqual(ufo.seam_hf_ease_inplace(flat, torch.full((20, 16, 16, 3), 0.5)), 0.0)
+
+
+class IntraWindowCuts(unittest.TestCase):
+    OVERLAP = 22
+
+    def shots(self):
+        a = _frames(t=80, seed=1, tex_amp=0.02)
+        b = (_frames(t=80, seed=7, tex_amp=0.02) * 0.4)          # a very different, darker shot
+        return a, b
+
+    def test_trim_helpers(self):
+        a, b = self.shots()
+        clip = torch.cat([a[:8], b[:8]])                          # a cut between index 7 and 8
+        self.assertEqual(ufo._trim_before_first_cut(clip).shape[0], 8)
+        self.assertEqual(ufo._trim_after_last_cut(clip).shape[0], 8)
+        self.assertTrue(torch.equal(ufo._trim_before_first_cut(clip), a[:8]))
+        self.assertTrue(torch.equal(ufo._trim_after_last_cut(clip), b[:8]))
+        self.assertEqual(ufo._trim_before_first_cut(a[:8]).shape[0], 8)           # no cut: untouched
+        self.assertEqual(ufo._trim_after_last_cut(a[:8]).shape[0], 8)
+        self.assertEqual(ufo._trim_before_first_cut(a[:1]).shape[0], 1)
+
+    def test_a_cut_inside_the_fit_window_does_not_poison_the_lut(self):
+        a, b = self.shots()
+        ref = a[:40].clone()
+        clean = a[:60].clone()
+        clean = (clean * 0.97 + 0.01).clamp(0, 1)                    # a mild drift of the same shot
+        cut = clean.clone()
+        cut[self.OVERLAP + 2 + 8:] = b[self.OVERLAP + 2 + 8:60]       # camera cut at +8 inside pixels[overlap+2 : overlap+18]
+        x_clean, x_cut = clean.clone(), cut.clone()
+        i_clean = ufo.stabilize_dwd_overlap_frames(x_clean, ref, self.OVERLAP, hf_max=0.0)
+        i_cut = ufo.stabilize_dwd_overlap_frames(x_cut, ref, self.OVERLAP, hf_max=0.0)
+        self.assertTrue(i_cut["applied"], i_cut)
+        # the LUT is fitted on the 8 pre-cut frames only: it matches what the clean clip got from its first 8-frame prefix
+        prefix = clean.clone()
+        prefix[self.OVERLAP + 2 + 8:] = clean[self.OVERLAP + 2 + 8:]
+        lut_prefix = ufo.fit_cdf_lut(ufo._histograms(clean[self.OVERLAP + 2:self.OVERLAP + 10])[0], ufo._histograms(ref[-16:])[0])
+        self.assertTrue(np.allclose(i_cut["lut"][0], lut_prefix, atol=1e-6) or float(np.abs(i_cut["lut"][0] - i_clean["lut"][0]).max()) < 4.0)
+        # without the trim a dark second shot would drag the LUT far from the clean one
+        poisoned = ufo.fit_cdf_lut(ufo._histograms(cut[self.OVERLAP + 2:self.OVERLAP + 18])[0], ufo._histograms(ref[-16:])[0])
+        self.assertGreater(float(np.abs(poisoned - i_clean["lut"][0]).max()), float(np.abs(i_cut["lut"][0] - i_clean["lut"][0]).max()))
+
+    def test_a_late_cut_in_the_reference_tail_is_trimmed(self):
+        a, b = self.shots()
+        ref = torch.cat([b[:24], a[:16]])                            # the previous clip cut to shot A 16 frames before its end
+        pix = (a[:60] * 0.97 + 0.01).clamp(0, 1)
+        info = ufo.stabilize_dwd_overlap_frames(pix.clone(), ref, self.OVERLAP, hf_max=0.0)
+        self.assertTrue(info["applied"], info)
+        self.assertLess(float(abs(info["luma_diff"])), 0.05)          # compared against shot A only, not the dark shot B
+
+    def test_too_few_clean_frames_skip_as_an_intra_window_cut(self):
+        a, b = self.shots()
+        pix = a[:60].clone()
+        pix[self.OVERLAP + 2 + 1:] = b[self.OVERLAP + 2 + 1:60]       # cut after only 2 usable fit frames
+        before = pix.clone()
+        info = ufo.stabilize_dwd_overlap_frames(pix, a[:40].clone(), self.OVERLAP, hf_max=0.0)
+        self.assertFalse(info["applied"])
+        self.assertTrue(info["lut_skipped"])
+        self.assertEqual(info["reason"], "scene cut (intra-window cut)")
+        self.assertTrue(torch.equal(pix, before))
+        # a reference that ends just after a cut is a different shot from the new clip: caught by the seam guard (or the trim)
+        info = ufo.stabilize_dwd_overlap_frames(a[:60].clone(), torch.cat([a[:38], b[:2]]), self.OVERLAP, hf_max=0.0)
+        self.assertFalse(info["applied"])
+        self.assertTrue(info["reason"].startswith("scene cut"))
+
+    def test_a_cut_right_at_the_first_output_frame_is_caught(self):
+        a, b = self.shots()
+        pix = torch.cat([a[:22], b[:38]])                             # frame +0 (pixels[overlap]) is already shot B
+        before = pix.clone()
+        info = ufo.stabilize_dwd_overlap_frames(pix, a[:40].clone(), self.OVERLAP, hf_max=0.0)
+        self.assertFalse(info["applied"])
+        self.assertTrue(info["lut_skipped"])
+        self.assertGreater(info["seam_mad"], ufo.CUT_SEAM_MAD)
+        self.assertTrue(torch.equal(pix, before))
+
+
+class DwdRegistry(unittest.TestCase):
+    """motion_context_disk's DWD frame registry (register_dwd_frames / register_dwd_truncated_tail), exec'd from source."""
+
+    def setUp(self):
+        import collections
+        import hashlib
+        import threading
+        disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
+        tree = ast.parse(disk)
+        want = {"dwd_latent_key", "_video_t", "_pair_previous_tail_frames", "register_dwd_frames", "register_dwd_truncated_tail",
+                "clear_dwd_frames", "_take_dwd_full", "_dwd_tail", "_dwd_xfade_frames"}
+        body = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in want)
+                or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in ("PAIR_PREVIOUS_TAIL_T", "_DWD_MAX_ENTRIES") for t in n.targets))]
+
+        def frames_from_video_t(t):          # the H3 VAE grid: latent steps follow the cycle 1, 4, 4, 4, 4
+            return sum((1, 4, 4, 4, 4)[i % 5] for i in range(int(t)))
+        self.ns = {"torch": torch, "collections": collections, "hashlib": hashlib, "threading": threading, "log": logging.getLogger("t"),
+                   "_frames_from_video_t": frames_from_video_t, "_DWD_FRAMES": collections.OrderedDict(), "_DWD_LOCK": threading.Lock()}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), "motion_context_disk.py", "exec"), self.ns)
+        self.n = self.ns
+        self.fv = frames_from_video_t
+
+    def clip(self, t, seed):
+        g = torch.Generator().manual_seed(seed)
+        video = torch.randn(1, 4, t, 2, 2, generator=g)
+        frames = torch.rand(self.fv(t), 4, 4, 3, generator=g)
+        return video, frames
+
+    def test_full_u8_is_kept_on_the_newest_entry_only(self):
+        reg, frames_ = self.n["register_dwd_frames"], self.n["_DWD_FRAMES"]
+        clips = [self.clip(20, s) for s in (1, 2, 3)]
+        for v, f in clips:
+            self.assertTrue(reg(v, f))
+        entries = [frames_[self.n["dwd_latent_key"](v)] for v, _ in clips]
+        self.assertIsNone(entries[0]["full_u8"])
+        self.assertIsNone(entries[1]["full_u8"])
+        self.assertEqual(entries[2]["full_u8"].dtype, torch.uint8)
+        self.assertTrue(torch.allclose(entries[2]["full_u8"].float() / 255.0, clips[2][1], atol=1 / 255 / 2 + 1e-6))
+        self.n["clear_dwd_frames"]()
+        self.assertEqual(len(frames_), 0)
+
+    def test_entries_store_the_join_metadata_and_the_cap_is_six(self):
+        self.assertEqual(self.n["_DWD_MAX_ENTRIES"], 6)
+        reg, frames_ = self.n["register_dwd_frames"], self.n["_DWD_FRAMES"]
+        v, f = self.clip(20, 1)
+        reg(v, f, xfade_frames=4, skip_seam_correct=True)
+        e = frames_[self.n["dwd_latent_key"](v)]
+        self.assertEqual((e["xfade_frames"], e["skip_seam_correct"]), (4, True))
+        v2, f2 = self.clip(20, 2)
+        reg(v2, f2)
+        e2 = frames_[self.n["dwd_latent_key"](v2)]
+        self.assertEqual((e2["xfade_frames"], e2["skip_seam_correct"]), (0, False))
+        for s in range(10, 20):
+            reg(*self.clip(20, s))
+        self.assertEqual(len(frames_), 6)
+
+    def test_truncated_tail_is_exactly_the_frames_ending_at_the_context_end(self):
+        reg, trunc = self.n["register_dwd_frames"], self.n["register_dwd_truncated_tail"]
+        v, f = self.clip(20, 1)                                   # 20 latent steps
+        reg(v, f)
+        tv = v[:, :, :15]                                         # chain memory dropped 5 steps = one 17-frame cycle
+        end = self.fv(15)
+        tail_len = min(end, self.n["_pair_previous_tail_frames"](15))
+        self.assertLess(tail_len, end)
+        # the full float pixels are still there (before the clip's own final decode)
+        got = trunc(v, tv, end)
+        self.assertTrue(torch.equal(got, f[end - tail_len:end]))
+        self.assertTrue(torch.equal(self.n["_dwd_tail"](tv), got), "the truncated latent's key now resolves to its tail")
+        # after _take_dwd_full released the float pixels, the 8-bit copy still serves the slice (within 1/255)
+        self.n["_take_dwd_full"](v)
+        tv2 = v[:, :, :10]
+        end2 = self.fv(10)
+        got2 = trunc(v, tv2, end2)
+        n2 = got2.shape[0]
+        self.assertTrue(torch.allclose(got2, f[end2 - n2:end2], atol=1 / 255 / 2 + 1e-6))
+        self.assertEqual(got2.dtype, torch.float32)
+        self.assertGreaterEqual(float(got2.min()), 0.0)
+        self.assertLessEqual(float(got2.max()), 1.0)
+        e = self.n["_DWD_FRAMES"][self.n["dwd_latent_key"](tv2)]
+        self.assertEqual((e["full"], e["full_u8"], e["xfade_frames"], e["skip_seam_correct"]), (None, None, 0, False))
+
+    def test_truncated_tail_returns_none_when_nothing_fits(self):
+        reg, trunc = self.n["register_dwd_frames"], self.n["register_dwd_truncated_tail"]
+        v, f = self.clip(20, 1)
+        tv = v[:, :, :15]
+        self.assertIsNone(trunc(v, tv, self.fv(15)))             # clip never registered
+        reg(v, f)
+        self.assertIsNone(trunc(v, tv, 0))
+        self.assertIsNone(trunc(v, tv, int(f.shape[0]) + 5))     # end beyond the clip
+        # a newer clip evicts the u8 copy: with the float pixels also gone there is nothing to slice
+        self.n["_take_dwd_full"](v)
+        reg(*self.clip(20, 2))
+        self.assertIsNone(trunc(v, tv, self.fv(15)))
+
+    def test_pair_decode_hands_skip_seam_correct_to_the_render(self):
+        disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
+        i = disk.index("def _dwd_pair_decoded")
+        self.assertIn('meta["skip_seam_correct"] = bool(entry.get("skip_seam_correct", False))', disk[i:i + 2500])
+
+    def test_master_node_registers_the_truncated_tail_and_resets_the_flags_per_clip(self):
+        node = (ROOT / "master_node.py").read_text(encoding="utf-8")
+        i = node.index("ctx_latent, ctx_draft = previous_proxy, previous_draft")
+        block = node[i:node.index("engine.chain_memory_pick =", i)]
+        self.assertLess(block.index("engine._uf_ctx_tail = None"), block.index("truncate_context_latent_info"))
+        self.assertLess(block.index("engine._uf_ctx_truncated = False"), block.index("truncate_context_latent_info"))
+        self.assertIn('motion_context_disk.register_dwd_truncated_tail(', block)
+        self.assertIn('int(cinfo["context_end_frame"])', block)
+        self.assertIn("registered %d truncated DWD tail frames ending at frame %d for chain memory context", block)
+        self.assertIn("engine._uf_ctx_tail = trunc_tail", block)
+        self.assertIn("engine._uf_ctx_truncated = True", block)
+
+
 class RecipeAliases(unittest.TestCase):
     OLD = {mix: [f"UltraFrame \u00b7 {mix} pi-H3 1.5 + v2 {k}" for k in ("polish (recommended)", "polish + RealismSlider (photoreal)", "polish + Audio-Post 320p 8-step CFG4")]
            for mix in ("50/50", "70/30")}
@@ -312,15 +567,18 @@ class RecipeAliases(unittest.TestCase):
 class ChainStabModes(unittest.TestCase):
     """lut_hf false = boundary crossfade only: the LUT / HF stabilizer is never called but xfade_frames still reaches register_dwd_frames."""
 
-    def build(self, cfg):
+    def build(self, cfg, info=None):
         tree = ast.parse(SRC)
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
         fns = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ("_collect_dwd_pixels", "_stabilize_dwd_pixels")]
         self.calls = []
         self.registered = []
+        self.skips = []
+        self.refs = []
         calls = self.calls
+        info = info or {"applied": True, "hf_a": 0.1, "src_lap_v": 1, "ref_lap_v": 1, "target_lap_v": 1}
         fake_ufo = types.SimpleNamespace(
-            stabilize_dwd_overlap_frames=lambda *a, **k: (calls.append(("stabilize", a[2], a[3], a[5])), {"applied": True, "hf_a": 0.1, "src_lap_v": 1, "ref_lap_v": 1, "target_lap_v": 1})[1],
+            stabilize_dwd_overlap_frames=lambda *a, **k: (calls.append(("stabilize", a[2], a[3], a[5])), self.refs.append(a[1]), info)[2],
             tail_floor_lap_v=lambda frames: (calls.append(("floor",)), 7.0)[1])
         pix = torch.rand(30, 8, 8, 3)
         dwd = types.SimpleNamespace(DWD_PIXELS={"fp": pix}, latent_fingerprint=lambda v: "fp")
@@ -329,14 +587,67 @@ class ChainStabModes(unittest.TestCase):
               "_streams_from_latent": lambda latent, name: (latent["video"], None)}
         exec(compile(ast.fix_missing_locations(ast.Module(body=fns, type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
 
-        def sink(video, pixels, xfade_frames=None):
+        def sink(video, pixels, xfade_frames=None, skip_seam_correct=False):
             self.registered.append(xfade_frames)
+            self.skips.append(skip_seam_correct)
             return True
         eng = types.SimpleNamespace(chain_overlap_stab=cfg, dwd_sink=sink, _uf_overlap=22, _uf_prev_tail=None, _uf_floor_lap_v=None, pih3_audio_post=None,
-                                    _last_dwd_frames=None)
+                                    _last_dwd_frames=None, _uf_ctx_tail=None, _uf_ctx_truncated=False)
         eng._stabilize_dwd_pixels = types.MethodType(ns["_stabilize_dwd_pixels"], eng)
         eng._collect = types.MethodType(ns["_collect_dwd_pixels"], eng)
         return eng, pix
+
+    def run_clips(self, eng, n=2):
+        for clip_index in range(n):
+            eng._collect({"video": "v"}, clip_index)
+            eng._collect.__func__.__globals__["pih3_dwd_module"](None).DWD_PIXELS["fp"] = torch.rand(30, 8, 8, 3)
+
+    LUT_ONLY = {"lut_hf": True, "hf_radius": 2.0, "hf_max": 0.0, "xfade_frames": 4}
+
+    def test_continuous_join_gets_the_crossfade_and_skips_the_legacy_seam_correction(self):
+        eng, _ = self.build(dict(self.LUT_ONLY))
+        self.run_clips(eng)
+        self.assertEqual((self.registered, self.skips), ([None, 4], [False, True]))
+
+    def test_scene_cut_gets_no_crossfade_and_no_legacy_seam_correction(self):
+        eng, _ = self.build(dict(self.LUT_ONLY), info={"applied": False, "lut_skipped": True, "reason": "scene cut (mad=0.3)"})
+        self.run_clips(eng)
+        # xfade 0 (so no boundary_offset_decay) AND skip_seam_correct (so no legacy _correct_current_segment either)
+        self.assertEqual((self.registered, self.skips), ([None, None], [False, True]))
+
+    def test_failed_or_impossible_fit_is_treated_like_a_cut(self):
+        eng, _ = self.build(dict(self.LUT_ONLY), info={"applied": False, "reason": "tail shorter than the overlap"})
+        self.run_clips(eng)
+        self.assertEqual((self.registered, self.skips), ([None, None], [False, True]))
+
+    def test_chain_memory_context_join_is_a_visual_cut_but_the_lut_uses_the_truncated_tail(self):
+        eng, _ = self.build(dict(self.LUT_ONLY))
+        eng._collect({"video": "v"}, 0)
+        eng._collect.__func__.__globals__["pih3_dwd_module"](None).DWD_PIXELS["fp"] = torch.rand(30, 8, 8, 3)
+        ctx_tail = torch.full((12, 8, 8, 3), 0.25)
+        eng._uf_ctx_tail, eng._uf_ctx_truncated = ctx_tail, True
+        eng._collect({"video": "v"}, 1)
+        self.assertIs(self.refs[-1], ctx_tail, "the LUT compares against the frames that conditioned the clip, not clip i-1's last frames")
+        self.assertEqual((self.registered, self.skips), ([None, None], [False, True]))
+        self.assertIsNone(eng._uf_ctx_tail)                      # consumed
+        self.assertFalse(eng._uf_ctx_truncated)
+
+    def test_chain_memory_join_without_lut_is_still_a_cut(self):
+        eng, _ = self.build({"lut_hf": False, "hf_radius": 2.0, "hf_max": 0.45, "xfade_frames": 4})
+        eng._uf_ctx_truncated = True
+        eng._collect({"video": "v"}, 0)
+        eng._collect.__func__.__globals__["pih3_dwd_module"](None).DWD_PIXELS["fp"] = torch.rand(30, 8, 8, 3)
+        eng._uf_ctx_truncated = True
+        eng._collect({"video": "v"}, 1)
+        self.assertEqual((self.registered[1], self.skips[1]), (None, True))
+        self.assertEqual(self.calls, [])
+
+    def test_old_sinks_without_the_new_keywords_keep_working(self):
+        eng, _ = self.build(dict(self.LUT_ONLY))
+        got = []
+        eng.dwd_sink = lambda video, pixels: (got.append(1), True)[1]
+        self.run_clips(eng)
+        self.assertEqual(got, [1, 1])
 
     def test_lut_hf_false_skips_the_stabilizer_but_passes_xfade_4(self):
         eng, pix = self.build({"lut_hf": False, "hf_radius": 2.0, "hf_max": 0.45, "xfade_frames": 4})
@@ -444,7 +755,11 @@ def _frames(t=30, h=48, w=64, seed=0, tex_amp=0.25):
     g = torch.Generator().manual_seed(seed)
     yy, xx = torch.meshgrid(torch.linspace(0, 1, h), torch.linspace(0, 1, w), indexing="ij")
     base = torch.stack([0.2 + 0.6 * xx, 0.15 + 0.6 * yy, 0.3 + 0.4 * (xx * yy)], dim=-1)
-    tex = (torch.rand(t, h, w, 3, generator=g) - 0.5) * tex_amp
+    # texture is spatial and (almost) static over time, like real video: consecutive frames differ by a small jitter only
+    # (frame-independent noise would read as a camera cut to the intra-window cut detector)
+    static = torch.rand(h, w, 3, generator=g) - 0.5
+    jitter = torch.rand(t, h, w, 3, generator=g) - 0.5
+    tex = (static.unsqueeze(0) + 0.08 * jitter) * tex_amp
     clip = (base.unsqueeze(0) + tex).clamp(0, 1)
     clip[:, :6, :8] = 0.0
     return clip
@@ -577,10 +892,11 @@ class Stabilizer(unittest.TestCase):
         i = SRC.index("def _collect_dwd_pixels")
         block = SRC[i:SRC.index("def _stabilize_dwd_pixels")]
         self.assertLess(block.index("_stabilize_dwd_pixels"), block.index("sink(video, pixels"))
-        self.assertIn('"xfade_frames" in inspect.signature(sink).parameters', block)
-        self.assertIn("else bool(sink(video, pixels))", block)
+        self.assertIn('"xfade_frames" in params', block)
+        self.assertIn('"skip_seam_correct" in params', block)
+        self.assertIn("ok = bool(sink(video, pixels, **extra))", block)
         disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
-        self.assertIn("def register_dwd_frames(video, pixels, xfade_frames=None):", disk)
+        self.assertIn("def register_dwd_frames(video, pixels, xfade_frames=None, skip_seam_correct=False):", disk)
         self.assertIn('"xfade_frames": int(xfade_frames or 0)', disk)
 
 
@@ -619,7 +935,7 @@ class CleanWindow(unittest.TestCase):
         self.assertEqual(ufo.stabilize_dwd_overlap_frames(pix[:self.OVERLAP + 8].clone(), ref, self.OVERLAP)["window"], "body")
         # the body window starts overlap + 2 and is at most 16 frames: change frames outside it and the fit does not move
         a, b = pix.clone(), pix.clone()
-        b[:self.OVERLAP + 2] = 1.0 - b[:self.OVERLAP + 2]
+        b[:self.OVERLAP] = 1.0 - b[:self.OVERLAP]          # the conditioned overlap: never read by the fit
         b[self.OVERLAP + 18:] = 0.0
         la = ufo.stabilize_dwd_overlap_frames(a, ref, self.OVERLAP)["lut"]
         lb = ufo.stabilize_dwd_overlap_frames(b, ref, self.OVERLAP)["lut"]
@@ -722,7 +1038,7 @@ class SceneCutGuard(unittest.TestCase):
 
     def test_lighting_jump_alone_skips(self):
         ref = _frames(t=40, seed=1)
-        pix = (_frames(t=60, seed=1) + 0.16).clamp(0, 1)        # same shot, +40 levels: dluma > 0.10
+        pix = (_frames(t=60, seed=1) + 0.13).clamp(0, 1)        # same shot, +33 levels: dluma > 0.10 but no hard cut at the seam
         before = pix.clone()
         info = ufo.stabilize_dwd_overlap_frames(pix, ref, self.OVERLAP)
         self.assertFalse(info["applied"])
@@ -756,10 +1072,13 @@ class DiskJoinUltraFrameBranch(unittest.TestCase):
         disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
         i = disk.index("def _render_one_final_video_segment")
         body = disk[i:disk.index("def _render_one_final_audio_segment")]
-        self.assertIn("if xfade > 0 and forced_shift is None:\n        forced_shift = 0", body)
+        self.assertIn("stabilized = xfade > 0 or skip_seam_correct", body)
+        self.assertIn("if stabilized and forced_shift is None:\n        forced_shift = 0", body)
         self.assertLess(body.index("forced_shift = 0"), body.index("_decode_pair_video("))
-        self.assertIn("current_video = current_raw if xfade > 0 else _correct_current_segment(previous_raw, current_raw)", body)
+        self.assertIn("current_video = current_raw if stabilized else _correct_current_segment(previous_raw, current_raw)", body)
         self.assertIn("uf_overlap.boundary_offset_decay(previous_raw, current_video, hold_frames=xfade)", body)
+        self.assertIn("uf_overlap.seam_hf_ease_inplace(previous_raw, current_video)", body)
+        self.assertIn("if xfade > 0:\n        try:\n            from . import uf_overlap", body)
         self.assertLess(body.index("_correct_current_segment("), body.index("boundary_offset_decay"))
 
     def test_behaviour_with_stubbed_internals(self):
@@ -769,7 +1088,7 @@ class DiskJoinUltraFrameBranch(unittest.TestCase):
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_render_one_final_video_segment")
         calls = {}
 
-        def make(xfade):
+        def make(xfade, skip=False):
             calls.clear()
             prev_raw = torch.full((4, 8, 8, 3), 0.50)
             cur = torch.full((10, 8, 8, 3), 0.44)
@@ -784,7 +1103,7 @@ class DiskJoinUltraFrameBranch(unittest.TestCase):
 
             ns = {"torch": torch, "time": time, "log": logging.getLogger("t"), "_load_segment_video": lambda *a: None,
                   "_take_dwd_full": lambda v: None,
-                  "_build_pair_video": lambda *a: ("chain", {"xfade_frames": xfade}),
+                  "_build_pair_video": lambda *a: ("chain", {"xfade_frames": xfade, "skip_seam_correct": skip}),
                   "_dwd_pair_decoded": lambda *a: torch.zeros(1) , "_decode_pair_video": decode_pair, "_correct_current_segment": correct,
                   "__package__": "pkg"}
             exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "motion_context_disk.py", "exec"), ns)
@@ -804,6 +1123,13 @@ class DiskJoinUltraFrameBranch(unittest.TestCase):
             self.assertNotIn("corrected", calls)
             self.assertEqual(video.shape[0], 10)
             self.assertLess(float((video[0] - prev_raw[-1]).abs().mean()), 0.01)     # boundary_offset_decay ran
+            # a scene cut / chain-memory join (xfade 0, skip_seam_correct): shift forced 0, no legacy correction, no boundary offset
+            ns, prev_raw, cur = make(0, skip=True)
+            video, shift = ns["_render_one_final_video_segment"]("p", [{"frames": 10}, {"frames": 10}], 1, None)
+            self.assertEqual(calls["forced_shift"], 0)
+            self.assertEqual(shift, 0)
+            self.assertNotIn("corrected", calls)
+            self.assertTrue(torch.equal(video, torch.full((10, 8, 8, 3), 0.44)), "nothing moved the frames across the cut")
             # xfade == 0 (pi-H3 1.5 / VAE): unchanged behaviour: auto shift, legacy correction
             ns, prev_raw, cur = make(0)
             video, shift = ns["_render_one_final_video_segment"]("p", [{"frames": 10}, {"frames": 10}], 1, None)
@@ -847,14 +1173,14 @@ class Crossfade(unittest.TestCase):
         self.assertLess(float((lev[1:] - lev[:-1]).abs().max()), 0.06 * 0.1)
 
     def test_offset_is_capped_and_degenerate_inputs_are_safe(self):
-        prev, cur = torch.zeros(4, 4, 4, 3), torch.ones(10, 4, 4, 3)
+        prev, cur = torch.full((4, 16, 16, 3), 0.50), torch.full((10, 16, 16, 3), 0.35)    # a 0.15 step: a seam, not a cut
         off = ufo.boundary_offset_decay(prev, cur)
         self.assertTrue(torch.all(off.abs() <= 0.06 + 1e-9))
         self.assertEqual(cur.shape[0], 10)
         self.assertIsNone(ufo.boundary_offset_decay(None, cur))
-        self.assertIsNone(ufo.boundary_offset_decay(prev, torch.zeros(0, 4, 4, 3)))
-        short = torch.full((3, 4, 4, 3), 0.5)
-        ufo.boundary_offset_decay(torch.full((1, 4, 4, 3), 0.6), short, hold_frames=12, decay_frames=36)
+        self.assertIsNone(ufo.boundary_offset_decay(prev, torch.zeros(0, 16, 16, 3)))
+        short = torch.full((3, 16, 16, 3), 0.5)
+        ufo.boundary_offset_decay(torch.full((1, 16, 16, 3), 0.6), short, hold_frames=12, decay_frames=36)
         self.assertEqual(short.shape[0], 3)
 
     def test_disk_join_wiring_leaves_the_frame_count_alone(self):

@@ -1255,7 +1255,7 @@ def _loaded_entries_for(patcher):
 # ---------------------------------------------------------------------------
 _DWD_FRAMES = collections.OrderedDict()
 _DWD_LOCK = threading.Lock()
-_DWD_MAX_ENTRIES = 4
+_DWD_MAX_ENTRIES = 6      # room for the latest clip, its predecessors and a truncated chain-memory alias without evicting the active clip
 
 
 def dwd_latent_key(video):
@@ -1272,10 +1272,14 @@ def _pair_previous_tail_frames(latent_t):
     return _frames_from_video_t(int(latent_t) - prev_drop)
 
 
-def register_dwd_frames(video, pixels, xfade_frames=None):
+def register_dwd_frames(video, pixels, xfade_frames=None, skip_seam_correct=False):
     """Keep one clip's DWD pixels ((F, H, W, 3) in [0, 1], F = the VAE frame count). Returns False (nothing kept) when the
     frame count is not the one the VAE would give. `xfade_frames` (optional, UltraFrame chain stabilizer): hold length of the
-    boundary exposure crossfade applied to this clip's first output frames (see uf_overlap.boundary_offset_decay)."""
+    boundary exposure crossfade applied to this clip's first output frames (see uf_overlap.boundary_offset_decay).
+    `skip_seam_correct`: the join takes neither the legacy photometric seam correction nor the seam shift (stabilized UltraFrame
+    clips, including joins that are a scene cut). The newest entry also keeps an 8-bit copy of its pixels ("full_u8", cleared from
+    every older entry, so at most one extra clip of RAM) for register_dwd_truncated_tail: the full float pixels are released at
+    the clip's own final decode, but a chain-memory context truncation needs them one clip later."""
     t = _video_t(video)
     expected = _frames_from_video_t(t)
     if pixels.ndim != 4 or int(pixels.shape[0]) != expected:
@@ -1283,11 +1287,44 @@ def register_dwd_frames(video, pixels, xfade_frames=None):
                     tuple(pixels.shape), t, expected)
         return False
     tail = pixels[-_pair_previous_tail_frames(t):].clone()
+    full_u8 = pixels.detach().float().clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8).cpu()
     with _DWD_LOCK:
-        _DWD_FRAMES[dwd_latent_key(video)] = {"full": pixels, "tail": tail, "xfade_frames": int(xfade_frames or 0)}
+        for old in _DWD_FRAMES.values():
+            old["full_u8"] = None
+        _DWD_FRAMES[dwd_latent_key(video)] = {"full": pixels, "full_u8": full_u8, "tail": tail, "xfade_frames": int(xfade_frames or 0),
+                                              "skip_seam_correct": bool(skip_seam_correct)}
         while len(_DWD_FRAMES) > _DWD_MAX_ENTRIES:
             _DWD_FRAMES.popitem(last=False)
     return True
+
+
+def register_dwd_truncated_tail(full_video, truncated_video, context_end_frame):
+    """Chain-memory context truncation cuts the previous clip's trailing frames off its CONTEXT latent, giving a new tensor whose key is
+    not in the registry (so the next clip would fall back to the raw, uncleaned DWD latent). Register the DWD frames that end at
+    `context_end_frame` under the truncated latent's key. Returns that tail ((n, H, W, 3) float in [0, 1]) or None when `full_video`
+    has no registered pixels / the numbers do not fit."""
+    end = int(context_end_frame)
+    with _DWD_LOCK:
+        entry = _DWD_FRAMES.get(dwd_latent_key(full_video))
+        if not entry:
+            return None
+        frames = entry.get("full")
+        is_u8 = False
+        if frames is None:
+            frames, is_u8 = entry.get("full_u8"), True
+    if frames is None:
+        return None
+    tail_len = min(end, _pair_previous_tail_frames(_video_t(truncated_video)))
+    if not (0 < tail_len <= end <= int(frames.shape[0])):
+        return None
+    src = frames[end - tail_len:end]
+    trunc_tail = (src.float() / 255.0 if is_u8 else src.float()).to("cpu").clone().contiguous()
+    with _DWD_LOCK:
+        _DWD_FRAMES[dwd_latent_key(truncated_video)] = {"full": None, "full_u8": None, "tail": trunc_tail, "xfade_frames": 0,
+                                                        "skip_seam_correct": False}
+        while len(_DWD_FRAMES) > _DWD_MAX_ENTRIES:
+            _DWD_FRAMES.popitem(last=False)
+    return trunc_tail
 
 
 def clear_dwd_frames():
@@ -3623,6 +3660,7 @@ def _dwd_pair_decoded(data_path, prev_desc, curr_desc, meta):
         return None
     decoded = torch.cat((tail.float(), current[warmup_start:].float()), dim=0).clamp_(0.0, 1.0)
     meta["xfade_frames"] = int(entry.get("xfade_frames") or 0)
+    meta["skip_seam_correct"] = bool(entry.get("skip_seam_correct", False))
     _take_dwd_full(curr_v)
     return decoded
 
@@ -3675,10 +3713,12 @@ def _render_one_final_video_segment(
         if dwd_decoded is not None:
             decode_fn = lambda _vae, _chain, _decoded=dwd_decoded: _decoded
             dwd_used = True
-    xfade = int(meta.get("xfade_frames") or 0) if dwd_used else 0   # set by _dwd_pair_decoded
-    # UltraFrame stabilized DWD clips (xfade > 0): the clip's first frames are the conditioned overlap (brighter / sharper than the
-    # generated body), so the early-seam auto shift must never pull them into the output: force shift 0.
-    if xfade > 0 and forced_shift is None:
+    xfade = int(meta.get("xfade_frames") or 0) if dwd_used else 0                       # set by _dwd_pair_decoded
+    skip_seam_correct = bool(meta.get("skip_seam_correct", False)) if dwd_used else False
+    # UltraFrame stabilized DWD clips: the clip's first frames are the conditioned overlap (brighter / sharper than the generated body),
+    # so the early-seam auto shift must never pull them into the output: force shift 0.
+    stabilized = xfade > 0 or skip_seam_correct
+    if stabilized and forced_shift is None:
         forced_shift = 0
     decoded, previous_raw, current_raw, shift = _decode_pair_video(
         vae, chain, meta, decode_fn=decode_fn, forced_shift=forced_shift
@@ -3688,13 +3728,15 @@ def _render_one_final_video_segment(
     del chain
     if progress is not None:
         progress.advance()
-    # The legacy VAE photometric gamma / gain is skipped for stabilized UltraFrame clips: uf_overlap's black-anchored LUT already
-    # matched them, and a second correction would fight it. Only the gentle boundary offset decay below runs.
-    current_video = current_raw if xfade > 0 else _correct_current_segment(previous_raw, current_raw)
+    # The legacy VAE photometric gamma / gain is skipped for stabilized UltraFrame clips (uf_overlap's black-anchored LUT already matched
+    # them, and across a scene cut it would be plainly wrong). Only a continuous join (xfade > 0) gets the gentle boundary offset decay
+    # and the seam-only sharpness ease; both leave a scene cut alone.
+    current_video = current_raw if stabilized else _correct_current_segment(previous_raw, current_raw)
     if xfade > 0:
         try:
             from . import uf_overlap
             uf_overlap.boundary_offset_decay(previous_raw, current_video, hold_frames=xfade)
+            uf_overlap.seam_hf_ease_inplace(previous_raw, current_video)
         except Exception as exc:   # optional polish: never cost the clip
             log.warning("DWD boundary crossfade skipped (%s)", exc)
     del decoded, previous_raw, current_raw

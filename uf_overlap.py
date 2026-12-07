@@ -173,6 +173,34 @@ def apply_hf_attenuation_inplace(pixels, a, hf_radius=DEFAULT_HF_RADIUS, chunk=8
         del x
 
 
+INTRA_CUT_MAD = 0.10       # consecutive-frame (stride-8) MAD above this inside a window = a camera cut
+
+
+def _step_mads(frames):
+    """Stride-8 mean |difference| between consecutive frames: list of len(frames) - 1 floats."""
+    if frames.shape[0] < 2:
+        return []
+    d = frames[1:, ::8, ::8].float() - frames[:-1, ::8, ::8].float()
+    return d.abs().flatten(1).mean(dim=1).tolist()
+
+
+def _trim_before_first_cut(frames, cut_mad=INTRA_CUT_MAD):
+    """frames up to (and including) the last frame before the first camera cut; all of them when there is no cut."""
+    for j, m in enumerate(_step_mads(frames)):
+        if m > cut_mad:
+            return frames[:j + 1]
+    return frames
+
+
+def _trim_after_last_cut(frames, cut_mad=INTRA_CUT_MAD):
+    """Only the frames AFTER the last camera cut; all of them when there is no cut."""
+    mads = _step_mads(frames)
+    for j in range(len(mads) - 1, -1, -1):
+        if mads[j] > cut_mad:
+            return frames[j + 1:]
+    return frames
+
+
 def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, hf_radius=DEFAULT_HF_RADIUS,
                                  hf_max=DEFAULT_HF_MAX):
     """Match `pixels` ((T, H, W, 3) in [0, 1], edited IN PLACE, all frames) to the previous clip's registered tail. The fit window
@@ -217,12 +245,26 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
         info["reason"] = "non-finite"
         return info
     if info.get("window") == "body":
-        # Scene-cut guard: a hard cut to another shot right at the join (or a big lighting jump) is not drift. Matching it would drag
-        # the new shot's histogram onto the old one (a dark close-up forced to a bright wide), so the clip keeps its native grade.
-        seam_mad = float((prev_tail[-1, ::8, ::8].float() - src[0, ::8, ::8].float()).abs().mean().item())
+        # Scene-cut guards: a hard cut to another shot at the join, a cut INSIDE the fit window, a late cut in the reference tail, or a
+        # big lighting jump is not drift. Matching it would drag the new shot's histogram onto the old one (or poison the LUT with two
+        # shots), so the clip keeps its native grade.
+        last = prev_tail[-1, ::8, ::8].float()
+        seam_mad = max(float((last - pixels[overlap, ::8, ::8].float()).abs().mean().item()),
+                       float((last - src[0, ::8, ::8].float()).abs().mean().item()))
+        info["seam_mad"] = seam_mad
+        if seam_mad > CUT_SEAM_MAD:
+            info["reason"] = f"scene cut (mad={seam_mad:.3f})"
+            info["lut_skipped"] = True
+            return info
+        ref = _trim_after_last_cut(ref)
+        src = _trim_before_first_cut(src)
+        if int(src.shape[0]) < 3 or int(ref.shape[0]) < 3:
+            info["reason"] = "scene cut (intra-window cut)"
+            info["lut_skipped"] = True
+            return info
         luma_diff = abs(float(_luma(src).mean().item()) - float(_luma(ref).mean().item()))
-        info.update(seam_mad=seam_mad, luma_diff=luma_diff)
-        if seam_mad > CUT_SEAM_MAD or luma_diff > CUT_LUMA_DIFF:
+        info["luma_diff"] = luma_diff
+        if luma_diff > CUT_LUMA_DIFF:
             info["reason"] = f"scene cut (mad={seam_mad:.3f}, dluma={luma_diff:.3f})"
             info["lut_skipped"] = True
             return info
@@ -272,8 +314,13 @@ def boundary_offset_decay(previous_last, current, hold_frames=DEFAULT_XFADE_FRAM
     """Smooth the exposure / colour step at a clip boundary, IN PLACE on `current` ((T, H, W, 3)); the frame count is unchanged.
     The per-channel mean difference between the previous clip's last `probe_frames` frames and `current`'s first ones is applied in
     full for `hold_frames` frames, then decays to 0 over `decay_frames` frames on a half cosine (the previous clip is already
-    written, so only the new frames move). `previous_last` is (>= 1, H, W, 3). Returns the applied offset (3,) or None."""
+    written, so only the new frames move). The offset is tapered toward pure black and pure white (zero at 0.0 and 1.0, full from
+    0.08 in) so shadows never lift into grey fog and highlights never clip flat. A scene cut at the boundary (stride-8 MAD above
+    CUT_SEAM_MAD) is left alone. `previous_last` is (>= 1, H, W, 3). Returns the applied offset (3,) or None."""
     if previous_last is None or current is None or current.shape[0] == 0 or previous_last.shape[0] == 0:
+        return None
+    seam_mad = float((previous_last[-1, ::8, ::8].float() - current[0, ::8, ::8].float()).abs().mean().item())
+    if seam_mad > CUT_SEAM_MAD:
         return None
     k = min(int(probe_frames), previous_last.shape[0], current.shape[0])
     off = (previous_last[-k:].float().mean(dim=(0, 1, 2)) - current[:k].float().mean(dim=(0, 1, 2))).clamp(-max_offset, max_offset)
@@ -282,5 +329,34 @@ def boundary_offset_decay(previous_last, current, hold_frames=DEFAULT_XFADE_FRAM
     total = min(current.shape[0], hold + decay)
     for i in range(total):
         w = 1.0 if i < hold else 0.5 + 0.5 * math.cos(math.pi * (i - hold + 1) / (decay + 1))
-        current[i] = (current[i].float() + off * w).clamp_(0.0, 1.0).to(current.dtype)
+        f = current[i].float()
+        taper = (f / 0.08).clamp(0.0, 1.0) * ((1.0 - f) / 0.08).clamp(0.0, 1.0)
+        current[i] = (f + off * (w * taper)).clamp_(0.0, 1.0).to(current.dtype)
     return off
+
+
+def seam_hf_ease_inplace(previous_last, current, ease_frames=12, hf_radius=DEFAULT_HF_RADIUS, max_a=0.25):
+    """Ease the sharpness pop across a continuous DWD join, IN PLACE on `current`: when the new clip's first 4 frames are noticeably
+    sharper than the previous clip's last 4 (lapV > 1.12x), blend frame i of the first `ease_frames` frames toward its Gaussian blur
+    with weight a0 * w_i, w a half cosine from 1 at frame 0 to 0 at frame `ease_frames`. Every later frame is untouched. Skipped at a
+    scene cut (stride-8 MAD above CUT_SEAM_MAD). Returns a0 (0.0 when nothing was done)."""
+    if previous_last is None or current is None or current.shape[0] < 4 or previous_last.shape[0] < 2:
+        return 0.0
+    if float((previous_last[-1, ::8, ::8].float() - current[0, ::8, ::8].float()).abs().mean().item()) > CUT_SEAM_MAD:
+        return 0.0
+    ref_lv = lap_variance(previous_last[-4:])
+    src_lv = lap_variance(current[:4])
+    if not (ref_lv > 1.0 and src_lv > ref_lv * 1.12):
+        return 0.0
+    a0 = fit_hf_attenuation(current[:4], ref_lv, hf_radius, max_a)
+    if a0 <= 0.01:
+        return 0.0
+    n = min(int(ease_frames), int(current.shape[0]))
+    dev = _device()
+    for s in range(0, n, 8):
+        e = min(n, s + 8)
+        x = current[s:e].to(dev).float()
+        blur = gaussian_blur_frames(x, hf_radius)
+        w = torch.tensor([0.5 * (1.0 + math.cos(math.pi * i / n)) for i in range(s, e)], dtype=torch.float32, device=dev).view(-1, 1, 1, 1)
+        current[s:e] = (x * (1.0 - a0 * w) + blur * (a0 * w)).clamp_(0.0, 1.0).to(device=current.device, dtype=current.dtype)
+    return float(a0)

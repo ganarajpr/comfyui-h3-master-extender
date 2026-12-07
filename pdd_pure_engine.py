@@ -3053,6 +3053,8 @@ class MasterEngine:
         self._uf_prev_tail = None          # previous clip's registered (stabilized) DWD tail
         self._uf_floor_lap_v = None        # 0.92 x clip 1's tail lapV: the sharpness floor of the whole chain
         self._uf_overlap = 22
+        self._uf_ctx_tail = None           # chain-memory context truncation: the DWD frames that actually conditioned this clip
+        self._uf_ctx_truncated = False     # ... and that its physical join to the previous clip is therefore a visual cut
         self._last_dwd_frames = None
         self._pih3_ap_neg_cache = {}
         self.handover_steps = 0
@@ -3558,15 +3560,19 @@ class MasterEngine:
         if sink is None:
             from .motion_context_disk import register_dwd_frames as sink
         xfade = int(stab["xfade_frames"]) if stab and clip_index > 0 else 0
-        if xfade > 0:
-            # optional boundary-crossfade metadata; a custom sink that does not take it keeps the old (video, pixels) call
+        skip_seam = bool(stab and clip_index > 0 and stab.get("skip_seam_correct"))
+        extra = {}
+        if xfade > 0 or skip_seam:
+            # optional join metadata; a custom sink that does not take a keyword keeps the old (video, pixels) call
             try:
-                takes_xfade = "xfade_frames" in inspect.signature(sink).parameters
+                params = inspect.signature(sink).parameters
             except (TypeError, ValueError):
-                takes_xfade = False
-            ok = bool(sink(video, pixels, xfade_frames=xfade)) if takes_xfade else bool(sink(video, pixels))
-        else:
-            ok = bool(sink(video, pixels))
+                params = {}
+            if xfade > 0 and "xfade_frames" in params:
+                extra["xfade_frames"] = xfade
+            if skip_seam and "skip_seam_correct" in params:
+                extra["skip_seam_correct"] = True
+        ok = bool(sink(video, pixels, **extra))
         if ok and (getattr(self, "chain_overlap_stab", None) or {}).get("lut_hf", True) and getattr(self, "chain_overlap_stab", None) is not None:
             # the next clip's stabilizer reference: what was just registered (the stabilized pixels)
             self._uf_prev_tail = pixels[-max(int(self._uf_overlap), 8) - 2:].detach().float().cpu().clone()
@@ -3575,33 +3581,58 @@ class MasterEngine:
         return ok
 
     def _stabilize_dwd_pixels(self, pixels, clip_index):
-        """Closed-loop overlap stabilizer (see uf_overlap): with hf_max > 0 clip 1 records the sharpness floor (LUT-only needs none); later clips are matched in place to
-        the previous clip's registered tail, BEFORE the pixels are registered. Returns the settings dict when active, else None."""
+        """Closed-loop overlap stabilizer (see uf_overlap): with hf_max > 0 clip 1 records the sharpness floor (LUT-only needs none); later clips
+        are matched in place to the previous clip's registered tail, BEFORE the pixels are registered.
+
+        Returns None (clip 1 / inactive) or the join settings for register_dwd_frames: {"xfade_frames", "skip_seam_correct"}.
+          * a continuous join (stabilizer applied, or lut_hf off): the boundary crossfade length, no legacy seam correction;
+          * a scene cut (the stabilizer skipped the clip), a chain-memory context join (the clip continues from an EARLIER shot, not from the
+            physical end of the previous clip), or a failed / impossible fit: xfade 0 and still no legacy seam correction, so neither the
+            boundary offset nor the legacy gamma / gain ever runs across a cut."""
         cfg = self.chain_overlap_stab
+        ctx_tail = getattr(self, "_uf_ctx_tail", None)
+        ctx_truncated = bool(getattr(self, "_uf_ctx_truncated", False))
+        self._uf_ctx_tail = None            # consumed by this clip, whatever happens below
+        self._uf_ctx_truncated = False
         if cfg is None:
             return None
+        cut = {"xfade_frames": 0, "skip_seam_correct": True}
         overlap = int(self._uf_overlap)
+        if clip_index == 0:
+            if cfg.get("lut_hf", True) and float(cfg.get("hf_max", 0.0)) > 0.0 and pixels.shape[0] > overlap:
+                self._uf_floor_lap_v = uf_overlap.tail_floor_lap_v(pixels[-overlap:])
+                _LOG.info("Clip %d: overlap stabilizer: sharpness floor lapV %.2f (0.92 x this clip's tail)", clip_index + 1, self._uf_floor_lap_v)
+            return None
         if not cfg.get("lut_hf", True):
             # boundary crossfade only: no LUT / HF blur, no floor or previous-tail bookkeeping
-            return cfg if clip_index > 0 else None
+            return cut if ctx_truncated else {"xfade_frames": int(cfg["xfade_frames"]), "skip_seam_correct": True}
+        ref_tail = ctx_tail if ctx_tail is not None else self._uf_prev_tail
+        lut_skipped = False
+        applied = False
         try:
-            if clip_index == 0 or self._uf_prev_tail is None:
-                if clip_index == 0 and pixels.shape[0] > overlap and float(cfg.get("hf_max", 0.0)) > 0.0:
-                    self._uf_floor_lap_v = uf_overlap.tail_floor_lap_v(pixels[-overlap:])
-                    _LOG.info("Clip %d: overlap stabilizer: sharpness floor lapV %.2f (0.92 x this clip's tail)", clip_index + 1, self._uf_floor_lap_v)
-                return cfg if clip_index > 0 else None
-            info = uf_overlap.stabilize_dwd_overlap_frames(pixels, self._uf_prev_tail, overlap, self._uf_floor_lap_v,
-                                                           cfg["hf_radius"], cfg["hf_max"])
-            if info["applied"] and float(cfg.get("hf_max", 0.0)) <= 0.0:
-                _LOG.info("Clip %d: overlap stabilizer: LUT only (no HF blur)", clip_index + 1)
-            elif info["applied"]:
-                _LOG.info("Clip %d: overlap stabilizer: LUT + HF attenuation %.3f (lapV src %.1f ref %.1f target %.1f)", clip_index + 1,
-                          info["hf_a"], info["src_lap_v"], info["ref_lap_v"], info["target_lap_v"])
+            if ref_tail is None:
+                _LOG.info("Clip %d: overlap stabilizer skipped (no reference tail)", clip_index + 1)
             else:
-                _LOG.info("Clip %d: overlap stabilizer skipped (%s)", clip_index + 1, info["reason"])
+                info = uf_overlap.stabilize_dwd_overlap_frames(pixels, ref_tail, overlap, self._uf_floor_lap_v,
+                                                               cfg["hf_radius"], cfg["hf_max"])
+                lut_skipped = bool(info.get("lut_skipped"))
+                applied = bool(info.get("applied"))
+                if applied and float(cfg.get("hf_max", 0.0)) <= 0.0:
+                    _LOG.info("Clip %d: overlap stabilizer: LUT only (no HF blur)", clip_index + 1)
+                elif applied:
+                    _LOG.info("Clip %d: overlap stabilizer: LUT + HF attenuation %.3f (lapV src %.1f ref %.1f target %.1f)", clip_index + 1,
+                              info["hf_a"], info["src_lap_v"], info["ref_lap_v"], info["target_lap_v"])
+                else:
+                    _LOG.info("Clip %d: overlap stabilizer skipped (%s)", clip_index + 1, info["reason"])
         except Exception as exc:     # a stabilizer failure must never cost the clip
             _LOG.warning("Clip %d: overlap stabilizer failed (%s); the clip's pixels are used as they are", clip_index + 1, exc)
-        return cfg
+        if lut_skipped or ctx_truncated:
+            if ctx_truncated:
+                _LOG.info("Clip %d: chain memory context join is a visual cut: no boundary crossfade, no legacy seam correction", clip_index + 1)
+            return cut
+        if applied:
+            return {"xfade_frames": int(cfg["xfade_frames"]), "skip_seam_correct": True}
+        return cut
 
     def _pih3_clean_context(self, previous_draft, clip_index, context_frames=None):
         """Single-pass pi-H3: the stored clip latent is what the DWD adapter's sampler left, not a clean VAE latent (the head
