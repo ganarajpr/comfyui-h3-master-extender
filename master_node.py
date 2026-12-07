@@ -624,6 +624,9 @@ class MiniMaxH3MasterExtender:
                 "handover_pass1_steps": ("INT", {"default": 0, "min": 0, "max": 8, "step": 1, "tooltip": "Mid-run handover (Turbo LoRA pass 1 + pi-H3 refine only). 0 = off. N = pass 1 (Pika) runs N steps from sigma 1.0 and stops at the first sigma of pih3_refine_tail's grid (tail 2 of the 4-step grid -> 0.8993, tail 1 -> 0.6957) WITHOUT decoding or cleaning; the pi-H3 refine continues from that still-noisy video+audio latent for the last pih3_refine_tail steps (no re-noising). Pass 1 must be at the pass-2 size (no upscaler). Structure from Pika, detail from pi-H3. Clips chain from the previous clip's DWD pixels re-encoded by the VAE (never the noisy latent). Part of the pass-1 cache key when on."}),
                 "pih3_version": (list(PIH3_VERSIONS), {"default": PIH3_VERSION_DEFAULT, "tooltip": "pi-H3 mode and pi-H3 refine: which pi-H3 release runs. 1.0 DWD (default, our adapters so far) / 1.5 DWD: Lakonik's int8 ConvRot DWD adapters (pi_h3[_1_5]_Nstep_dwd_adapter_int8_convrot), frames from the DWD head. 1.5 / 1.0 LoRA (Kijai, VAE decode): Kijai's ComfyUI LoRAs of Lakonik's NON-DWD adapters (loras/pi-H3/minimax_pi_h3[_1_5]_Nstep_fl2va_pruned_rank_64_fp16), no pixel head, the clip is decoded by the video VAE. 1.5 uses the 1.5 schedule (max_raw_t 1.0, final step 0.5: 4-step grid 1.0, 0.968, 0.900, 0.667, 0). UltraFrame DWD (Ref2VA): DWD_Ultraframe.safetensors on the Ref2VA base, 2 / 3 / 4 steps, audio shift 6 (set automatically), closed-loop overlap stabilizer on by default; with pi-H3 refine and the same steps on both passes it runs the early-stop 3+1 / 2+1 two-pass. Part of the pass-1 cache key."}),
                 "pih3_recipe": (list(PIH3_RECIPES), {"default": "stock (adapter as shipped)", "tooltip": "Built-in pi-H3 adapter recipe (used when the pih3_adapter_json socket is left unconnected; a wired pih3_adapter_json socket overrides this)."}),
+                # --- CodecOPSD reference pictures (appended after pih3_recipe, before the time_gate_json socket) ---
+                "ref_image_size": (["match", "max"], {"default": "match", "tooltip": "Size of the reference pictures. match (default): each picture is scaled down to the generation's pixel area, as the core node does. max: 2048 px short edge (never upscaled), far more reference tokens per picture, so slower and much heavier on VRAM unless ref_codec_prune is on. Part of the clip cache key when not match."}),
+                "ref_codec_prune": ("BOOLEAN", {"default": False, "tooltip": "CodecOPSD: drop the reference-picture tokens an H.264 codec predicts for free (flat and static regions). Kept tokens keep their original position, so the sequence just gets shorter. Pairs with ref_image_size max. Needs bin/codec_reader.exe next to the extender (the render errors out if it is missing). Off = the core behaviour, nothing patched. Part of the clip cache key when on."}),
                 "time_gate_json": ("STRING", {"default": "", "forceInput": True, "tooltip": "Per-frame time-gated LoRA on pass 1 only. Empty = off. {\"lora\": \"h3\\\\action\\\\X.safetensors\", \"other_tokens\": 1.0, \"clips\": {\"0\": [[start_s, end_s, strength], ...]}}: clip index (0-based, clips_json order), spans in that clip's own seconds (0 = first new frame), strength per span. Clips not listed render without the LoRA. other_tokens = the LoRA scale on text and reference tokens; motion-context tokens get 0."}),
                 # --- Clips from the H3 Shot Writer (appended last; a socket, so it adds no widget value) ---
                 "pih3_adapter_json": ("STRING", {"default": "", "forceInput": True, "tooltip": "pi-H3 adapter experiments (socket, empty = the adapter as shipped). JSON: strength (scales the adapter's LoRA tensors), blocks (\"0-24\" / \"0-9,40-49\": only these transformer blocks get adapter weights, the rest keep the base model's), keep_base_audio_out (keep the base model's audio output layer), keep_base_final_layer, final_layer_mix (0-1: 1 = the adapter's final_layer as shipped, 0 = the base's, between = blend; audio_out excluded), final_layer_mix_parts (subset of adaln_proj, norm, video_out; default all), pre_loras ([[lora, strength], ...] merged into the base before the adapter), block_strength ({'0-24': 0.8}: factor on the adapter LoRA in those blocks), audio_channel_mix ({'k': 256, 'mix': 0}: on the k final-layer channels that feed audio most and video least, blend the adapter's adaln shift/scale toward the base), audio_mod_mix ({'blocks': '0-49', 'mix': 0, 'parts': ['shift','scale','gate']}: blend the adapter's AUDIO-modality block adaln rows toward the base), activation_probe ({'out': 'map.json'}: record per-block mean MLP activations on audio vs video tokens to ComfyUI/output/activation_probe/, pi-H3 pass 1 only, feed-forward chunking off), audio_neuron_mask ({'map': 'map.json', 'top': 0.05, 'ratio_min': 4, 'blocks': '17-49', 'factor': 0}: scale the adapter's LoRA on the audio-dominant MLP neurons of that probe map). Applies to the pi-H3 pass 1 and the pi-H3 refine."}),
@@ -1176,6 +1179,10 @@ class MiniMaxH3MasterExtender:
         # pass-2 text embedding and only its reference latents are re-encoded at the pass-1 size.
         single_te = True
         engine.single_text_encode = single_te
+        ref_image_size = kwargs.get("ref_image_size")
+        engine.ref_image_size = ref_image_size if ref_image_size in ("match", "max") else "match"
+        engine.ref_codec_prune = kwargs.get("ref_codec_prune") is True
+        ref_codec_key = [engine.ref_image_size, True] if engine.ref_codec_prune else ([engine.ref_image_size, False] if engine.ref_image_size != "match" else None)
         bridge = kwargs.get("semantic_bridge", "none")
         if bridge in SEMANTIC_BRIDGE_RETIRED:
             _LOG.info("Semantic bridge %s is retired; using %s", bridge, SEMANTIC_BRIDGE_RETIRED[bridge])
@@ -1216,6 +1223,9 @@ class MiniMaxH3MasterExtender:
             "single_te": bool(single_te),
             "refs": _media_digest([refs, ref_videos, ref_video_audios, ref_audios]),
         }
+        if engine.ref_image_size != "match" or engine.ref_codec_prune:
+            # Only when not the default, so every clip cached before these inputs existed keeps its fingerprint.
+            p1_settings["ref_codec"] = [engine.ref_image_size, bool(engine.ref_codec_prune)]
         if time_gate_cfg:
             # Only when set, so every pass-1 cache written without a time gate keeps its fingerprint.
             p1_settings["time_gate"] = hashlib.sha256(json.dumps(time_gate_cfg, sort_keys=True).encode()).hexdigest()[:16]
@@ -1321,7 +1331,7 @@ class MiniMaxH3MasterExtender:
             init_stored = _stored_fingerprints(data_path, manifest_path)
             to_preencode = _pending_preencode_indices(
                 clips, init_existing, init_stored, audio_refine, single_te,
-                pass2_audio_p1, cm_mode, chain_memory_on,
+                pass2_audio_p1, cm_mode, chain_memory_on, ref_codec=ref_codec_key,
             )
             if len(to_preencode) >= 2:
                 _LOG.info(
@@ -1359,7 +1369,7 @@ class MiniMaxH3MasterExtender:
             if is_on_disk and (is_validated or not rerolls):
                 try:
                     expected_fp = _clip_fingerprint(previous_fp, clip_cfg, clip_cfg.get("seed", 42), audio_refine, single_te, pass2_audio_p1,
-                                                    chain_memory=cm_mode if (chain_memory_on and i > 0) else False)
+                                                    chain_memory=cm_mode if (chain_memory_on and i > 0) else False, ref_codec=ref_codec_key)
                 except (TypeError, ValueError):
                     expected_fp = None
                 stored = _stored_fingerprints(data_path, manifest_path)
@@ -1460,7 +1470,7 @@ class MiniMaxH3MasterExtender:
                 seed_val = max(0, seed_val - 1)
                 clip_cfg["seed"] = seed_val
             clip_fp = _clip_fingerprint(previous_fp, clip_cfg, seed_val, audio_refine, single_te, pass2_audio_p1,
-                                        chain_memory=cm_mode if (chain_memory_on and i > 0) else False)
+                                        chain_memory=cm_mode if (chain_memory_on and i > 0) else False, ref_codec=ref_codec_key)
             clip_p1_fp = _pass1_fingerprint(previous_p1_fp, clip_cfg, seed_val, clip_p1_settings(i))
 
             # A pass-1 result rendered from exactly these pass-1 inputs is loaded instead of
@@ -1652,6 +1662,7 @@ def _pending_preencode_indices(
     pass2_audio_p1,
     cm_mode,
     chain_memory_on,
+    ref_codec=None,
 ):
     """Return clip indices that will NOT be reused from disk cache in this run.
     Once any clip misses the cache, all subsequent clips will also re-render because
@@ -1666,7 +1677,7 @@ def _pending_preencode_indices(
             try:
                 expected_fp = _clip_fingerprint(
                     prev_fp, clip_cfg, clip_cfg.get("seed", 42), audio_refine, single_te, pass2_audio_p1,
-                    chain_memory=cm_mode if (chain_memory_on and i > 0) else False,
+                    chain_memory=cm_mode if (chain_memory_on and i > 0) else False, ref_codec=ref_codec,
                 )
             except (TypeError, ValueError):
                 expected_fp = None
