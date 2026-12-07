@@ -1262,5 +1262,14 @@
    "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)",
    "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + Audio-Post 320p 8-step CFG4"
   ]
+ },
+ "ref_image_size": {
+  "options": [
+   "match",
+   "max"
+  ]
+ },
+ "ref_codec_prune": {
+  "type": "BOOLEAN"
  }
 }

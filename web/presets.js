@@ -22,7 +22,7 @@ const UF_V2_REAL = "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + RealismSlide
 const UF_SPARSE = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows" };
 // MoreDense10: dense attention in the first 4 and last 6 blocks, later start, tighter tau (benchmarked 2+2 winner)
 const UF_DENSE10 = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 0.7, sparse_start_percent: 0.25, sparse_dense_blocks: "0, 1, 2, 3, 44, 45, 46, 47, 48, 49", sparse_sink: "exact_kv_and_rows" };
-const UF_COMMON = { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: UF, pih3_base_file: UF_BASE, accel_mode: "pi-H3 (FL2VA adapter)" };
+const UF_COMMON = { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: UF, pih3_base_file: UF_BASE, accel_mode: "pi-H3 (FL2VA adapter)", ref_image_size: "max", ref_codec_prune: true };
 const UF_TWO_PASS = { ...UF_COMMON, pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: UF_LMS, pih3_steps: 4, pih3_refine_steps: 4 };
 // What leaving an UltraFrame preset puts back (widgets the non-UltraFrame presets do not set themselves). sparse_start_percent -1 / sink auto = piFlow's own.
 export const UF_EXIT_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto", pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors", pih3_refine_steps: 2, pih3_refine_tail: 1, pass2_engine: "LoRA refine" };
@@ -62,7 +62,7 @@ export const MASTER_PRESETS = [
         label: "Standard \u00b7 Pika + DMAD \u00b7 ~70 s",
         hint: "Pika H3 flex ref2va LoRA, 6 steps, euler / simple; DMAD refiner, replace mode, 1 refine step (pass2_steps 4 x denoise 0.25). About 65-71 s per 15 s 720p clip.",
         values: {
-            diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
+            ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
             accel_mode: "Turbo LoRA",
             turbo_lora: PIKA,
             turbo_lora_strength: 1,

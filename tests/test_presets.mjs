@@ -75,6 +75,12 @@ for (const from of MASTER_PRESETS) {
     }
 }
 
+// every preset renders with max-size VAE reference latents and CodecOPSD pruning (the node defaults)
+for (const p of MASTER_PRESETS) {
+    assert.equal(p.values.ref_image_size, "max", `${p.id}: ref_image_size`);
+    assert.strictEqual(p.values.ref_codec_prune, true, `${p.id}: ref_codec_prune`);
+}
+
 // UltraFrame specifics
 const UF = "UltraFrame DWD (Ref2VA)";
 const UF_BASE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
