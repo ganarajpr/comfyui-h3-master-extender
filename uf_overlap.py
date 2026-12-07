@@ -29,6 +29,16 @@ DEFAULT_DECAY_FRAMES = 36
 _LAP = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]])
 
 
+CLEAN_GUARD = 2            # frames skipped after the overlap before the fit window starts
+CLEAN_FIT_FRAMES = 16      # fit window length past the overlap (and the reference tail length)
+CLEAN_MIN_BODY = 8         # a clip needs this many frames past the overlap to fit on its generated body
+
+
+def _device():
+    """CUDA when present (the 8-frame chunk passes run there), else CPU (unit tests, no GPU)."""
+    return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+
+
 def _luma(frames):
     f = frames.float()
     return 0.299 * f[..., 0] + 0.587 * f[..., 1] + 0.114 * f[..., 2]
@@ -38,7 +48,7 @@ def lap_variance(frames):
     """Mean over frames of the variance of the 3x3 Laplacian of the luma (a sharpness measure), on the 0-255 scale."""
     if frames.shape[0] == 0:
         return 0.0
-    y = _luma(frames).unsqueeze(1) * 255.0
+    y = _luma(frames.to(_device())).unsqueeze(1) * 255.0
     lap = F.conv2d(y, _LAP.to(y.device).view(1, 1, 3, 3))
     return float(lap.flatten(1).var(dim=1, unbiased=False).mean().item())
 
@@ -67,7 +77,7 @@ def gaussian_blur_frames(frames, radius):
 
 def _histograms(frames):
     """(3, 256) float64 histograms of 8-bit-quantized frames, one row per channel."""
-    q = (frames.float().clamp(0.0, 1.0) * 255.0).round().long()
+    q = (frames.to(_device()).float().clamp(0.0, 1.0) * 255.0).round().long()
     out = np.zeros((3, 256), dtype=np.float64)
     for c in range(3):
         out[c] = torch.bincount(q[..., c].reshape(-1), minlength=256).double().cpu().numpy()
@@ -99,10 +109,11 @@ def fit_cdf_lut(sh, rh):
 
 def apply_luts_inplace(pixels, luts, chunk=8):
     """Apply per-channel LUTs ((3, 256) on the 0-255 scale, linearly interpolated) to (T, H, W, 3) frames, in place, in chunks."""
-    lut_t = torch.as_tensor(np.asarray(luts), dtype=torch.float32, device=pixels.device) / 255.0
+    dev = _device()
+    lut_t = torch.as_tensor(np.asarray(luts), dtype=torch.float32, device=dev) / 255.0
     for s in range(0, pixels.shape[0], chunk):
         seg = pixels[s:s + chunk]
-        x = seg.float().clamp(0.0, 1.0) * 255.0
+        x = seg.to(dev).float().clamp(0.0, 1.0) * 255.0
         lo = x.floor().clamp(0, 254)
         frac = x - lo
         lo = lo.long()
@@ -110,7 +121,7 @@ def apply_luts_inplace(pixels, luts, chunk=8):
         for c in range(3):
             tab = lut_t[c]
             out[..., c] = tab[lo[..., c]] * (1.0 - frac[..., c]) + tab[lo[..., c] + 1] * frac[..., c]
-        seg.copy_(out.clamp_(0.0, 1.0).to(seg.dtype))
+        seg.copy_(out.clamp_(0.0, 1.0).to(device=seg.device, dtype=seg.dtype))
         del x, lo, frac, out
 
 
@@ -121,21 +132,30 @@ def _pick_indices(n, k=4):
 
 
 def fit_hf_attenuation(col_ovl, target_lv, hf_radius=DEFAULT_HF_RADIUS, hf_max=DEFAULT_HF_MAX):
-    """Blend weight a in [0, hf_max] toward a Gaussian-blurred copy so the overlap's lapV lands on `target_lv`. 0 when the clip is
-    not sharper than the target (within 3 %)."""
-    probe = col_ovl[_pick_indices(col_ovl.shape[0])].float()
+    """Blend weight a in [0, hf_max] toward a Gaussian-blurred copy so the probe's lapV lands on `target_lv`. 0 when the clip is
+    not sharper than the target (within 3 %). The blur is computed ONCE; lapV of the blend falls monotonically with a, so a
+    bisection (7 steps) finds the weight; if even hf_max stays sharper than the target, hf_max is returned."""
+    dev = _device()
+    probe = col_ovl[_pick_indices(col_ovl.shape[0])].float().to(dev)
     col_lv = lap_variance(probe)
     if hf_max <= 0.0 or col_lv <= target_lv * 1.03:
         return 0.0
     blur = gaussian_blur_frames(probe, hf_radius)
-    best_a, best_err = 0.0, abs(col_lv - target_lv)
-    steps = max(1, int(round(hf_max / 0.0125)))
-    for i in range(1, steps + 1):
-        a = hf_max * i / steps
-        err = abs(lap_variance(probe * (1.0 - a) + blur * a) - target_lv)
-        if err < best_err:
-            best_a, best_err = a, err
-    return float(best_a)
+
+    def lv(a):
+        return lap_variance(probe * (1.0 - a) + blur * a)
+
+    if lv(hf_max) >= target_lv:
+        return float(hf_max)
+    lo, hi = 0.0, float(hf_max)            # lv(lo) > target > lv(hi)
+    for _ in range(7):
+        mid = 0.5 * (lo + hi)
+        if lv(mid) > target_lv:
+            lo = mid
+        else:
+            hi = mid
+    best = lo if abs(lv(lo) - target_lv) < abs(lv(hi) - target_lv) else hi
+    return float(best)
 
 
 def apply_hf_attenuation_inplace(pixels, a, hf_radius=DEFAULT_HF_RADIUS, chunk=8):
@@ -143,33 +163,51 @@ def apply_hf_attenuation_inplace(pixels, a, hf_radius=DEFAULT_HF_RADIUS, chunk=8
         return
     for s in range(0, pixels.shape[0], chunk):
         seg = pixels[s:s + chunk]
-        x = seg.float()
-        seg.copy_((x * (1.0 - a) + gaussian_blur_frames(x, hf_radius) * a).clamp_(0.0, 1.0).to(seg.dtype))
+        x = seg.to(_device()).float()
+        seg.copy_((x * (1.0 - a) + gaussian_blur_frames(x, hf_radius) * a).clamp_(0.0, 1.0).to(device=seg.device, dtype=seg.dtype))
         del x
 
 
 def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, hf_radius=DEFAULT_HF_RADIUS,
                                  hf_max=DEFAULT_HF_MAX):
-    """Match `pixels` ((T, H, W, 3) in [0, 1], edited IN PLACE, all frames) to the previous clip's registered tail over the
-    overlap window: src = pixels[4:overlap] vs ref = prev_tail[-(overlap - 4):]. Returns an info dict; `applied` is False (pixels
+    """Match `pixels` ((T, H, W, 3) in [0, 1], edited IN PLACE, all frames) to the previous clip's registered tail. The fit window
+    is the first clean generated frames pixels[overlap + 2 : overlap + 18] vs prev_tail[-16:] (pixels[4:overlap] vs
+    prev_tail[-(overlap - 4):] only for clips shorter than overlap + 8); the result is applied to ALL frames. Returns an info dict; `applied` is False (pixels
     untouched) when the inputs do not allow a fit (overlap < 8, short tail, mismatched size, non-finite data)."""
     info = {"applied": False, "hf_a": 0.0, "reason": None}
     overlap = int(overlap)
     if pixels is None or prev_tail is None or pixels.ndim != 4 or prev_tail.ndim != 4:
         info["reason"] = "no pixels / tail"
         return info
-    n = overlap - SKIP_FRAMES
+    T = int(pixels.shape[0])
     if overlap < 8:
         info["reason"] = "overlap < 8"
         return info
-    if int(prev_tail.shape[0]) < n or int(pixels.shape[0]) < overlap:
+    if T < overlap:
         info["reason"] = "tail or clip shorter than the overlap"
         return info
     if tuple(prev_tail.shape[1:3]) != tuple(pixels.shape[1:3]):
         info["reason"] = "size mismatch"
         return info
-    src = pixels[SKIP_FRAMES:overlap]
-    ref = prev_tail[-n:]
+    if T >= overlap + CLEAN_MIN_BODY:
+        # Fit on the first CLEAN generated frames: the conditioned overlap (frames 0..overlap-1) comes out brighter and sharper than
+        # the generated body, so fitting on it would darken / flatten everything after it, clip after clip.
+        n_ref = min(int(prev_tail.shape[0]), CLEAN_FIT_FRAMES)
+        if n_ref < SKIP_FRAMES:
+            info["reason"] = "tail shorter than the overlap"
+            return info
+        src = pixels[overlap + CLEAN_GUARD:min(T, overlap + CLEAN_FIT_FRAMES + CLEAN_GUARD)]
+        ref = prev_tail[-n_ref:]
+        info["window"] = "body"
+    else:
+        # tiny clips only: no generated body to fit on, fall back to the overlap itself
+        n = overlap - SKIP_FRAMES
+        if int(prev_tail.shape[0]) < n:
+            info["reason"] = "tail or clip shorter than the overlap"
+            return info
+        src = pixels[SKIP_FRAMES:overlap]
+        ref = prev_tail[-n:]
+        info["window"] = "overlap"
     if not (torch.isfinite(src).all() and torch.isfinite(ref).all()):
         info["reason"] = "non-finite"
         return info

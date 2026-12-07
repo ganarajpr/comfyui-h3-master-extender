@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -346,7 +347,8 @@ class Stabilizer(unittest.TestCase):
     def test_edge_cases_leave_pixels_untouched(self):
         cases = {
             "overlap < 8": (self.pix.clone(), self.ref, 7),
-            "short tail": (self.pix.clone(), self.ref[:10], self.OVERLAP),
+            "short tail": (self.pix.clone(), self.ref[:2], self.OVERLAP),
+            "short tail, tiny clip": (self.pix[:25].clone(), self.ref[:10], self.OVERLAP),
             "clip shorter than the overlap": (self.pix[:15].clone(), self.ref, self.OVERLAP),
             "size mismatch": (self.pix.clone(), self.ref[:, :40], self.OVERLAP),
         }
@@ -356,7 +358,7 @@ class Stabilizer(unittest.TestCase):
             self.assertFalse(info["applied"], name)
             self.assertTrue(torch.equal(pix, before), name)
         nan = self.pix.clone()
-        nan[5, 3, 3, 0] = float("nan")
+        nan[26, 3, 3, 0] = float("nan")      # inside the fit window pixels[24:40]
         info = ufo.stabilize_dwd_overlap_frames(nan, self.ref, self.OVERLAP)
         self.assertFalse(info["applied"])
         self.assertFalse(ufo.stabilize_dwd_overlap_frames(None, self.ref, self.OVERLAP)["applied"])
@@ -390,6 +392,156 @@ class Stabilizer(unittest.TestCase):
         disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
         self.assertIn("def register_dwd_frames(video, pixels, xfade_frames=None):", disk)
         self.assertIn('"xfade_frames": int(xfade_frames or 0)', disk)
+
+
+class CleanWindow(unittest.TestCase):
+    """The fit window is the generated body (pixels[overlap + 2 : overlap + 18]), never the conditioned overlap."""
+    OVERLAP = 22
+
+    def clip(self, spike):
+        ref = _frames(t=40, seed=3)
+        body = _frames(t=60, seed=3)
+        pix = body.clone()
+        if spike:      # the conditioned overlap: +0.04 brighter (~+10 luma) and 2-3x sharper than the generated body
+            ov = _sharpen((pix[:self.OVERLAP] + 0.04).clamp(0, 1), 2.0)
+            ov[:, :6, :8] = 0.0
+            pix[:self.OVERLAP] = ov
+        return ref, pix, body
+
+    def test_overlap_spike_does_not_darken_or_blur_the_body(self):
+        ref, pix, body = self.clip(spike=True)
+        floor = ufo.tail_floor_lap_v(ref[-self.OVERLAP:])
+        before_mean = float(pix[self.OVERLAP:].mean())
+        info = ufo.stabilize_dwd_overlap_frames(pix, ref, self.OVERLAP, floor_lap_v=floor)
+        self.assertEqual(info["window"], "body")
+        self.assertTrue(info["applied"])
+        # the body already matches the reference, so the body is left essentially alone (an overlap-fitted LUT would darken it ~0.04)
+        self.assertAlmostEqual(float(pix[self.OVERLAP:].mean()), before_mean, delta=0.01)
+        self.assertLess(float((pix[self.OVERLAP:] - body[self.OVERLAP:]).abs().mean()), 0.01)
+        self.assertEqual(info["hf_a"], 0.0)                                 # the spike's sharpness never reaches the fit
+        # contrast (luma std) of the body is preserved
+        self.assertAlmostEqual(float(ufo._luma(pix[self.OVERLAP:]).std()), float(ufo._luma(body[self.OVERLAP:]).std()), delta=0.01)
+
+    def test_window_choice_and_fallback(self):
+        ref, pix, _ = self.clip(spike=False)
+        self.assertEqual(ufo.stabilize_dwd_overlap_frames(pix.clone(), ref, self.OVERLAP)["window"], "body")
+        self.assertEqual(ufo.stabilize_dwd_overlap_frames(pix[:self.OVERLAP + 7].clone(), ref, self.OVERLAP)["window"], "overlap")
+        self.assertEqual(ufo.stabilize_dwd_overlap_frames(pix[:self.OVERLAP + 8].clone(), ref, self.OVERLAP)["window"], "body")
+        # the body window starts overlap + 2 and is at most 16 frames: change frames outside it and the fit does not move
+        a, b = pix.clone(), pix.clone()
+        b[:self.OVERLAP + 2] = 1.0 - b[:self.OVERLAP + 2]
+        b[self.OVERLAP + 18:] = 0.0
+        la = ufo.stabilize_dwd_overlap_frames(a, ref, self.OVERLAP)["lut"]
+        lb = ufo.stabilize_dwd_overlap_frames(b, ref, self.OVERLAP)["lut"]
+        self.assertTrue(np.array_equal(la, lb))
+
+    def test_all_frames_are_stabilized(self):
+        ref, pix, _ = self.clip(spike=False)
+        drifted = _drift(pix)
+        out = drifted.clone()
+        ufo.stabilize_dwd_overlap_frames(out, ref, self.OVERLAP)
+        for sl in (slice(0, 5), slice(30, 35), slice(55, 60)):     # overlap, body and tail all moved back
+            self.assertLess(float((out[sl] - pix[sl]).abs().mean()), float((drifted[sl] - pix[sl]).abs().mean()))
+
+    def test_hf_bisection_is_accurate_and_monotone(self):
+        base = _frames(t=8, seed=5)
+        sharp = _sharpen(base, 2.0)
+        blur = ufo.gaussian_blur_frames(sharp[ufo._pick_indices(8)], 0.85)
+        probe = sharp[ufo._pick_indices(8)]
+
+        def lv(a):
+            return ufo.lap_variance(probe * (1 - a) + blur * a)
+        grid = [lv(0.35 * i / 10) for i in range(11)]
+        self.assertTrue(all(x > y for x, y in zip(grid, grid[1:])), "lapV falls monotonically with the blend weight")
+        target = lv(0.17)
+        a = ufo.fit_hf_attenuation(sharp, target, 0.85, 0.35)
+        self.assertAlmostEqual(a, 0.17, delta=0.01)
+        self.assertAlmostEqual(lv(a), target, delta=target * 0.02)
+        self.assertEqual(ufo.fit_hf_attenuation(sharp, grid[0] * 2, 0.85, 0.35), 0.0)          # not sharper than the target
+        self.assertEqual(ufo.fit_hf_attenuation(sharp, grid[-1] * 0.5, 0.85, 0.35), 0.35)       # unreachable target: capped at hf_max
+        self.assertEqual(ufo.fit_hf_attenuation(sharp, target, 0.85, 0.0), 0.0)
+
+    def test_hf_fit_blurs_once_and_bisects(self):
+        calls = []
+        orig = ufo.gaussian_blur_frames
+        sharp = _sharpen(_frames(t=8, seed=5), 2.0)
+        ufo.gaussian_blur_frames = lambda *a, **k: (calls.append(1), orig(*a, **k))[1]
+        try:
+            ufo.fit_hf_attenuation(sharp, ufo.lap_variance(sharp) * 0.8, 0.85, 0.35)
+        finally:
+            ufo.gaussian_blur_frames = orig
+        self.assertEqual(len(calls), 1)
+
+    def test_chunk_passes_use_cuda_when_available(self):
+        src = (ROOT / "uf_overlap.py").read_text(encoding="utf-8")
+        self.assertIn("torch.cuda.is_available()", src)
+        self.assertGreaterEqual(src.count("_device()"), 4)
+
+
+class DiskJoinUltraFrameBranch(unittest.TestCase):
+    """_render_one_final_video_segment: stabilized UltraFrame clips (xfade > 0) force shift 0 and skip the legacy photometric fix."""
+
+    def test_branch_source(self):
+        disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
+        i = disk.index("def _render_one_final_video_segment")
+        body = disk[i:disk.index("def _render_one_final_audio_segment")]
+        self.assertIn("if xfade > 0 and forced_shift is None:\n        forced_shift = 0", body)
+        self.assertLess(body.index("forced_shift = 0"), body.index("_decode_pair_video("))
+        self.assertIn("current_video = current_raw if xfade > 0 else _correct_current_segment(previous_raw, current_raw)", body)
+        self.assertIn("uf_overlap.boundary_offset_decay(previous_raw, current_video, hold_frames=xfade)", body)
+        self.assertLess(body.index("_correct_current_segment("), body.index("boundary_offset_decay"))
+
+    def test_behaviour_with_stubbed_internals(self):
+        """Run the real function body with the heavy helpers stubbed, for xfade > 0 and xfade == 0."""
+        disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
+        tree = ast.parse(disk)
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_render_one_final_video_segment")
+        calls = {}
+
+        def make(xfade):
+            calls.clear()
+            prev_raw = torch.full((4, 8, 8, 3), 0.50)
+            cur = torch.full((10, 8, 8, 3), 0.44)
+
+            def decode_pair(vae, chain, meta, decode_fn=None, forced_shift=None):
+                calls["forced_shift"] = forced_shift
+                return None, prev_raw, cur, (-2 if forced_shift is None else forced_shift)
+
+            def correct(p, c):
+                calls["corrected"] = True
+                return c
+
+            ns = {"torch": torch, "time": time, "log": logging.getLogger("t"), "_load_segment_video": lambda *a: None,
+                  "_take_dwd_full": lambda v: None,
+                  "_build_pair_video": lambda *a: ("chain", {"xfade_frames": xfade}),
+                  "_dwd_pair_decoded": lambda *a: torch.zeros(1) , "_decode_pair_video": decode_pair, "_correct_current_segment": correct,
+                  "__package__": "pkg"}
+            exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "motion_context_disk.py", "exec"), ns)
+            return ns, prev_raw, cur
+
+        # xfade metadata present: the stubbed _dwd_pair_decoded marks the clip as DWD; shift forced to 0, no photometric correction
+        import importlib
+        pkg = types.ModuleType("pkg")
+        pkg.__path__ = [str(ROOT)]
+        sys.modules["pkg"] = pkg
+        sys.modules["pkg.uf_overlap"] = ufo
+        try:
+            ns, prev_raw, cur = make(12)
+            video, shift = ns["_render_one_final_video_segment"]("p", [{"frames": 10}, {"frames": 10}], 1, None)
+            self.assertEqual(calls["forced_shift"], 0)
+            self.assertEqual(shift, 0)
+            self.assertNotIn("corrected", calls)
+            self.assertEqual(video.shape[0], 10)
+            self.assertLess(float((video[0] - prev_raw[-1]).abs().mean()), 0.01)     # boundary_offset_decay ran
+            # xfade == 0 (pi-H3 1.5 / VAE): unchanged behaviour: auto shift, legacy correction
+            ns, prev_raw, cur = make(0)
+            video, shift = ns["_render_one_final_video_segment"]("p", [{"frames": 10}, {"frames": 10}], 1, None)
+            self.assertIsNone(calls["forced_shift"])
+            self.assertEqual(shift, -2)
+            self.assertTrue(calls["corrected"])
+        finally:
+            sys.modules.pop("pkg", None)
+            sys.modules.pop("pkg.uf_overlap", None)
 
 
 class Crossfade(unittest.TestCase):

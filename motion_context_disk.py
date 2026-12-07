@@ -3676,6 +3676,10 @@ def _render_one_final_video_segment(
             decode_fn = lambda _vae, _chain, _decoded=dwd_decoded: _decoded
             dwd_used = True
     xfade = int(meta.get("xfade_frames") or 0) if dwd_used else 0   # set by _dwd_pair_decoded
+    # UltraFrame stabilized DWD clips (xfade > 0): the clip's first frames are the conditioned overlap (brighter / sharper than the
+    # generated body), so the early-seam auto shift must never pull them into the output: force shift 0.
+    if xfade > 0 and forced_shift is None:
+        forced_shift = 0
     decoded, previous_raw, current_raw, shift = _decode_pair_video(
         vae, chain, meta, decode_fn=decode_fn, forced_shift=forced_shift
     )
@@ -3684,7 +3688,9 @@ def _render_one_final_video_segment(
     del chain
     if progress is not None:
         progress.advance()
-    current_video = _correct_current_segment(previous_raw, current_raw)
+    # The legacy VAE photometric gamma / gain is skipped for stabilized UltraFrame clips: uf_overlap's black-anchored LUT already
+    # matched them, and a second correction would fight it. Only the gentle boundary offset decay below runs.
+    current_video = current_raw if xfade > 0 else _correct_current_segment(previous_raw, current_raw)
     if xfade > 0:
         try:
             from . import uf_overlap
