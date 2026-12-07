@@ -40,6 +40,7 @@ from .motion_context_ram import (
 from . import chain_memory
 from . import x0_debug
 from . import time_gate_lora
+from . import uf_overlap
 
 _LOG = logging.getLogger("minimax_h3_master_extender.engine")
 
@@ -275,7 +276,7 @@ def _flash_pack():
 
 
 PIH3_ACCEL_MODE = "pi-H3 (FL2VA adapter)"
-PIH3_STEPS = (2, 4)
+PIH3_STEPS = (2, 3, 4)
 PIH3_BASE_DEFAULT = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
 PIH3_ADAPTER_FILES = {
     2: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors",
@@ -288,6 +289,9 @@ PIH3_SCHEDULE = {2: (0.0, 0.93, 0.6), 4: (0.0, 0.96, 0.6)}
 # ComfyUI LoRAs (lora_A/B + diff), no pixel head, so the clip is decoded by the video VAE. (Kijai's 1.5 metadata repeats the 1.0
 # sigmas; the 1.5 schedule here is the README's.)
 PIH3_SCHEDULE_15 = {2: (0.0, 1.0, 0.5), 4: (0.0, 1.0, 0.5)}
+# UltraFrame DWD (Ref2VA) pi-Flow schedules (2 / 3 / 4 steps): (min_raw_t, max_raw_t, final_step_size_scale).
+PIH3_SCHEDULE_ULTRAFRAME = {2: (0.0, 0.93, 0.85), 3: (0.0, 0.96, 0.45), 4: (0.0, 0.96, 0.70)}
+PIH3_VERSION_ULTRAFRAME = "UltraFrame DWD (Ref2VA)"
 PIH3_VERSION_DEFAULT = "1.0 DWD"
 PIH3_VERSIONS = {
     "1.0 DWD": ({2: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors", 4: "pi_h3_4step_dwd_adapter_int8_convrot.safetensors"},
@@ -298,7 +302,12 @@ PIH3_VERSIONS = {
                                       4: "pi-H3\\minimax_pi_h3_1_5_4step_fl2va_pruned_rank_64_fp16.safetensors"}, PIH3_SCHEDULE_15),
     "1.0 LoRA (Kijai, VAE decode)": ({2: "pi-H3\\minimax_pi_h3_2step_fl2va_pruned_rank_64_fp16.safetensors",
                                       4: "pi-H3\\minimax_pi_h3_4step_fl2va_pruned_rank_64_fp16.safetensors"}, PIH3_SCHEDULE),
+    # UltraFrame (Ref2VA): one adapter file serves 2 / 3 / 4 steps (only the schedule differs); needs the Ref2VA base.
+    PIH3_VERSION_ULTRAFRAME: ({2: "DWD_Ultraframe.safetensors", 3: "DWD_Ultraframe.safetensors", 4: "DWD_Ultraframe.safetensors"},
+                              PIH3_SCHEDULE_ULTRAFRAME),
 }
+PIH3_UF_SHIFT_AUDIO = 6.0      # UltraFrame is trained with audio shift 6 (the other pi-H3 versions use 3)
+PIH3_DEFAULT_SHIFT_AUDIO = 3.0
 
 
 def check_pih3_version(version):
@@ -306,6 +315,20 @@ def check_pih3_version(version):
     if version not in PIH3_VERSIONS:
         raise ValueError(f"pih3_version must be one of {list(PIH3_VERSIONS)}, got {version!r}")
     return version
+
+
+def pih3_is_ultraframe(version):
+    return str(version or "") == PIH3_VERSION_ULTRAFRAME
+
+
+def pih3_shift_audio_for(version):
+    """The audio sigma shift a pi-H3 version is trained for (6 for UltraFrame, 3 otherwise)."""
+    return PIH3_UF_SHIFT_AUDIO if pih3_is_ultraframe(version) else PIH3_DEFAULT_SHIFT_AUDIO
+
+
+def pih3_steps_for(version):
+    """Step counts a pi-H3 version offers (UltraFrame 2/3/4, the others 2/4)."""
+    return tuple(sorted(PIH3_VERSIONS[check_pih3_version(version)][0]))
 
 
 def pih3_is_comfy_lora(adapter_file):
@@ -322,13 +345,16 @@ _PIH3_BASE_CACHE = {}
 _PIH3_CACHE_MAX = 2
 
 
-def check_pih3_steps(steps):
+def check_pih3_steps(steps, version=None):
+    """Validate a pi-H3 step count. With `version`, against the steps that version offers (UltraFrame 2/3/4, the others 2/4);
+    without, against every step count any version offers (PIH3_STEPS)."""
     try:
         steps = int(steps)
     except (TypeError, ValueError):
         steps = 2
-    if steps not in PIH3_STEPS:
-        raise ValueError(f"pih3_steps must be one of {list(PIH3_STEPS)}, got {steps}")
+    allowed = PIH3_STEPS if version is None else pih3_steps_for(version)
+    if steps not in allowed:
+        raise ValueError(f"pih3_steps must be one of {list(allowed)}" + (f" for {version}" if version is not None else "") + f", got {steps}")
     return steps
 
 
@@ -350,7 +376,7 @@ def pih3_tail_sigmas(grid, tail):
 
 def pih3_raw_ts(steps, version=PIH3_VERSION_DEFAULT):
     """The pi-Flow grid's raw times (the scheduler's own linspace, before the model's time shift), one per step."""
-    min_raw_t, max_raw_t, final_scale = PIH3_VERSIONS[check_pih3_version(version)][1][check_pih3_steps(steps)]
+    min_raw_t, max_raw_t, final_scale = PIH3_VERSIONS[check_pih3_version(version)][1][check_pih3_steps(steps, version)]
     steps = int(steps)
     return torch.linspace(max_raw_t, (max_raw_t - min_raw_t) * final_scale / (steps - 1 + final_scale) + min_raw_t,
                           steps).tolist()
@@ -368,7 +394,7 @@ def handover_pika_sigmas(model_sampling, handover_sigma, handover_raw_t, n):
 
 
 def pih3_adapter_file(steps, version=PIH3_VERSION_DEFAULT):
-    return PIH3_VERSIONS[check_pih3_version(version)][0][check_pih3_steps(steps)]
+    return PIH3_VERSIONS[check_pih3_version(version)][0][check_pih3_steps(steps, check_pih3_version(version))]
 
 
 def pih3_pack_module():
@@ -592,6 +618,39 @@ def strip_video_guides_from_conditioning(conditioning):
     return out
 
 
+def parse_chain_overlap_stab(value):
+    """pih3_adapter_json "chain_overlap_stab": true / false / null, or an object {"enabled": true, "hf_radius": 0.85, "hf_max": 0.35,
+    "xfade_frames": 12}. Returns the normalized settings dict. It changes no adapter weight (the engine pops it before the
+    adapter cache key is built); UltraFrame turns it on by default unless it is explicitly false here."""
+    if value is None:
+        return {"enabled": None}          # not set: the engine's default (on for UltraFrame)
+    if isinstance(value, bool):
+        return {"enabled": value}
+    if not isinstance(value, dict):
+        raise ValueError("pih3_adapter_json: chain_overlap_stab must be true, false, null or an object")
+    bad = set(value) - {"enabled", "hf_radius", "hf_max", "xfade_frames"}
+    if bad:
+        raise ValueError(f"pih3_adapter_json: chain_overlap_stab unknown keys {sorted(bad)}")
+    out = {"enabled": True if value.get("enabled") is None else bool(value["enabled"])}
+    try:
+        hf_radius = float(value.get("hf_radius", 0.85))
+        hf_max = float(value.get("hf_max", 0.35))
+        xf = value.get("xfade_frames", 12)
+        if isinstance(xf, bool) or int(xf) != float(xf):
+            raise ValueError
+        xf = int(xf)
+    except (TypeError, ValueError):
+        raise ValueError("pih3_adapter_json: chain_overlap_stab hf_radius / hf_max must be numbers and xfade_frames an integer")
+    if not 0.1 <= hf_radius <= 4.0:
+        raise ValueError("pih3_adapter_json: chain_overlap_stab.hf_radius must be in [0.1, 4]")
+    if not 0.0 <= hf_max <= 1.0:
+        raise ValueError("pih3_adapter_json: chain_overlap_stab.hf_max must be in [0, 1]")
+    if not 0 <= xf <= 48:
+        raise ValueError("pih3_adapter_json: chain_overlap_stab.xfade_frames must be in [0, 48]")
+    out.update(hf_radius=hf_radius, hf_max=hf_max, xfade_frames=xf)
+    return out
+
+
 def parse_pih3_adapter_opts(text):
     """pih3_adapter_json (experiments, founder 2026-12-01). Empty = the adapter as shipped. Keys:
     strength (float, scales the adapter's LoRA tensors only; its full 'set' tensors are applied as they are),
@@ -618,7 +677,7 @@ def parse_pih3_adapter_opts(text):
                     "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
                     "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context", "colour_neurons",
                     "audio_token_mlp", "video_token_mlp", "audio_final_adaln", "dwd_norm_scale", "dwd_rgb_fold",
-                    "text_attn_boost", "audio_first", "audio_post"}
+                    "text_attn_boost", "audio_first", "audio_post", "chain_overlap_stab"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -872,6 +931,8 @@ def parse_pih3_adapter_opts(text):
         out["text_attn_boost"] = {"blocks": blk_str, "k_scale": k_scale, "v_scale": v_scale, "sigma_min": sigma_min}
     if "raw_context" in o:
         out["raw_context"] = bool(o["raw_context"])
+    if "chain_overlap_stab" in o:
+        out["chain_overlap_stab"] = parse_chain_overlap_stab(o["chain_overlap_stab"])
     _af_on = o.get("audio_first") not in (None, False)
     _ap_on = o.get("audio_post") not in (None, False)
     if _af_on and _ap_on:
@@ -2656,7 +2717,7 @@ def cache_pih3_model(key, loader):
 
 def pih3_sigmas(scheduler_cls, model, steps, version=PIH3_VERSION_DEFAULT):
     """The pi-Flow Scheduler's sigmas for the 2 / 4-step adapter, on `model`'s own (shifted) model sampling."""
-    min_raw_t, max_raw_t, final_scale = PIH3_VERSIONS[check_pih3_version(version)][1][check_pih3_steps(steps)]
+    min_raw_t, max_raw_t, final_scale = PIH3_VERSIONS[check_pih3_version(version)][1][check_pih3_steps(steps, version)]
     return scheduler_cls().get_sigmas(model, int(steps), min_raw_t, max_raw_t, final_scale)[0]
 
 
@@ -2954,7 +3015,7 @@ class MasterEngine:
         self.pih3_model = None
         self.pih3_raw = None
         self.pih3_refine = str(pass2_engine) == PASS2_ENGINE_PIH3
-        self.pih3_refine_steps = check_pih3_steps(pih3_refine_steps)
+        self.pih3_refine_steps = check_pih3_steps(pih3_refine_steps, self.pih3_version)
         self.pih3_refine_tail = check_pih3_tail(pih3_refine_tail, self.pih3_refine_steps)
         self.pih3_adapter_opts = parse_pih3_adapter_opts(pih3_adapter_json)
         self.pih3_probe_cfg = self.pih3_adapter_opts.pop("activation_probe", None)
@@ -2966,6 +3027,19 @@ class MasterEngine:
         # audio_post likewise changes no adapter weight: popped before pih3_adapter_key is built.
         _audio_post = self.pih3_adapter_opts.pop("audio_post", None)
         self.pih3_audio_post = _audio_post if self.pih3_mode else None
+        # chain_overlap_stab changes no adapter weight either: popped before the key. On by default for UltraFrame (explicit false wins).
+        _stab = self.pih3_adapter_opts.pop("chain_overlap_stab", None) or {}
+        _stab_on = _stab.get("enabled")
+        if _stab_on is None:
+            _stab_on = pih3_is_ultraframe(self.pih3_version)
+        self.chain_overlap_stab = None
+        if self.pih3_mode and _stab_on:
+            self.chain_overlap_stab = {"hf_radius": _stab.get("hf_radius", uf_overlap.DEFAULT_HF_RADIUS),
+                                       "hf_max": _stab.get("hf_max", uf_overlap.DEFAULT_HF_MAX),
+                                       "xfade_frames": _stab.get("xfade_frames", uf_overlap.DEFAULT_XFADE_FRAMES)}
+        self._uf_prev_tail = None          # previous clip's registered (stabilized) DWD tail
+        self._uf_floor_lap_v = None        # 0.92 x clip 1's tail lapV: the sharpness floor of the whole chain
+        self._uf_overlap = 22
         self._last_dwd_frames = None
         self._pih3_ap_neg_cache = {}
         self.handover_steps = 0
@@ -3151,7 +3225,7 @@ class MasterEngine:
     def _prepare_pih3_base(self, model):
         """pi-H3 mode: the base model (SigmaShift) is the pass-2 / audio-refine model; pass 1 is the pi-H3 model, loaded lazily by
         initialize_pih3_model. Only its sigmas are needed here (pass-2 tails and cached clips)."""
-        self.pih3_steps = check_pih3_steps(self.pih3_steps)
+        self.pih3_steps = check_pih3_steps(self.pih3_steps, getattr(self, "pih3_version", PIH3_VERSION_DEFAULT))
         self.turbo_steps = "8"
         _pih3_pack()
         scheduler_cls = nodes.NODE_CLASS_MAPPINGS.get("pi-Flow Scheduler")
@@ -3162,6 +3236,12 @@ class MasterEngine:
                   self.pih3_base_file, pih3_adapter_file(self.pih3_steps, self.pih3_version), self.pih3_steps)
         if self.shift_video != 12.0:
             _LOG.warning("pi-H3: shift_video is %.2f but the pi-H3 adapters are trained for 12.0", self.shift_video)
+        shift_audio = getattr(self, "shift_audio", PIH3_DEFAULT_SHIFT_AUDIO)
+        if pih3_is_ultraframe(getattr(self, "pih3_version", PIH3_VERSION_DEFAULT)):
+            if shift_audio != PIH3_UF_SHIFT_AUDIO:
+                _LOG.warning("pi-H3: shift_audio is %.2f but UltraFrame is trained for %.1f", shift_audio, PIH3_UF_SHIFT_AUDIO)
+        elif shift_audio != PIH3_DEFAULT_SHIFT_AUDIO:
+            _LOG.warning("pi-H3: shift_audio is %.2f but the pi-H3 adapters are trained for %.1f", shift_audio, PIH3_DEFAULT_SHIFT_AUDIO)
         return model, pih3_sigmas(scheduler_cls, model, self.pih3_steps, self.pih3_version).clone().cpu()
 
     def initialize_pih3_model(self, keep_head=False):
@@ -3174,7 +3254,7 @@ class MasterEngine:
         self.pih3_keep_head = bool(keep_head)
         self.initialize_model()
         pack = _pih3_pack()
-        steps = check_pih3_steps(self.pih3_steps)
+        steps = check_pih3_steps(self.pih3_steps, self.pih3_version)
         adapter = pih3_adapter_file(steps, self.pih3_version)
         keep_dwd = bool(keep_head) or (self.pih3_refine and adapter == pih3_adapter_file(self.pih3_refine_steps, self.pih3_version))
         key = (self.pih3_base_file, adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))
@@ -3460,25 +3540,72 @@ class MasterEngine:
             _LOG.warning("Clip %d: pi-H3 refine produced no DWD pixels (the head did not fire on the last step); "
                          "this clip is decoded with the VAE", clip_index + 1)
             return False
+        stab = self._stabilize_dwd_pixels(pixels, clip_index) if getattr(self, "chain_overlap_stab", None) is not None else None
         sink = self.dwd_sink
         if sink is None:
             from .motion_context_disk import register_dwd_frames as sink
-        ok = bool(sink(video, pixels))
+        xfade = int(stab["xfade_frames"]) if stab and clip_index > 0 else 0
+        if xfade > 0:
+            # optional boundary-crossfade metadata; a custom sink that does not take it keeps the old (video, pixels) call
+            try:
+                takes_xfade = "xfade_frames" in inspect.signature(sink).parameters
+            except (TypeError, ValueError):
+                takes_xfade = False
+            ok = bool(sink(video, pixels, xfade_frames=xfade)) if takes_xfade else bool(sink(video, pixels))
+        else:
+            ok = bool(sink(video, pixels))
+        if ok and getattr(self, "chain_overlap_stab", None) is not None:
+            # the next clip's stabilizer reference: what was just registered (the stabilized pixels)
+            self._uf_prev_tail = pixels[-max(int(self._uf_overlap), 8) - 2:].detach().float().cpu().clone()
         # audio-post shrinks these same frames (a reference, not a copy); consumed and cleared by _sample_pih3_audio_post
         self._last_dwd_frames = pixels if ok and getattr(self, "pih3_audio_post", None) else None
         return ok
+
+    def _stabilize_dwd_pixels(self, pixels, clip_index):
+        """Closed-loop overlap stabilizer (see uf_overlap): clip 1 records the sharpness floor; later clips are matched in place to
+        the previous clip's registered tail, BEFORE the pixels are registered. Returns the settings dict when active, else None."""
+        cfg = self.chain_overlap_stab
+        if cfg is None:
+            return None
+        overlap = int(self._uf_overlap)
+        try:
+            if clip_index == 0 or self._uf_prev_tail is None:
+                if clip_index == 0 and pixels.shape[0] > overlap:
+                    self._uf_floor_lap_v = uf_overlap.tail_floor_lap_v(pixels[-overlap:])
+                    _LOG.info("Clip %d: overlap stabilizer: sharpness floor lapV %.2f (0.92 x this clip's tail)", clip_index + 1, self._uf_floor_lap_v)
+                return cfg if clip_index > 0 else None
+            info = uf_overlap.stabilize_dwd_overlap_frames(pixels, self._uf_prev_tail, overlap, self._uf_floor_lap_v,
+                                                           cfg["hf_radius"], cfg["hf_max"])
+            if info["applied"]:
+                _LOG.info("Clip %d: overlap stabilizer: LUT + HF attenuation %.3f (lapV src %.1f ref %.1f target %.1f)", clip_index + 1,
+                          info["hf_a"], info["src_lap_v"], info["ref_lap_v"], info["target_lap_v"])
+            else:
+                _LOG.info("Clip %d: overlap stabilizer skipped (%s)", clip_index + 1, info["reason"])
+        except Exception as exc:     # a stabilizer failure must never cost the clip
+            _LOG.warning("Clip %d: overlap stabilizer failed (%s); the clip's pixels are used as they are", clip_index + 1, exc)
+        return cfg
 
     def _pih3_clean_context(self, previous_draft, clip_index, context_frames=None):
         """Single-pass pi-H3: the stored clip latent is what the DWD adapter's sampler left, not a clean VAE latent (the head
         decodes the pixels from the hidden states; issue #21), so conditioning the next clip on its tail makes that clip grainy.
         Re-encode ONLY the DWD pixels actually needed for `context_frames` (H3's video VAE encodes independent 17-frame chunks,
         so encoding 22 frames instead of 39 for context_length=22 is bit-identical on the 7 steps motion_ram slices and 33% faster)."""
+        return self._pih3_clean_context_for_size(previous_draft, None, clip_index, context_frames)
+
+    def _pih3_clean_context_for_size(self, previous_latent, target_video_hw, clip_index, context_frames=None, template=None):
+        """_pih3_clean_context at a chosen size. `previous_latent` is the clip whose DWD pixels are registered (its finished
+        latent, at the pass-2 size). `target_video_hw` = (h, w) PIXEL size of the pass this context is for; None / the registered
+        size = the native path. For a smaller pass (UltraFrame two-pass, pass 1 at w1 x h1) the last `context_frames` stabilized
+        DWD frames are resized to (h, w) (area when shrinking, bicubic otherwise), VAE-encoded, and written into `template` (the
+        low-res latent whose size they match, e.g. the stored pass-1 draft) with previous_latent's audio stream."""
         from . import motion_context_disk as mcd
-        video, audio = _streams_from_latent(previous_draft, "previous_draft")
+        video, audio = _streams_from_latent(previous_latent, "previous_draft")
         tail = mcd._dwd_tail(video)
         if tail is None or self.vae is None:
             _LOG.info("Clip %d: pi-H3 context: no DWD pixels for the previous clip, using its stored latent", clip_index + 1)
-            return previous_draft
+            return template if template is not None else previous_latent
+        fallback = template if template is not None else previous_latent
+        tvideo = _streams_from_latent(template, "template")[0] if template is not None else video
         need_frames = _pih3_context_tail_frames(int(video.shape[2]), int(tail.shape[0]), context_frames)
         if need_frames < int(tail.shape[0]):
             tail = tail[-need_frames:]
@@ -3488,30 +3615,50 @@ class MasterEngine:
         while covered < frames:
             covered += (1, 4, 4, 4, 4)[steps % 5]
             steps += 1
-        if covered != frames or steps > int(video.shape[2]) or (int(video.shape[2]) - steps) % 5 != 0:
+        if covered != frames or steps > int(tvideo.shape[2]) or (int(tvideo.shape[2]) - steps) % 5 != 0:
             _LOG.warning("Clip %d: pi-H3 context: DWD tail of %d frames does not fit the latent; using its stored latent", clip_index + 1, frames)
-            return previous_draft
+            return fallback
         pixels = tail.float().clamp(0.0, 1.0)
+        if target_video_hw is not None and tuple(int(x) for x in target_video_hw) != tuple(int(x) for x in pixels.shape[1:3]):
+            th, tw = (int(x) for x in target_video_hw)
+            x = pixels.permute(0, 3, 1, 2)
+            shrink = th <= x.shape[2] and tw <= x.shape[3]
+            x = torch.nn.functional.interpolate(x, size=(th, tw), mode="area" if shrink else "bicubic",
+                                                **({} if shrink else {"align_corners": False}))
+            pixels = x.permute(0, 2, 3, 1).clamp(0.0, 1.0).contiguous()
         enc = self.vae.encode(pixels)
         if enc.ndim == 4:
             enc = enc.unsqueeze(0)
-        if tuple(enc.shape[2:]) != (steps,) + tuple(video.shape[3:]):
+        if tuple(enc.shape[2:]) != (steps,) + tuple(tvideo.shape[3:]):
             _LOG.warning("Clip %d: pi-H3 context: re-encoded tail is %s, expected %s; using its stored latent", clip_index + 1,
-                         tuple(enc.shape), (video.shape[0], video.shape[1], steps) + tuple(video.shape[3:]))
-            return previous_draft
-        new_video = video.clone()
+                         tuple(enc.shape), (tvideo.shape[0], tvideo.shape[1], steps) + tuple(tvideo.shape[3:]))
+            return fallback
+        new_video = tvideo.clone()
         new_video[:, :, -steps:] = enc.to(device=new_video.device, dtype=new_video.dtype)
-        samples = previous_draft["samples"]
+        samples = (template if template is not None else previous_latent)["samples"]
         parts = [new_video, audio]
         if getattr(samples, "is_nested", False):
             new_samples = comfy.nested_tensor.NestedTensor(tuple(parts))
         else:
             new_samples = type(samples)(parts)
-        out = {k: previous_draft[k] for k in previous_draft.keys() if k != "samples"}
+        base = template if template is not None else previous_latent
+        out = {k: base[k] for k in base.keys() if k != "samples"}
         out["samples"] = new_samples
-        _LOG.info("Clip %d: pi-H3 context: the last %d latent steps of the previous clip are re-encoded from its DWD pixels (%d frames)",
-                  clip_index + 1, steps, frames)
+        _LOG.info("Clip %d: pi-H3 context: the last %d latent steps of the previous clip are re-encoded from its DWD pixels (%d frames%s)",
+                  clip_index + 1, steps, frames,
+                  f", resized to {int(target_video_hw[1])}x{int(target_video_hw[0])}" if target_video_hw is not None else "")
         return out
+
+    def _uf_two_pass_active(self, pass2_enabled):
+        """UltraFrame 3+1 / 2+1: pi-H3 mode + pi-H3 refine on the UltraFrame adapter with the same step count on both passes."""
+        if not (self.pih3_mode and pass2_enabled and self.pih3_refine and pih3_is_ultraframe(self.pih3_version)):
+            return False
+        if self.handover_steps > 0 or self.pih3_steps != self.pih3_refine_steps or self.pih3_steps - self.pih3_refine_tail < 1:
+            if self.handover_steps <= 0:
+                _LOG.warning("UltraFrame two-pass needs pih3_steps == pih3_refine_steps and a refine tail < steps (got %d / %d / tail %d); "
+                             "falling back to the full pass 1 + refine", self.pih3_steps, self.pih3_refine_steps, self.pih3_refine_tail)
+            return False
+        return True
 
     def _discard_dwd_stash(self):
         """Pass 1 on the shared DWD model: its head fired on pass 1's last step; drop those pixels."""
@@ -4795,6 +4942,18 @@ class MasterEngine:
         w1, h1 = pass1_res
         w2, h2 = pass2_res
         ref_images = dict(ref_images or {})
+        # UltraFrame two-pass early stop (3+1 / 2+1): pass 1 runs only the first k = steps - tail steps and hands its x0 estimate to
+        # the 3D latent upscaler; pass 2 finishes the last `tail` steps at full size on the SAME hot model.
+        uf_two_pass = self._uf_two_pass_active(pass2_enabled)
+        self._uf_overlap = int(context_length)
+        if getattr(self, "chain_overlap_stab", None) is not None and clip_index > 0 and previous_latent is not None:
+            try:
+                from . import motion_context_disk as _mcd
+                _tail = _mcd._dwd_tail(_streams_from_latent(previous_latent, "previous_latent")[0])
+                if _tail is not None:
+                    self._uf_prev_tail = _tail.detach().float().cpu().clone()
+            except Exception as exc:
+                _LOG.debug("Clip %d: overlap stabilizer: no registered tail of the previous clip (%s)", clip_index + 1, exc)
 
         # Chain memory: the previous clip's last frame that shows the people, one free picture slot, labelled in the prompt.
         # Every later encode below uses this prompt (the CFG negative keeps its own text).
@@ -4940,7 +5099,12 @@ class MasterEngine:
         self.last_draft = None
         self.memory_pick = None
         if not cached and clip_index > 0 and previous_draft is not None:
-            if self.pih3_mode and not pass2_enabled and not self.pih3_raw_context:
+            if uf_two_pass and not self.pih3_raw_context and previous_latent is not None:
+                # previous_draft is pass 1's half-denoised x0 estimate: the previous clip's finished, stabilized DWD pixels
+                # (registered under previous_latent at the pass-2 size) are the clean context, resized to this pass's size.
+                previous_draft = self._pih3_clean_context_for_size(previous_latent, (h1, w1), clip_index, int(context_length),
+                                                                   template=previous_draft)
+            elif self.pih3_mode and not pass2_enabled and not self.pih3_raw_context:
                 previous_draft = self._pih3_clean_context(previous_draft, clip_index, context_frames=int(context_length))
             elif self.handover_steps > 0 and not self.pih3_raw_context and previous_latent is not None:
                 # The stored draft is a noisy half-denoised latent: the previous clip's finished latent (its DWD pixels
@@ -5047,6 +5211,12 @@ class MasterEngine:
                     _LOG.warning("Clip %d: audio-first and audio_refine_steps are both on; the refine re-samples the audio again", clip_index + 1)
                 model = self.initialize_pih3_model(keep_head=not pass2_enabled)
                 sigmas_p1 = self.pass1_sigmas
+            if uf_two_pass:
+                k_uf = self.pih3_steps - self.pih3_refine_tail
+                sigmas_p1 = sigmas_p1[:k_uf + 1]
+                early_stop = True
+                _LOG.info("Clip %d: UltraFrame %d+%d: pass 1 runs grid[:%d] (%d steps) %s, x0 estimate -> upscale -> pass 2 finishes",
+                          clip_index + 1, k_uf, self.pih3_refine_tail, len(sigmas_p1), k_uf, [round(float(x), 4) for x in sigmas_p1])
             with self._time_gate_scope(model, clip_index, trim_p1), self._pih3_probe_scope(model):
                 if self.handoff_mode:
                     sampled_p1 = self._sample_handoff(model, sigmas_p1, pos_p1, latent_p1, seed)
@@ -5079,7 +5249,9 @@ class MasterEngine:
             elif self.pih3_mode and pass2_enabled:
                 if self.pih3_refine:
                     self._discard_dwd_stash()
-                self._unload_pih3()
+                if not uf_two_pass:
+                    # UltraFrame two-pass: pass 1 and pass 2 share one cached (base, adapter, adapter-key) model, which stays hot
+                    self._unload_pih3()
 
         if not pass2_enabled:
             if self.pih3_mode and not cached:
@@ -5177,7 +5349,7 @@ class MasterEngine:
                 positive=pos_p2,
                 latent_image=rejoined_latent,
                 sigmas=sigmas_p2,
-                seed=seed,
+                seed=seed + 1000 if uf_two_pass else seed,   # UltraFrame stage 2 re-noises with its own seed
                 add_noise=not handover,
             )
         _LOG.info("Clip %d: pass 2 sampling %.1f s", clip_index + 1, time.time() - pass2_started)

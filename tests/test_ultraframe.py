@@ -1,0 +1,469 @@
+"""UltraFrame DWD (Ref2VA) integration: versions / steps / schedules, adapter_json parsing, the 70/30 rank-concat merge, the
+closed-loop overlap stabilizer and the boundary crossfade. Helpers are exec'd from the engine source (no ComfyUI needed);
+uf_overlap is pure torch / numpy and is loaded from its file."""
+import ast
+import importlib.util
+import json
+import logging
+import re
+import sys
+import types
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = (ROOT / "pdd_pure_engine.py").read_text(encoding="utf-8")
+UF = "UltraFrame DWD (Ref2VA)"
+OTHERS = ("1.0 DWD", "1.5 DWD", "1.5 LoRA (Kijai, VAE decode)", "1.0 LoRA (Kijai, VAE decode)")
+
+_spec = importlib.util.spec_from_file_location("uf_overlap", ROOT / "uf_overlap.py")
+ufo = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ufo)
+
+
+def _ns():
+    tree = ast.parse(SRC)
+    names = {"PIH3_STEPS", "PIH3_SCHEDULE", "PIH3_SCHEDULE_15", "PIH3_SCHEDULE_ULTRAFRAME", "PIH3_VERSION_ULTRAFRAME",
+             "PIH3_VERSION_DEFAULT", "PIH3_VERSIONS", "PIH3_UF_SHIFT_AUDIO", "PIH3_DEFAULT_SHIFT_AUDIO", "FINAL_LAYER_PARTS",
+             "PIH3_AUDIO_FIRST_DEFAULTS", "PIH3_AUDIO_POST_DEFAULTS", "PIH3_AUDIO_POST_PRECISIONS", "PIH3_AUDIO_POST_BACKENDS",
+             "_AP_KV_D", "_AP_KV_BLOCKS", "_AP_KV_AUDIO_ROWS", "_AP_KV_TEXT_ROWS_FALLBACK"}
+    funcs = {"check_pih3_steps", "check_pih3_version", "pih3_is_ultraframe", "pih3_steps_for", "pih3_shift_audio_for",
+             "pih3_adapter_file", "pih3_raw_ts", "pih3_sigmas", "pih3_tail_sigmas", "check_pih3_tail", "parse_chain_overlap_stab",
+             "parse_pih3_adapter_opts", "blend_pih3_adapters", "_parse_block_set", "_parse_chroma", "parse_pih3_audio_first",
+             "parse_pih3_audio_post"}
+    body = [n for n in tree.body
+            if (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in names for t in n.targets))
+            or (isinstance(n, ast.FunctionDef) and n.name in funcs)]
+    ns = {"torch": torch, "re": re, "json": json, "os": __import__("os"), "contextlib": __import__("contextlib"),
+          "_LOG": logging.getLogger("test_ultraframe"), "AUDIO_MOD_TAG": 2,
+          "BLOCK_MOD_ORDER": ("shift", "scale", "gate", "shift", "scale", "gate")}
+    exec(compile(ast.Module(body=body, type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
+    return ns
+
+
+NS = _ns()
+
+
+class Versions(unittest.TestCase):
+    def test_steps_and_schedules(self):
+        self.assertEqual(NS["PIH3_STEPS"], (2, 3, 4))
+        self.assertEqual(NS["PIH3_SCHEDULE_ULTRAFRAME"], {2: (0.0, 0.93, 0.85), 3: (0.0, 0.96, 0.45), 4: (0.0, 0.96, 0.70)})
+        files, schedule = NS["PIH3_VERSIONS"][UF]
+        self.assertEqual(files, {s: "DWD_Ultraframe.safetensors" for s in (2, 3, 4)})
+        self.assertIs(schedule, NS["PIH3_SCHEDULE_ULTRAFRAME"])
+        self.assertTrue(NS["pih3_is_ultraframe"](UF))
+        for v in OTHERS + ("", None):
+            self.assertFalse(NS["pih3_is_ultraframe"](v))
+
+    def test_ultraframe_accepts_2_3_4_and_everything_else_rejects_3(self):
+        check, adapter = NS["check_pih3_steps"], NS["pih3_adapter_file"]
+        for s in (2, 3, 4):
+            self.assertEqual(check(s, UF), s)
+            self.assertEqual(adapter(s, UF), "DWD_Ultraframe.safetensors")
+        for v in OTHERS:
+            self.assertEqual(NS["pih3_steps_for"](v), (2, 4))
+            for ok in (2, 4):
+                self.assertEqual(check(ok, v), ok)
+            with self.assertRaises(ValueError):
+                check(3, v)
+            with self.assertRaises(ValueError):
+                adapter(3, v)
+        with self.assertRaises(ValueError):
+            check(5, UF)
+        with self.assertRaises(ValueError):
+            check(1, UF)
+
+    def test_raw_ts_follow_the_pi_flow_scheduler_formula(self):
+        for steps, (_, mx, fs) in NS["PIH3_SCHEDULE_ULTRAFRAME"].items():
+            want = torch.linspace(mx, mx * fs / (steps - 1 + fs), steps).tolist()
+            self.assertEqual(NS["pih3_raw_ts"](steps, UF), want)
+        # 3 steps: 0.96, then half way to 0.96*0.45/2.45
+        ts = NS["pih3_raw_ts"](3, UF)
+        self.assertAlmostEqual(ts[0], 0.96)
+        self.assertAlmostEqual(ts[-1], 0.96 * 0.45 / 2.45, places=6)
+        with self.assertRaises(ValueError):
+            NS["pih3_raw_ts"](3, "1.5 DWD")
+
+    def test_sigmas_pass_the_ultraframe_schedule_to_the_scheduler(self):
+        calls = []
+
+        class Sched:
+            def get_sigmas(self, model, steps, a, b, c):
+                calls.append((steps, a, b, c))
+                return ([1.0],)
+        for steps in (2, 3, 4):
+            NS["pih3_sigmas"](Sched, object(), steps, UF)
+        self.assertEqual(calls, [(2, 0.0, 0.93, 0.85), (3, 0.0, 0.96, 0.45), (4, 0.0, 0.96, 0.70)])
+
+    def test_two_pass_split_points(self):
+        grid4 = [0.9965, 0.9656, 0.9045, 0.7270, 0.0]
+        self.assertEqual(NS["pih3_tail_sigmas"](grid4, 1), [0.7270, 0.0])
+        self.assertEqual(grid4[:3 + 1], [0.9965, 0.9656, 0.9045, 0.7270])     # pass 1 of 3+1: first k = 4 - 1 steps
+        grid3 = [0.9965, 0.9404, 0.7198, 0.0]
+        self.assertEqual(NS["pih3_tail_sigmas"](grid3, 1), [0.7198, 0.0])
+        self.assertEqual(grid3[:2 + 1], [0.9965, 0.9404, 0.7198])             # 2+1
+
+    def test_audio_shift_is_derived_from_the_version(self):
+        self.assertEqual(NS["pih3_shift_audio_for"](UF), 6.0)
+        for v in OTHERS:
+            self.assertEqual(NS["pih3_shift_audio_for"](v), 3.0)
+
+    def test_node_wiring(self):
+        node = (ROOT / "master_node.py").read_text(encoding="utf-8")
+        for name in ("pih3_steps", "pih3_refine_steps"):
+            self.assertRegex(node, rf'"{name}": \("INT", \{{"default": 2, "min": 2, "max": 4, "step": 1')
+        i = node.index("def VALIDATE_INPUTS")
+        block = node[i:node.index("def IS_CHANGED")]
+        self.assertIn("pih3_version=None", block)
+        self.assertIn("pih3_steps_for(version)", block)
+        self.assertIn("shift_audio=pih3_shift_audio_for(pih3_version)", node)
+        self.assertIn("check_pih3_steps(kwargs.get(\"pih3_steps\") or 2, pih3_version)", node)
+
+
+class AdapterJson(unittest.TestCase):
+    P = staticmethod(lambda text: NS["parse_pih3_adapter_opts"](text))
+
+    def test_chain_overlap_stab_forms(self):
+        P = self.P
+        self.assertEqual(P('{"chain_overlap_stab": true}'), {"chain_overlap_stab": {"enabled": True}})
+        self.assertEqual(P('{"chain_overlap_stab": false}'), {"chain_overlap_stab": {"enabled": False}})
+        self.assertEqual(P('{"chain_overlap_stab": null}'), {"chain_overlap_stab": {"enabled": None}})
+        full = P('{"chain_overlap_stab": {"enabled": true, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 12}}')
+        self.assertEqual(full["chain_overlap_stab"], {"enabled": True, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 12})
+        self.assertEqual(P('{"chain_overlap_stab": {"hf_max": 0.2}}')["chain_overlap_stab"],
+                         {"enabled": True, "hf_radius": 0.85, "hf_max": 0.2, "xfade_frames": 12})
+        for bad in ('{"chain_overlap_stab": "yes"}', '{"chain_overlap_stab": {"oops": 1}}', '{"chain_overlap_stab": {"hf_max": 2}}',
+                    '{"chain_overlap_stab": {"xfade_frames": -1}}', '{"chain_overlap_stab": {"xfade_frames": 1.5}}',
+                    '{"chain_overlap_stab": {"hf_radius": 0}}'):
+            with self.assertRaises(ValueError, msg=bad):
+                P(bad)
+
+    def test_default_on_for_ultraframe_unless_explicitly_false(self):
+        # the engine resolves it in __init__: enabled None -> on for UltraFrame only; an explicit false always wins
+        self.assertIn("_stab_on = pih3_is_ultraframe(self.pih3_version)", SRC)
+        self.assertIn('self.pih3_adapter_opts.pop("chain_overlap_stab", None)', SRC)
+        # popped BEFORE the adapter cache key is built, so it never changes which model is cached
+        self.assertLess(SRC.index('pop("chain_overlap_stab"'), SRC.index("self.pih3_adapter_key = json.dumps"))
+
+    def test_adapter_blend_modules(self):
+        o = self.P('{"adapter_blend": {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.30, "blocks": "0-45", "modules": ["attn", "mlp"]}}')
+        ab = o["adapter_blend"]
+        self.assertEqual(ab["modules"], ["attn", "mlp"])
+        self.assertEqual(ab["blocks"], list(range(46)))
+        self.assertEqual(ab["mix"], 0.30)
+        self.assertFalse(ab["nonblock"])
+
+    def test_recipes_parse_and_are_listed(self):
+        spec = importlib.util.spec_from_file_location("pih3_recipes", ROOT / "pih3_recipes.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        names = ["UltraFrame · stock (Ref2VA, overlap stab)",
+                 "UltraFrame · 70/30 pi-H3 1.5 action merge (blocks 0-45)",
+                 "UltraFrame · 70/30 pi-H3 1.5 action merge + Audio-Post 320p 8-step CFG4",
+                 "UltraFrame · stock + Audio-Post 320p 8-step CFG4"]
+        for n in names:
+            self.assertIn(n, mod.PIH3_RECIPES)
+            parsed = self.P(mod.PIH3_RECIPES[n])
+            self.assertTrue(parsed["chain_overlap_stab"]["enabled"])
+        merge = self.P(mod.PIH3_RECIPES[names[1]])["adapter_blend"]
+        self.assertEqual((merge["file"], merge["mix"], merge["blocks"][-1], merge["modules"]),
+                         ("pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", 0.30, 45, ["attn", "mlp"]))
+        for n in (names[2], names[3]):
+            self.assertEqual({k: self.P(mod.PIH3_RECIPES[n])["audio_post"][k] for k in ("width", "height", "steps", "cfg")},
+                             {"width": 320, "height": 192, "steps": 8, "cfg": 4.0})
+
+
+def _lora(sd, root, out_f, in_f, rank, seed):
+    g = torch.Generator().manual_seed(seed)
+    sd[root + ".lora_A.weight"] = torch.randn(rank, in_f, generator=g)
+    sd[root + ".lora_B.weight"] = torch.randn(out_f, rank, generator=g)
+
+
+def _delta(sd, root):
+    a, b = sd[root + ".lora_A.weight"], sd[root + ".lora_B.weight"]
+    scale = float(sd[root + ".alpha"]) / a.shape[0] if root + ".alpha" in sd else 1.0
+    return scale * (b @ a)
+
+
+class Blend(unittest.TestCase):
+    """UltraFrame-shaped state dicts: rank-64-style LoRAs on blocks 0-45 attn/mlp, adaln_proj everywhere, full weights on 46-49,
+    an FP16 dwd_pixel_refiner and final_layer.audio_out."""
+
+    def build(self, seed):
+        sd = {}
+        for blk in range(50):
+            if blk <= 45:
+                _lora(sd, f"blocks.{blk}.attn.qkv_proj", 6, 4, 3, seed + blk)
+                _lora(sd, f"blocks.{blk}.mlp.fc1", 8, 4, 2, seed + 100 + blk)
+            else:
+                sd[f"blocks.{blk}.attn.qkv_proj.weight"] = torch.randn(6, 4, generator=torch.Generator().manual_seed(seed + blk))
+            sd[f"blocks.{blk}.adaln_proj.linear.weight"] = torch.randn(18, 4, generator=torch.Generator().manual_seed(seed + 200 + blk))
+            sd[f"blocks.{blk}.adaln_proj.linear.bias"] = torch.randn(18, generator=torch.Generator().manual_seed(seed + 300 + blk))
+        sd["dwd_pixel_refiner.conv.weight"] = torch.randn(3, 3, generator=torch.Generator().manual_seed(seed + 400)).half()
+        sd["final_layer.audio_out.weight"] = torch.randn(2, 4, generator=torch.Generator().manual_seed(seed + 500))
+        return sd
+
+    def test_rank_concat_on_blocks_0_45_attn_mlp_only(self):
+        sd, other = self.build(1), self.build(7)
+        ref = {k: v.clone() for k, v in sd.items()}
+        mix = 0.30
+        pairs, full, skipped = NS["blend_pih3_adapters"](sd, other, mix, set(range(46)), False, ["attn", "mlp"])
+        self.assertEqual(pairs, 46 * 2)
+        self.assertEqual(full, 0)
+        for blk in (0, 17, 45):
+            for lay in ("attn.qkv_proj", "mlp.fc1"):
+                root = f"blocks.{blk}.{lay}"
+                want = (1 - mix) * _delta(ref, root) + mix * _delta(other, root)
+                self.assertTrue(torch.allclose(_delta(sd, root), want, atol=1e-5), root)
+                # exact rank concatenation: r1 + r2
+                self.assertEqual(sd[root + ".lora_A.weight"].shape[0], ref[root + ".lora_A.weight"].shape[0] + other[root + ".lora_A.weight"].shape[0])
+        untouched = [k for k in ref if not re.match(r"blocks\.(\d|[1-3]\d|4[0-5])\.(attn|mlp)\.", k)]
+        self.assertGreater(len(untouched), 100)
+        for k in untouched:      # adaln_proj, blocks 46-49, dwd_pixel_refiner, final_layer.audio_out stay 100 % UltraFrame
+            self.assertTrue(torch.equal(sd[k], ref[k]), k)
+        for k in ("blocks.20.adaln_proj.linear.weight", "blocks.47.attn.qkv_proj.weight", "dwd_pixel_refiner.conv.weight", "final_layer.audio_out.weight"):
+            self.assertTrue(torch.equal(sd[k], ref[k]), k)
+
+    def test_mix_zero_is_a_noop(self):
+        sd, other = self.build(1), self.build(7)
+        ref = {k: v.clone() for k, v in sd.items()}
+        self.assertEqual(NS["blend_pih3_adapters"](sd, other, 0.0, set(range(46)), False, ["attn", "mlp"]), (0, 0, 0))
+        self.assertTrue(all(torch.equal(sd[k], ref[k]) for k in ref))
+
+
+def _frames(t=30, h=48, w=64, seed=0):
+    """A structured clip: moving gradient + texture, with a patch of exact black (0) in every frame."""
+    g = torch.Generator().manual_seed(seed)
+    yy, xx = torch.meshgrid(torch.linspace(0, 1, h), torch.linspace(0, 1, w), indexing="ij")
+    base = torch.stack([0.2 + 0.6 * xx, 0.15 + 0.6 * yy, 0.3 + 0.4 * (xx * yy)], dim=-1)
+    tex = (torch.rand(t, h, w, 3, generator=g) - 0.5) * 0.25
+    clip = (base.unsqueeze(0) + tex).clamp(0, 1)
+    clip[:, :6, :8] = 0.0
+    return clip
+
+
+def _sharpen(frames, amount):
+    return (frames + amount * (frames - ufo.gaussian_blur_frames(frames, 1.0))).clamp(0, 1)
+
+
+def _drift(frames):
+    """orange cast + extra contrast about mid-grey, black stays black, plus extra sharpness"""
+    x = frames * torch.tensor([1.18, 1.0, 0.82])
+    x = ((x - 0.5) * 1.25 + 0.5) * (frames > 0)
+    return _sharpen(x.clamp(0, 1), 1.0) * (frames > 0)      # exact blacks stay exact
+
+
+class Stabilizer(unittest.TestCase):
+    OVERLAP = 22
+
+    def setUp(self):
+        self.ref = _frames(seed=1)                       # the previous clip's registered tail
+        self.pix = _drift(_frames(seed=1))               # the new clip, drifted in colour / contrast / sharpness
+        self.floor = ufo.tail_floor_lap_v(self.ref[-self.OVERLAP:])
+
+    def mad(self, a, b):
+        return float((a - b).abs().mean())
+
+    def test_color_contrast_and_sharpness_are_pulled_back(self):
+        pix = self.pix.clone()
+        ref_ovl = self.ref[-(self.OVERLAP - 4):]
+        before = self.mad(pix[4:self.OVERLAP], ref_ovl)
+        lv_before = ufo.lap_variance(pix[4:self.OVERLAP])
+        ref_lv = ufo.lap_variance(ref_ovl)
+        self.assertGreater(lv_before, ref_lv * 1.03)
+        info = ufo.stabilize_dwd_overlap_frames(pix, self.ref, self.OVERLAP, floor_lap_v=self.floor)
+        self.assertTrue(info["applied"])
+        after = self.mad(pix[4:self.OVERLAP], ref_ovl)
+        self.assertLess(after, before * 0.6, (before, after))
+        # per-channel means (the orange cast) move back toward the reference
+        cast_before = (self.pix[4:self.OVERLAP].mean((0, 1, 2)) - ref_ovl.mean((0, 1, 2))).abs().max()
+        cast_after = (pix[4:self.OVERLAP].mean((0, 1, 2)) - ref_ovl.mean((0, 1, 2))).abs().max()
+        self.assertLess(float(cast_after), float(cast_before) * 0.4)
+        # contrast (luma std) too
+        self.assertLess(abs(float(ufo._luma(pix[4:self.OVERLAP]).std()) - float(ufo._luma(ref_ovl).std())),
+                        abs(float(ufo._luma(self.pix[4:self.OVERLAP]).std()) - float(ufo._luma(ref_ovl).std())))
+        # sharpness lands near the target (max of reference and floor) and never below the floor
+        lv_after = ufo.lap_variance(pix[4:self.OVERLAP])
+        self.assertLess(lv_after, lv_before)
+        self.assertGreaterEqual(lv_after, self.floor * 0.97)
+        self.assertGreater(info["hf_a"], 0.0)
+        self.assertLessEqual(info["hf_a"], 0.35 + 1e-9)
+
+    def test_blacks_stay_anchored(self):
+        info = ufo.stabilize_dwd_overlap_frames(self.pix.clone(), self.ref, self.OVERLAP, floor_lap_v=self.floor)
+        lut = info["lut"]
+        self.assertEqual(lut.shape, (3, 256))
+        self.assertTrue(np.all(lut[:, 0] == 0.0))
+        self.assertTrue(np.all(lut[:, 255] == 255.0))
+        self.assertTrue(np.all(np.diff(lut, axis=1) >= -1e-9), "monotone")
+        # the LUT alone maps 0 -> 0 exactly in every frame
+        lut_only = self.pix.clone()
+        ufo.apply_luts_inplace(lut_only, lut)
+        self.assertEqual(float(lut_only[:, :6, :8].max()), 0.0)
+        # with the HF blend on top, the interior of the black patch (away from its edges, which blur into neighbours) stays 0
+        pix = self.pix.clone()
+        ufo.stabilize_dwd_overlap_frames(pix, self.ref, self.OVERLAP, floor_lap_v=self.floor)
+        self.assertEqual(float(pix[:, :2, :2].max()), 0.0)
+
+    def test_floor_stops_the_sharpness_walking_down(self):
+        base = self.pix.clone()
+        a = base.clone()
+        ufo.stabilize_dwd_overlap_frames(a, self.ref, self.OVERLAP, floor_lap_v=0.0)
+        high_floor = ufo.lap_variance(self.pix[4:self.OVERLAP]) * 0.9       # a floor above the reference's own sharpness
+        b = base.clone()
+        info = ufo.stabilize_dwd_overlap_frames(b, self.ref, self.OVERLAP, floor_lap_v=high_floor)
+        self.assertEqual(info["target_lap_v"], max(info["ref_lap_v"], high_floor))
+        self.assertGreaterEqual(ufo.lap_variance(b[4:self.OVERLAP]), ufo.lap_variance(a[4:self.OVERLAP]))   # less blur with a higher floor
+        # an already-soft clip is never blurred further
+        soft = ufo.gaussian_blur_frames(self.ref, 1.5)
+        s = soft.clone()
+        info = ufo.stabilize_dwd_overlap_frames(s, self.ref, self.OVERLAP, floor_lap_v=self.floor)
+        self.assertEqual(info["hf_a"], 0.0)
+
+    def test_identical_clip_is_left_essentially_alone(self):
+        pix = self.ref.clone()
+        ufo.stabilize_dwd_overlap_frames(pix, self.ref, self.OVERLAP, floor_lap_v=self.floor)
+        self.assertLess(self.mad(pix, self.ref), 0.02)
+
+    def test_edge_cases_leave_pixels_untouched(self):
+        cases = {
+            "overlap < 8": (self.pix.clone(), self.ref, 7),
+            "short tail": (self.pix.clone(), self.ref[:10], self.OVERLAP),
+            "clip shorter than the overlap": (self.pix[:15].clone(), self.ref, self.OVERLAP),
+            "size mismatch": (self.pix.clone(), self.ref[:, :40], self.OVERLAP),
+        }
+        for name, (pix, tail, overlap) in cases.items():
+            before = pix.clone()
+            info = ufo.stabilize_dwd_overlap_frames(pix, tail, overlap, floor_lap_v=self.floor)
+            self.assertFalse(info["applied"], name)
+            self.assertTrue(torch.equal(pix, before), name)
+        nan = self.pix.clone()
+        nan[5, 3, 3, 0] = float("nan")
+        info = ufo.stabilize_dwd_overlap_frames(nan, self.ref, self.OVERLAP)
+        self.assertFalse(info["applied"])
+        self.assertFalse(ufo.stabilize_dwd_overlap_frames(None, self.ref, self.OVERLAP)["applied"])
+        self.assertFalse(ufo.stabilize_dwd_overlap_frames(self.pix.clone(), None, self.OVERLAP)["applied"])
+
+    def test_degenerate_content_does_not_crash(self):
+        flat = torch.full((30, 16, 16, 3), 0.4)
+        out = flat.clone()
+        info = ufo.stabilize_dwd_overlap_frames(out, flat.clone(), 12, floor_lap_v=1.0)
+        self.assertTrue(info["applied"])
+        self.assertTrue(torch.isfinite(out).all())
+        self.assertLessEqual(float(out.max()), 1.0)
+        black = torch.zeros(30, 16, 16, 3)
+        o2 = black.clone()
+        ufo.stabilize_dwd_overlap_frames(o2, black.clone(), 12)
+        self.assertEqual(float(o2.max()), 0.0)
+
+    def test_hf_blur_is_a_normalised_separable_gaussian(self):
+        k = ufo._gauss_kernel(0.85)
+        self.assertAlmostEqual(float(k.sum()), 1.0, places=6)
+        const = torch.full((2, 9, 9, 3), 0.5)
+        self.assertTrue(torch.allclose(ufo.gaussian_blur_frames(const, 0.85), const, atol=1e-6))
+
+    def test_engine_registers_stabilized_pixels_and_keeps_the_sink_signature(self):
+        # stabilizer runs before the sink call; an old (video, pixels) sink still works because xfade_frames is only passed when it is accepted
+        i = SRC.index("def _collect_dwd_pixels")
+        block = SRC[i:SRC.index("def _stabilize_dwd_pixels")]
+        self.assertLess(block.index("_stabilize_dwd_pixels"), block.index("sink(video, pixels"))
+        self.assertIn('"xfade_frames" in inspect.signature(sink).parameters', block)
+        self.assertIn("else bool(sink(video, pixels))", block)
+        disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
+        self.assertIn("def register_dwd_frames(video, pixels, xfade_frames=None):", disk)
+        self.assertIn('"xfade_frames": int(xfade_frames or 0)', disk)
+
+
+class Crossfade(unittest.TestCase):
+    def test_cosine_crossfade_keeps_frame_count_and_eases(self):
+        a, b = torch.zeros(12, 4, 4, 3), torch.ones(12, 4, 4, 3)
+        out = ufo.cosine_crossfade(a, b)
+        self.assertEqual(out.shape[0], 12)
+        w = out[:, 0, 0, 0]
+        self.assertTrue(torch.all(w[1:] > w[:-1]))
+        self.assertLess(float(w[0]), 0.05)
+        self.assertGreater(float(w[-1]), 0.95)
+        self.assertAlmostEqual(float(w[5] + w[6]), 1.0, places=5)          # symmetric about the middle
+        with self.assertRaises(ValueError):
+            ufo.cosine_crossfade(a, b[:5])
+
+    def test_boundary_offset_decay_preserves_count_and_reduces_the_step(self):
+        prev = torch.full((6, 8, 8, 3), 0.50)
+        cur = torch.full((60, 8, 8, 3), 0.44)                               # clip 2 starts 0.06 darker than clip 1 ended
+        step_before = float((cur[0] - prev[-1]).abs().mean())
+        n = cur.shape[0]
+        off = ufo.boundary_offset_decay(prev, cur, hold_frames=12, decay_frames=36)
+        self.assertEqual(cur.shape[0], n)                                   # frame count untouched
+        step_after = float((cur[0] - prev[-1]).abs().mean())
+        self.assertLess(step_after, step_before * 0.05)
+        self.assertTrue(torch.allclose(off, torch.full((3,), 0.06), atol=1e-6))
+        # held for 12 frames, then decays monotonically to the clip's own value, frames beyond hold + decay are untouched
+        lev = cur[:, 0, 0, 0]
+        self.assertTrue(torch.allclose(lev[:12], torch.full((12,), 0.50), atol=1e-6))
+        self.assertTrue(torch.all(lev[12:48] <= lev[11:47] + 1e-7))
+        self.assertTrue(torch.allclose(lev[48:], torch.full((12,), 0.44), atol=1e-6))
+        # the frame-to-frame jump anywhere inside the ramp is far smaller than the original boundary step
+        self.assertLess(float((lev[1:] - lev[:-1]).abs().max()), 0.06 * 0.1)
+
+    def test_offset_is_capped_and_degenerate_inputs_are_safe(self):
+        prev, cur = torch.zeros(4, 4, 4, 3), torch.ones(10, 4, 4, 3)
+        off = ufo.boundary_offset_decay(prev, cur)
+        self.assertTrue(torch.all(off.abs() <= 0.06 + 1e-9))
+        self.assertEqual(cur.shape[0], 10)
+        self.assertIsNone(ufo.boundary_offset_decay(None, cur))
+        self.assertIsNone(ufo.boundary_offset_decay(prev, torch.zeros(0, 4, 4, 3)))
+        short = torch.full((3, 4, 4, 3), 0.5)
+        ufo.boundary_offset_decay(torch.full((1, 4, 4, 3), 0.6), short, hold_frames=12, decay_frames=36)
+        self.assertEqual(short.shape[0], 3)
+
+    def test_disk_join_wiring_leaves_the_frame_count_alone(self):
+        disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
+        self.assertIn("uf_overlap.boundary_offset_decay(previous_raw, current_video, hold_frames=xfade)", disk)
+        i = disk.index("def _final_frame_count")
+        self.assertIn("int(desc[\"frames\"]) - int(desc[\"trim_frames\"])", disk[i:i + 300])   # unchanged
+
+
+class TwoPassGate(unittest.TestCase):
+    def method(self):
+        tree = ast.parse(SRC)
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
+        fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_uf_two_pass_active")
+        ns = dict(NS)
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+        return ns["_uf_two_pass_active"]
+
+    def eng(self, **kw):
+        base = dict(pih3_mode=True, pih3_refine=True, pih3_version=UF, handover_steps=0, pih3_steps=4, pih3_refine_steps=4, pih3_refine_tail=1)
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    def test_gate(self):
+        f = self.method()
+        self.assertTrue(f(self.eng(), True))
+        self.assertTrue(f(self.eng(pih3_steps=3, pih3_refine_steps=3), True))        # 2+1
+        self.assertFalse(f(self.eng(), False))                                         # single pass
+        self.assertFalse(f(self.eng(pih3_version="1.5 DWD"), True))
+        self.assertFalse(f(self.eng(pih3_refine=False), True))
+        self.assertFalse(f(self.eng(pih3_mode=False), True))
+        self.assertFalse(f(self.eng(pih3_refine_steps=3), True))                       # mismatched steps: falls back, with a warning
+        self.assertFalse(f(self.eng(pih3_steps=2, pih3_refine_steps=2, pih3_refine_tail=2), True))   # k would be 0
+        self.assertFalse(f(self.eng(handover_steps=2), True))
+
+    def test_render_clip_wiring(self):
+        i = SRC.index("    def render_clip(")
+        body = SRC[i:]
+        self.assertIn("uf_two_pass = self._uf_two_pass_active(pass2_enabled)", body)
+        self.assertIn("sigmas_p1 = sigmas_p1[:k_uf + 1]", body)
+        self.assertIn("k_uf = self.pih3_steps - self.pih3_refine_tail", body)
+        self.assertIn("seed=seed + 1000 if uf_two_pass else seed", body)
+        self.assertIn("if not uf_two_pass:\n                    # UltraFrame two-pass: pass 1 and pass 2 share", body)
+        self.assertIn("self._pih3_clean_context_for_size(previous_latent, (h1, w1), clip_index", body)
+        # early stop samples with return_denoised so the 3D upscaler gets the clean x0 estimate
+        self.assertIn("return_denoised=early_stop", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

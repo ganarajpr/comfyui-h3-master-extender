@@ -42,7 +42,7 @@ for _prefix in ("PIH3_AUDIO_FIRST_DEFAULTS = ", "PIH3_AUDIO_POST_DEFAULTS = ", "
     while SRC[_j - 1] == ",":  # multi-line dict literal
         _j = SRC.index("\n", _j + 1)
     exec(SRC[_i:_j], NS)
-for fn in ("_parse_block_set", "_parse_chroma", "parse_pih3_adapter_opts", "parse_pih3_audio_first", "parse_pih3_audio_post",
+for fn in ("_parse_block_set", "_parse_chroma", "parse_chain_overlap_stab", "parse_pih3_adapter_opts", "parse_pih3_audio_first", "parse_pih3_audio_post",
            "_audio_post_kv_bytes_per_row", "_audio_post_cond_text_rows", "_choose_audio_post_kv_backend", "_audio_post_kv_estimate_bytes",
            "freeze_audio_in_av_latent", "strip_video_guides_from_conditioning", "strip_visual_refs_from_conditioning",
            "shrink_frames_area", "_move_nested_to_cpu", "_safe_get_output"):

@@ -1,0 +1,228 @@
+"""UltraFrame chain stabilizers (pure torch / numpy, no ComfyUI imports).
+
+Closed-loop overlap stabilizer: clip i+1's DWD pixels drift from clip i's (colour, contrast, sharpness) and the drift compounds
+along a chain. Before a clip's pixels are registered (so both the final video and the NEXT clip's context tail use them) they are
+matched back to the previous clip's registered tail over the overlap window:
+
+  * a smooth, black-anchored per-channel histogram-matching LUT (colour / contrast / exposure), then
+  * a tight Gaussian high-frequency attenuation (blend toward a blurred copy) only when the clip is sharper than the reference,
+    never below a sharpness floor taken from clip 1 (so sharpness cannot walk downward over a long chain).
+
+Boundary crossfade helpers (`cosine_crossfade`, `boundary_offset_decay`) keep the frame count unchanged.
+Frames are float tensors (T, H, W, 3) in [0, 1].
+"""
+import math
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+SKIP_FRAMES = 4            # the first frames of a clip are the motion-context warm-up: never used for fitting
+FLOOR_FACTOR = 0.92        # sharpness floor = 0.92 x mean lapV of clip 1's tail
+LUT_SIGMA = 1.8
+LUT_RADIUS = 5
+DEFAULT_HF_RADIUS = 0.85
+DEFAULT_HF_MAX = 0.35
+DEFAULT_XFADE_FRAMES = 12
+DEFAULT_DECAY_FRAMES = 36
+
+_LAP = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]])
+
+
+def _luma(frames):
+    f = frames.float()
+    return 0.299 * f[..., 0] + 0.587 * f[..., 1] + 0.114 * f[..., 2]
+
+
+def lap_variance(frames):
+    """Mean over frames of the variance of the 3x3 Laplacian of the luma (a sharpness measure), on the 0-255 scale."""
+    if frames.shape[0] == 0:
+        return 0.0
+    y = _luma(frames).unsqueeze(1) * 255.0
+    lap = F.conv2d(y, _LAP.to(y.device).view(1, 1, 3, 3))
+    return float(lap.flatten(1).var(dim=1, unbiased=False).mean().item())
+
+
+def _gauss_kernel(radius, dtype=torch.float32, device="cpu"):
+    """Odd 1D Gaussian kernel for a PIL-style GaussianBlur(radius): sigma = radius, support ceil(3 sigma) (min 1)."""
+    sigma = max(float(radius), 1e-3)
+    half = max(1, int(math.ceil(3.0 * sigma)))
+    x = torch.arange(-half, half + 1, dtype=dtype, device=device)
+    k = torch.exp(-0.5 * (x / sigma) ** 2)
+    return k / k.sum()
+
+
+def gaussian_blur_frames(frames, radius):
+    """Separable Gaussian blur of (T, H, W, 3) frames (edge-replicated), pure torch conv2d."""
+    k = _gauss_kernel(radius, device=frames.device)
+    half = (k.numel() - 1) // 2
+    x = frames.float().permute(0, 3, 1, 2)
+    c = x.shape[1]
+    x = F.pad(x, (half, half, 0, 0), mode="replicate")
+    x = F.conv2d(x, k.view(1, 1, 1, -1).repeat(c, 1, 1, 1), groups=c)
+    x = F.pad(x, (0, 0, half, half), mode="replicate")
+    x = F.conv2d(x, k.view(1, 1, -1, 1).repeat(c, 1, 1, 1), groups=c)
+    return x.permute(0, 2, 3, 1)
+
+
+def _histograms(frames):
+    """(3, 256) float64 histograms of 8-bit-quantized frames, one row per channel."""
+    q = (frames.float().clamp(0.0, 1.0) * 255.0).round().long()
+    out = np.zeros((3, 256), dtype=np.float64)
+    for c in range(3):
+        out[c] = torch.bincount(q[..., c].reshape(-1), minlength=256).double().cpu().numpy()
+    return out
+
+
+def fit_cdf_lut(sh, rh):
+    """Smooth black-anchored histogram-matching LUT (256 entries on the 0-255 scale) taking histogram `sh` to `rh`."""
+    sh = np.asarray(sh, dtype=np.float64)
+    rh = np.asarray(rh, dtype=np.float64)
+    if sh.sum() <= 0 or rh.sum() <= 0:
+        return np.arange(256, dtype=np.float64)
+    scdf = (np.cumsum(sh) - 0.5 * sh) / sh.sum()
+    rcdf = (np.cumsum(rh) - 0.5 * rh) / rh.sum()
+    lut = np.interp(scdf, rcdf, np.arange(256, dtype=np.float64))
+    anchor0 = rh[0] > 0
+    if anchor0:
+        lut[0] = 0.0
+    xs = np.arange(-LUT_RADIUS, LUT_RADIUS + 1)
+    ker = np.exp(-0.5 * (xs / LUT_SIGMA) ** 2)
+    ker /= ker.sum()
+    padded = np.pad(lut, LUT_RADIUS, mode="edge")
+    lut = np.convolve(padded, ker, mode="valid")
+    if anchor0:
+        lut[0] = 0.0
+    lut[255] = 255.0
+    return np.maximum.accumulate(np.clip(lut, 0.0, 255.0))
+
+
+def apply_luts_inplace(pixels, luts, chunk=8):
+    """Apply per-channel LUTs ((3, 256) on the 0-255 scale, linearly interpolated) to (T, H, W, 3) frames, in place, in chunks."""
+    lut_t = torch.as_tensor(np.asarray(luts), dtype=torch.float32, device=pixels.device) / 255.0
+    for s in range(0, pixels.shape[0], chunk):
+        seg = pixels[s:s + chunk]
+        x = seg.float().clamp(0.0, 1.0) * 255.0
+        lo = x.floor().clamp(0, 254)
+        frac = x - lo
+        lo = lo.long()
+        out = torch.empty_like(x)
+        for c in range(3):
+            tab = lut_t[c]
+            out[..., c] = tab[lo[..., c]] * (1.0 - frac[..., c]) + tab[lo[..., c] + 1] * frac[..., c]
+        seg.copy_(out.clamp_(0.0, 1.0).to(seg.dtype))
+        del x, lo, frac, out
+
+
+def _pick_indices(n, k=4):
+    if n <= k:
+        return list(range(n))
+    return sorted({int(round(i * (n - 1) / (k - 1))) for i in range(k)})
+
+
+def fit_hf_attenuation(col_ovl, target_lv, hf_radius=DEFAULT_HF_RADIUS, hf_max=DEFAULT_HF_MAX):
+    """Blend weight a in [0, hf_max] toward a Gaussian-blurred copy so the overlap's lapV lands on `target_lv`. 0 when the clip is
+    not sharper than the target (within 3 %)."""
+    probe = col_ovl[_pick_indices(col_ovl.shape[0])].float()
+    col_lv = lap_variance(probe)
+    if hf_max <= 0.0 or col_lv <= target_lv * 1.03:
+        return 0.0
+    blur = gaussian_blur_frames(probe, hf_radius)
+    best_a, best_err = 0.0, abs(col_lv - target_lv)
+    steps = max(1, int(round(hf_max / 0.0125)))
+    for i in range(1, steps + 1):
+        a = hf_max * i / steps
+        err = abs(lap_variance(probe * (1.0 - a) + blur * a) - target_lv)
+        if err < best_err:
+            best_a, best_err = a, err
+    return float(best_a)
+
+
+def apply_hf_attenuation_inplace(pixels, a, hf_radius=DEFAULT_HF_RADIUS, chunk=8):
+    if a <= 0.0:
+        return
+    for s in range(0, pixels.shape[0], chunk):
+        seg = pixels[s:s + chunk]
+        x = seg.float()
+        seg.copy_((x * (1.0 - a) + gaussian_blur_frames(x, hf_radius) * a).clamp_(0.0, 1.0).to(seg.dtype))
+        del x
+
+
+def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, hf_radius=DEFAULT_HF_RADIUS,
+                                 hf_max=DEFAULT_HF_MAX):
+    """Match `pixels` ((T, H, W, 3) in [0, 1], edited IN PLACE, all frames) to the previous clip's registered tail over the
+    overlap window: src = pixels[4:overlap] vs ref = prev_tail[-(overlap - 4):]. Returns an info dict; `applied` is False (pixels
+    untouched) when the inputs do not allow a fit (overlap < 8, short tail, mismatched size, non-finite data)."""
+    info = {"applied": False, "hf_a": 0.0, "reason": None}
+    overlap = int(overlap)
+    if pixels is None or prev_tail is None or pixels.ndim != 4 or prev_tail.ndim != 4:
+        info["reason"] = "no pixels / tail"
+        return info
+    n = overlap - SKIP_FRAMES
+    if overlap < 8:
+        info["reason"] = "overlap < 8"
+        return info
+    if int(prev_tail.shape[0]) < n or int(pixels.shape[0]) < overlap:
+        info["reason"] = "tail or clip shorter than the overlap"
+        return info
+    if tuple(prev_tail.shape[1:3]) != tuple(pixels.shape[1:3]):
+        info["reason"] = "size mismatch"
+        return info
+    src = pixels[SKIP_FRAMES:overlap]
+    ref = prev_tail[-n:]
+    if not (torch.isfinite(src).all() and torch.isfinite(ref).all()):
+        info["reason"] = "non-finite"
+        return info
+    sh, rh = _histograms(src), _histograms(ref)
+    luts = np.stack([fit_cdf_lut(sh[c], rh[c]) for c in range(3)])
+    info["lut"] = luts
+    # Colour first on the overlap probe, then the sharpness fit against what the colour step leaves.
+    col = src.clone()
+    apply_luts_inplace(col, luts)
+    ref_lv = lap_variance(ref)
+    target_lv = max(ref_lv, float(floor_lap_v or 0.0))
+    info.update(ref_lap_v=ref_lv, target_lap_v=target_lv, src_lap_v=lap_variance(src))
+    a = fit_hf_attenuation(col, target_lv, hf_radius, hf_max)
+    del col
+    apply_luts_inplace(pixels, luts)
+    apply_hf_attenuation_inplace(pixels, a, hf_radius)
+    info.update(applied=True, hf_a=a)
+    return info
+
+
+def tail_floor_lap_v(tail_frames, factor=FLOOR_FACTOR):
+    """Sharpness floor recorded from clip 1's tail: 0.92 x its mean Laplacian variance."""
+    return float(factor) * lap_variance(tail_frames)
+
+
+def cosine_weights(n):
+    """n weights easing 0 -> 1 on a half cosine, strictly inside (0, 1) at the ends (so the first / last frames still mix)."""
+    return [0.5 - 0.5 * math.cos(math.pi * (i + 1) / (n + 1)) for i in range(int(n))]
+
+
+def cosine_crossfade(a, b):
+    """Blend two aligned windows of equal length ((n, H, W, 3)): frame i = (1 - w_i) a_i + w_i b_i, w a half cosine 0 -> 1. The
+    output has exactly n frames, so swapping a window for its crossfade never changes a clip's frame count."""
+    if a.shape != b.shape:
+        raise ValueError(f"cosine_crossfade: windows differ {tuple(a.shape)} vs {tuple(b.shape)}")
+    w = torch.tensor(cosine_weights(a.shape[0]), dtype=torch.float32, device=a.device).view(-1, 1, 1, 1)
+    return (a.float() * (1.0 - w) + b.float() * w).clamp_(0.0, 1.0).to(a.dtype)
+
+
+def boundary_offset_decay(previous_last, current, hold_frames=DEFAULT_XFADE_FRAMES, decay_frames=DEFAULT_DECAY_FRAMES,
+                          probe_frames=4, max_offset=0.06):
+    """Smooth the exposure / colour step at a clip boundary, IN PLACE on `current` ((T, H, W, 3)); the frame count is unchanged.
+    The per-channel mean difference between the previous clip's last `probe_frames` frames and `current`'s first ones is applied in
+    full for `hold_frames` frames, then decays to 0 over `decay_frames` frames on a half cosine (the previous clip is already
+    written, so only the new frames move). `previous_last` is (>= 1, H, W, 3). Returns the applied offset (3,) or None."""
+    if previous_last is None or current is None or current.shape[0] == 0 or previous_last.shape[0] == 0:
+        return None
+    k = min(int(probe_frames), previous_last.shape[0], current.shape[0])
+    off = (previous_last[-k:].float().mean(dim=(0, 1, 2)) - current[:k].float().mean(dim=(0, 1, 2))).clamp(-max_offset, max_offset)
+    hold = max(0, int(hold_frames))
+    decay = max(0, int(decay_frames))
+    total = min(current.shape[0], hold + decay)
+    for i in range(total):
+        w = 1.0 if i < hold else 0.5 + 0.5 * math.cos(math.pi * (i - hold + 1) / (decay + 1))
+        current[i] = (current[i].float() + off * w).clamp_(0.0, 1.0).to(current.dtype)
+    return off

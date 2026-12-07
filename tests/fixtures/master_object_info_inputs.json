@@ -1235,7 +1235,8 @@
    "1.0 DWD",
    "1.5 DWD",
    "1.5 LoRA (Kijai, VAE decode)",
-   "1.0 LoRA (Kijai, VAE decode)"
+   "1.0 LoRA (Kijai, VAE decode)",
+   "UltraFrame DWD (Ref2VA)"
   ]
  },
  "pih3_recipe": {
@@ -1255,7 +1256,11 @@
    "1.5 DWD 4-step clean audio + balanced look (opt_v2, recommended)",
    "1.5 DWD 4-step clean audio + balanced look + prompt boost (opt_v2_prompt)",
    "1.5 DWD 4-step clean audio + balanced look, faster (opt_v3_crisp)",
-   "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)"
+   "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)",
+   "UltraFrame \u00b7 stock (Ref2VA, overlap stab)",
+   "UltraFrame \u00b7 70/30 pi-H3 1.5 action merge (blocks 0-45)",
+   "UltraFrame \u00b7 70/30 pi-H3 1.5 action merge + Audio-Post 320p 8-step CFG4",
+   "UltraFrame \u00b7 stock + Audio-Post 320p 8-step CFG4"
   ]
  }
 }

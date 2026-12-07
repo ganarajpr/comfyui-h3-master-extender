@@ -1272,9 +1272,10 @@ def _pair_previous_tail_frames(latent_t):
     return _frames_from_video_t(int(latent_t) - prev_drop)
 
 
-def register_dwd_frames(video, pixels):
+def register_dwd_frames(video, pixels, xfade_frames=None):
     """Keep one clip's DWD pixels ((F, H, W, 3) in [0, 1], F = the VAE frame count). Returns False (nothing kept) when the
-    frame count is not the one the VAE would give."""
+    frame count is not the one the VAE would give. `xfade_frames` (optional, UltraFrame chain stabilizer): hold length of the
+    boundary exposure crossfade applied to this clip's first output frames (see uf_overlap.boundary_offset_decay)."""
     t = _video_t(video)
     expected = _frames_from_video_t(t)
     if pixels.ndim != 4 or int(pixels.shape[0]) != expected:
@@ -1283,7 +1284,7 @@ def register_dwd_frames(video, pixels):
         return False
     tail = pixels[-_pair_previous_tail_frames(t):].clone()
     with _DWD_LOCK:
-        _DWD_FRAMES[dwd_latent_key(video)] = {"full": pixels, "tail": tail}
+        _DWD_FRAMES[dwd_latent_key(video)] = {"full": pixels, "tail": tail, "xfade_frames": int(xfade_frames or 0)}
         while len(_DWD_FRAMES) > _DWD_MAX_ENTRIES:
             _DWD_FRAMES.popitem(last=False)
     return True
@@ -1312,6 +1313,13 @@ def _take_dwd_full(video):
             return None
         full, entry["full"] = entry["full"], None
         return full
+
+
+def _dwd_xfade_frames(video):
+    """The boundary-crossfade hold length registered with a clip's DWD pixels (0 = none)."""
+    with _DWD_LOCK:
+        entry = _DWD_FRAMES.get(dwd_latent_key(video))
+    return int(entry.get("xfade_frames") or 0) if entry else 0
 
 
 def _dwd_tail(video):
@@ -3614,6 +3622,7 @@ def _dwd_pair_decoded(data_path, prev_desc, curr_desc, meta):
                     int(tail.shape[0]), int(current.shape[0]), int(meta["previous_frames"]), int(meta["next_frames"]))
         return None
     decoded = torch.cat((tail.float(), current[warmup_start:].float()), dim=0).clamp_(0.0, 1.0)
+    meta["xfade_frames"] = int(entry.get("xfade_frames") or 0)
     _take_dwd_full(curr_v)
     return decoded
 
@@ -3666,6 +3675,7 @@ def _render_one_final_video_segment(
         if dwd_decoded is not None:
             decode_fn = lambda _vae, _chain, _decoded=dwd_decoded: _decoded
             dwd_used = True
+    xfade = int(meta.get("xfade_frames") or 0) if dwd_used else 0   # set by _dwd_pair_decoded
     decoded, previous_raw, current_raw, shift = _decode_pair_video(
         vae, chain, meta, decode_fn=decode_fn, forced_shift=forced_shift
     )
@@ -3675,6 +3685,12 @@ def _render_one_final_video_segment(
     if progress is not None:
         progress.advance()
     current_video = _correct_current_segment(previous_raw, current_raw)
+    if xfade > 0:
+        try:
+            from . import uf_overlap
+            uf_overlap.boundary_offset_decay(previous_raw, current_video, hold_frames=xfade)
+        except Exception as exc:   # optional polish: never cost the clip
+            log.warning("DWD boundary crossfade skipped (%s)", exc)
     del decoded, previous_raw, current_raw
     if dwd_used:
         log.info("H3 video output (DWD): clip %d, %d frames, %.1f s (no VAE decode)", i + 1,

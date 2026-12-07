@@ -14,9 +14,11 @@ AD2 = "pi_h3_2step_dwd_adapter_int8_convrot.safetensors"
 AD4 = "pi_h3_4step_dwd_adapter_int8_convrot.safetensors"
 GRID = [1.0, 0.8, 0.0]
 FUNCS = ("check_pih3_steps", "pih3_adapter_file", "pih3_pack_module", "pih3_missing_pack_error", "_pih3_pack", "load_pih3_model",
-         "pih3_sigmas", "hyperflow_tail_sigmas", "cache_pih3_model", "pih3_dwd_module", "check_pih3_tail", "pih3_tail_sigmas", "check_pih3_version", "pih3_is_comfy_lora", "_apply_pih3_post_opts")
+         "pih3_sigmas", "hyperflow_tail_sigmas", "cache_pih3_model", "pih3_dwd_module", "check_pih3_tail", "pih3_tail_sigmas", "check_pih3_version", "pih3_is_comfy_lora", "_apply_pih3_post_opts",
+         "pih3_is_ultraframe", "pih3_steps_for", "pih3_shift_audio_for")
 NAMES = ("PIH3_ACCEL_MODE", "PIH3_STEPS", "PIH3_BASE_DEFAULT", "PIH3_ADAPTER_FILES", "PIH3_SCHEDULE", "_PIH3_CACHE",
-         "PASS2_ENGINE_LORA", "PASS2_ENGINE_PIH3", "PASS2_ENGINES", "PIH3_REFINE_STEPS", "_PIH3_BASE_CACHE", "_PIH3_CACHE_MAX", "PIH3_SCHEDULE_15", "PIH3_VERSION_DEFAULT", "PIH3_VERSIONS")
+         "PASS2_ENGINE_LORA", "PASS2_ENGINE_PIH3", "PASS2_ENGINES", "PIH3_REFINE_STEPS", "_PIH3_BASE_CACHE", "_PIH3_CACHE_MAX", "PIH3_SCHEDULE_15", "PIH3_VERSION_DEFAULT", "PIH3_VERSIONS",
+         "PIH3_SCHEDULE_ULTRAFRAME", "PIH3_VERSION_ULTRAFRAME", "PIH3_UF_SHIFT_AUDIO", "PIH3_DEFAULT_SHIFT_AUDIO")
 LOG = logging.getLogger("test_pi_h3")
 
 
@@ -94,9 +96,17 @@ class Steps(unittest.TestCase):
         self.assertEqual([check(s) for s in (2, 4, "4")], [2, 4, 4])
         self.assertEqual(check(None), 2)
         self.assertEqual(check(""), 2)
-        for bad in (1, 3, 6, 8):
+        for bad in (1, 5, 6, 8):
             with self.assertRaises(ValueError):
                 check(bad)
+        # 3 steps exist only on UltraFrame: the version-aware check rejects it everywhere else
+        for version in ("1.0 DWD", "1.5 DWD", "1.5 LoRA (Kijai, VAE decode)", "1.0 LoRA (Kijai, VAE decode)"):
+            self.assertEqual(check(2, version), 2)
+            self.assertEqual(check(4, version), 4)
+            with self.assertRaises(ValueError):
+                check(3, version)
+            with self.assertRaises(ValueError):
+                adapter(3, version)
         self.assertEqual(adapter(2), AD2)
         self.assertEqual(adapter(4), AD4)
         self.assertEqual(NS["PIH3_BASE_DEFAULT"], BASE)
@@ -628,7 +638,7 @@ class HiddenModesStayInTheBackend(unittest.TestCase):
         self.assertIn("if accel_mode is not None and accel_mode not in ACCEL_MODES and not is_legacy_accel_mode(accel_mode):", self.node)
 
     def test_new_inputs_defaults_and_validation(self):
-        self.assertRegex(self.node, r'"pih3_refine_steps": \("INT", \{"default": 2, "min": 2, "max": 4, "step": 2')
+        self.assertRegex(self.node, r'"pih3_refine_steps": \("INT", \{"default": 2, "min": 2, "max": 4, "step": 1')
         self.assertRegex(self.node, r'"pih3_refine_tail": \("INT", \{"default": 1, "min": 1, "max": 4, "step": 1')
         self.assertLess(self.node.index('"pass2_engine": ('), self.node.index('"pih3_refine_steps": ('))
         self.assertLess(self.node.index('"pih3_refine_tail": ('), self.node.index('"time_gate_json": ('))
@@ -658,14 +668,15 @@ class Wiring(unittest.TestCase):
         self.assertLess(j, k)
         self.assertLess(k, self.node.index('"time_gate_json": ('))
         self.assertRegex(self.node, r'"pih3_base_file": \(_pih3_base_files\(\), \{"default": PIH3_BASE_DEFAULT')
-        self.assertRegex(self.node, r'"pih3_steps": \("INT", \{"default": 2, "min": 2, "max": 4, "step": 2')
+        self.assertRegex(self.node, r'"pih3_steps": \("INT", \{"default": 2, "min": 2, "max": 4, "step": 1')
 
     def test_validate_inputs_checks_only_in_pi_h3_mode(self):
         i = self.node.index("def VALIDATE_INPUTS")
         block = self.node[i:self.node.index("def IS_CHANGED")]
         self.assertIn("pih3_base_file=None, pih3_steps=None", block)
         self.assertIn("if normalize_accel_mode(accel_mode) == PIH3_ACCEL_MODE:", block)
-        self.assertIn("not in {list(PIH3_STEPS)}", block)
+        self.assertIn("not in {version_steps}", block)
+        self.assertIn("pih3_version=None", block)
 
     def test_extend_resolves_the_inputs_only_in_pi_h3_mode_and_passes_them_on(self):
         self.assertIn("pih3_refine = pass2_engine == PASS2_ENGINE_PIH3", self.node)

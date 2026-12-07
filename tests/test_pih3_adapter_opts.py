@@ -9,7 +9,7 @@ SRC = (Path(__file__).resolve().parents[1] / "pdd_pure_engine.py").read_text()
 NS = {"contextlib": __import__("contextlib"), "os": os, "re": re, "torch": torch, "json": json, "_LOG": logging.getLogger("t"), "AUDIO_MOD_TAG": 2,
       "BLOCK_MOD_ORDER": ("shift", "scale", "gate", "shift", "scale", "gate")}
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
-for fn in ("parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer", "scale_pih3_block_loras",
+for fn in ("parse_chain_overlap_stab", "parse_pih3_adapter_opts", "filter_pih3_adapter_sd", "blend_pih3_final_layer", "scale_pih3_block_loras",
            "audio_channel_scores", "filter_lora_blocks", "audio_mod_rows", "select_audio_neurons",
            "mask_pih3_audio_neurons", "blend_pih3_adapters"):
     s = SRC.index(f"def {fn}"); e = SRC.index("\ndef ", s + 5); exec(SRC[s:e], NS)

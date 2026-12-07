@@ -1305,7 +1305,7 @@ app.registerExtension({
                 // Turbo LoRAs are trained for about 4 steps; switching engine resets the turbo steps.
                 if (presetsMod) {
                     try {
-                        const { MASTER_PRESETS, matchPreset, presetSelectEntries } = presetsMod;
+                        const { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply } = presetsMod;
                         const matched = matchPreset((n) => W(n)?.value);
                         const sel = document.createElement("select");
                         sel.style.cssText = UI_CONTROL_CSS;
@@ -1326,7 +1326,8 @@ app.registerExtension({
                         sel.onchange = () => {
                             const p = MASTER_PRESETS.find((x) => x.id === sel.value);
                             if (!p) return;
-                            for (const [name, value] of Object.entries(p.values)) setW(name, value, { rerender: false });
+                            const writes = presetValuesToApply ? presetValuesToApply(matched, p) : p.values;
+                            for (const [name, value] of Object.entries(writes)) setW(name, value, { rerender: false });
                             renderUI();
                         };
                         wrap.appendChild(uiRow("preset", sel, { hint: "Fills the engine widgets below. Shows Custom when the values match no preset. Not saved itself: only the widgets are." }));

@@ -28,7 +28,7 @@ NS = {
 }
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
 for fn in (
-    "parse_pih3_adapter_opts",
+    "parse_chain_overlap_stab", "parse_pih3_adapter_opts",
     "_parse_block_set",
     "_pih3_outside_malloc_graph",
     "_pih3_get_attr",
