@@ -19,15 +19,15 @@ const UF = "UltraFrame DWD (Ref2VA)";
 const UF_BASE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
 const REFINE = "pi-H3 refine (DWD, no VAE decode)";
 const UF_LMS = "h3_upscaler_lms_v0.1.safetensors";
-const UF_STOCK = "UltraFrame \u00b7 stock (Ref2VA, overlap stab)";
-const UF_MERGE = "UltraFrame \u00b7 70/30 pi-H3 1.5 action merge (blocks 0-45)";
-const UF_MERGE_AP = "UltraFrame \u00b7 70/30 pi-H3 1.5 action merge + Audio-Post 320p 8-step CFG4";
+const UF_V2 = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish (recommended)";
+const UF_V2_REAL = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)";
 const UF_SPARSE = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows" };
-const UF_COMMON = { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: UF, pih3_base_file: UF_BASE, accel_mode: "pi-H3 (FL2VA adapter)", ...UF_SPARSE };
-const UF_SINGLE = { ...UF_COMMON, pih3_steps: 4, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine" };
-const UF_TWO_PASS = { ...UF_COMMON, pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: UF_LMS, pih3_refine_tail: 1 };
-// What leaving an UltraFrame preset puts back (widgets the non-UltraFrame presets do not set themselves).
-export const UF_EXIT_RESETS = { pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors", pih3_refine_steps: 2, pih3_refine_tail: 1, pass2_engine: "LoRA refine" };
+// MoreDense10: dense attention in the first 4 and last 6 blocks, later start, tighter tau (benchmarked 2+2 winner)
+const UF_DENSE10 = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 0.7, sparse_start_percent: 0.25, sparse_dense_blocks: "0, 1, 2, 3, 44, 45, 46, 47, 48, 49", sparse_sink: "exact_kv_and_rows" };
+const UF_COMMON = { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: UF, pih3_base_file: UF_BASE, accel_mode: "pi-H3 (FL2VA adapter)" };
+const UF_TWO_PASS = { ...UF_COMMON, pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: UF_LMS, pih3_steps: 4, pih3_refine_steps: 4 };
+// What leaving an UltraFrame preset puts back (widgets the non-UltraFrame presets do not set themselves). sparse_start_percent -1 / sink auto = piFlow's own.
+export const UF_EXIT_RESETS = { sparse_start_percent: -1, sparse_sink: "auto", pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors", pih3_refine_steps: 2, pih3_refine_tail: 1, pass2_engine: "LoRA refine" };
 
 // sol-attn on both passes, tuned on CHOODI c35 (founder 2026-11-30): tau 1.3 and no dense blocks saved 4.8 s per clip
 // (85.9 -> 81.1 s) with no measurable detail loss vs piFlow's tau 1.0 / dense blocks 0,1. Start / sink stay piFlow's (auto).
@@ -110,25 +110,32 @@ export const MASTER_PRESETS = [
         values: { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.5 DWD", pih3_recipe: NO_RECIPE, accel_mode: "pi-H3 (FL2VA adapter)", pih3_steps: 4, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine", ...SOL, sparse_tau: 1.6 },
     },
     {
-        id: "uf_70_30_full720",
+        id: "uf_best_2p2_dense10",
         group: "primary",
-        label: "UltraFrame + 1.5 (70/30) \u00b7 Single-Pass 720p (4-step) \u00b7 ~100 s",
-        hint: "UltraFrame DWD (Ref2VA) 4-step at 1280x720, ONE pass, with 30 % of pi-H3 1.5's action adapter merged into blocks 0-45 (attn + mlp LoRA deltas only; adaln, blocks 46-49, pixel refiner and audio_out stay UltraFrame). Audio shift 6 is automatic; closed-loop overlap stabilizer on. Needs DWD_Ultraframe.safetensors and the Ref2VA base. ~100 s per 15 s 720p clip.",
-        values: { ...UF_SINGLE, pih3_recipe: UF_MERGE },
+        label: "UltraFrame \u00b7 Best (2+2 Dense10) \u00b7 ~88 s",
+        hint: "UltraFrame 2+2: 2 of 4 steps at 608x352, 3D latent upscale, the last 2 steps at 1280x720 with MoreDense10 sol-attn (tau 0.7, start 0.25, dense blocks 0-3 and 44-49) and the 70/30 pi-H3 1.5 v2 polish. Benchmark: crispest action and portraits of the UltraFrame set; without Audio-Post the audio sits at -62 dB / -25 dB hiss. ~88 s per 15 s 720p clip.",
+        values: { ...UF_TWO_PASS, ...UF_DENSE10, pih3_refine_tail: 2, pih3_recipe: UF_V2 },
     },
     {
-        id: "uf_70_30_3p1",
+        id: "uf_best_photoreal_2p2_dense10",
         group: "primary",
-        label: "UltraFrame + 1.5 (70/30) \u00b7 Fast 3+1 720p \u00b7 ~72 s",
-        hint: "UltraFrame 3+1: pass 1 runs 3 of 4 steps at 608x352, the x0 estimate goes through the 3D latent upscaler (h3_upscaler_lms), and the same hot model finishes the last step at 1280x720 (DWD pixels). 70/30 pi-H3 1.5 action merge on blocks 0-45. Audio shift 6 automatic. ~72 s per 15 s 720p clip.",
-        values: { ...UF_TWO_PASS, pih3_steps: 4, pih3_refine_steps: 4, pih3_recipe: UF_MERGE },
+        label: "UltraFrame \u00b7 Best Photoreal (2+2 Dense10) \u00b7 ~88 s",
+        hint: "Best (2+2 Dense10) plus h3\\MMH3-RealismSlider-V1 at 1.2: removes the glossy / oily skin sheen on live-action portraits and dialogue. Leave it off (use Best) for stylized CGI or anime. ~88 s per 15 s 720p clip.",
+        values: { ...UF_TWO_PASS, ...UF_DENSE10, pih3_refine_tail: 2, pih3_recipe: UF_V2_REAL },
     },
     {
-        id: "uf_70_30_3p1_audiopost",
+        id: "uf_allrounder_2p2",
         group: "primary",
-        label: "UltraFrame + 1.5 (70/30) \u00b7 Fast 3+1 + Audio-Post \u00b7 ~85 s",
-        hint: "As Fast 3+1 plus Audio-Post (320x192, 8 steps, CFG 4): the audio is re-sampled on the undistilled base against the finished clip and swapped in; video untouched. Needs ComfyUI-H3-AudioRefine. ~85 s per 15 s 720p clip.",
-        values: { ...UF_TWO_PASS, pih3_steps: 4, pih3_refine_steps: 4, pih3_recipe: UF_MERGE_AP },
+        label: "UltraFrame \u00b7 All-Rounder (2+2) \u00b7 ~74 s",
+        hint: "UltraFrame 2+2 with the standard UltraFrame sol-attn (tau 1, dense blocks 0,1) and the v2 polish: fast all-rounder, sharpest dialogue edges, clean audio (-62 dB / -22 dB hiss), no fast-motion blockiness. ~74 s per 15 s 720p clip.",
+        values: { ...UF_TWO_PASS, ...UF_SPARSE, pih3_refine_tail: 2, pih3_recipe: UF_V2 },
+    },
+    {
+        id: "uf_fast_3p1",
+        group: "primary",
+        label: "UltraFrame \u00b7 Fast (3+1) \u00b7 ~62 s",
+        hint: "UltraFrame 3+1 (3 of 4 steps at 608x352, last step at 720p) with the v2 polish. ~62 s per 15 s 720p clip: faster than Standard (Pika + DMAD + Sol) and ahead of it on detail, shadow balance and audio.",
+        values: { ...UF_TWO_PASS, ...UF_SPARSE, pih3_refine_tail: 1, pih3_recipe: UF_V2 },
     },
     {
         id: "standard",
@@ -186,20 +193,6 @@ export const MASTER_PRESETS = [
         label: "pi-H3 1.5 LoRA (Kijai 2-step, VAE decode) \u00b7 ~62 s",
         hint: "As the 1.5 4-step LoRA preset with the 2-step LoRA (grid 1.0, 0.857, 0).",
         values: { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.5 LoRA (Kijai, VAE decode)", pih3_recipe: NO_RECIPE, accel_mode: "pi-H3 (FL2VA adapter)", pih3_steps: 2, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine", ...SOL },
-    },
-    {
-        id: "uf_stock_3p1",
-        group: "other",
-        label: "UltraFrame \u00b7 Pure 3+1 720p (Ref2VA) \u00b7 ~65 s",
-        hint: "UltraFrame as shipped (no merge), 3+1 two-pass: 3 of 4 steps at 608x352, 3D latent upscale, last step at 1280x720. Overlap stabilizer on. ~65 s per 15 s 720p clip.",
-        values: { ...UF_TWO_PASS, pih3_steps: 4, pih3_refine_steps: 4, pih3_recipe: UF_STOCK },
-    },
-    {
-        id: "uf_stock_2p1",
-        group: "other",
-        label: "UltraFrame \u00b7 Pure 2+1 720p (3-step, fastest) \u00b7 ~60 s",
-        hint: "UltraFrame as shipped on its 3-step schedule, 2+1 two-pass: 2 of 3 steps at 608x352, 3D latent upscale, last step at 1280x720. Fastest UltraFrame preset. ~60 s per 15 s 720p clip.",
-        values: { ...UF_TWO_PASS, pih3_steps: 3, pih3_refine_steps: 3, pih3_recipe: UF_STOCK },
     },
 ];
 

@@ -160,20 +160,35 @@ class AdapterJson(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("pih3_recipes", ROOT / "pih3_recipes.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        names = ["UltraFrame · stock (Ref2VA, overlap stab)",
-                 "UltraFrame · 70/30 pi-H3 1.5 action merge (blocks 0-45)",
-                 "UltraFrame · 70/30 pi-H3 1.5 action merge + Audio-Post 320p 8-step CFG4",
-                 "UltraFrame · stock + Audio-Post 320p 8-step CFG4"]
-        for n in names:
-            self.assertIn(n, mod.PIH3_RECIPES)
-            parsed = self.P(mod.PIH3_RECIPES[n])
-            self.assertTrue(parsed["chain_overlap_stab"]["enabled"])
-        merge = self.P(mod.PIH3_RECIPES[names[1]])["adapter_blend"]
-        self.assertEqual((merge["file"], merge["mix"], merge["blocks"][-1], merge["modules"]),
-                         ("pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", 0.30, 45, ["attn", "mlp"]))
-        for n in (names[2], names[3]):
-            self.assertEqual({k: self.P(mod.PIH3_RECIPES[n])["audio_post"][k] for k in ("width", "height", "steps", "cfg")},
-                             {"width": 320, "height": 192, "steps": 8, "cfg": 4.0})
+        stock = "UltraFrame \u00b7 stock (Ref2VA, overlap stab)"
+        v2 = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish (recommended)"
+        real = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)"
+        ap = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + Audio-Post 320p 8-step CFG4"
+        self.assertEqual([k for k in mod.PIH3_RECIPES if k.startswith("UltraFrame")], [stock, v2, real, ap], "exactly the four, superseded ones gone")
+        for n in (stock, v2, real, ap):
+            self.assertTrue(self.P(mod.PIH3_RECIPES[n])["chain_overlap_stab"]["enabled"], n)
+        merge = {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.30, "blocks": list(range(46)), "modules": ["attn", "mlp"], "nonblock": False}
+        polish = {"dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93},
+                  "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}}
+        for n in (v2, real, ap):
+            o = self.P(mod.PIH3_RECIPES[n])
+            self.assertEqual(o["adapter_blend"], merge, n)
+            for k, v in polish.items():
+                self.assertEqual({kk: o[k][kk] for kk in v}, v, (n, k))
+            self.assertEqual(o["video_token_mlp"]["blocks"], "46-49")
+            self.assertEqual(o["video_token_mlp"]["mix"], 0.5)
+            self.assertEqual(o["video_token_mlp"]["sigma_max"], 0.5)
+        for n in (v2, real):
+            self.assertEqual(self.P(mod.PIH3_RECIPES[n])["audio_token_mlp"]["mix"], -0.35)
+            self.assertNotIn("audio_post", self.P(mod.PIH3_RECIPES[n]))
+        # RealismSlider: ONE backslash after parsing the JSON text
+        self.assertEqual(self.P(mod.PIH3_RECIPES[real])["pre_loras"], [["h3\\MMH3-RealismSlider-V1.safetensors", 1.2]])
+        self.assertEqual(json.loads(mod.PIH3_RECIPES[real])["pre_loras"][0][0], "h3\\MMH3-RealismSlider-V1.safetensors")
+        self.assertNotIn("pre_loras", self.P(mod.PIH3_RECIPES[v2]))
+        # Audio-Post replaces the audio, so audio_token_mlp stays off there
+        o = self.P(mod.PIH3_RECIPES[ap])
+        self.assertNotIn("audio_token_mlp", o)
+        self.assertEqual({k: o["audio_post"][k] for k in ("width", "height", "steps", "cfg")}, {"width": 320, "height": 192, "steps": 8, "cfg": 4.0})
 
 
 def _lora(sd, root, out_f, in_f, rank, seed):

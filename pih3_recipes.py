@@ -54,15 +54,15 @@ PIH3_RECIPES = {
     "1.5 DWD 4-step clean audio + balanced look, faster (opt_v3_crisp)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.4}, "audio_final_adaln": {"mix": 0.35, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
     # Runner-up (opt_v1_clean): pure token-gated trunk without RGB fold (keeps raw FL2VA teacher chroma & 30/30w Egyptian recall).
     "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "audio_final_adaln": {"mix": 0.45, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}}',
-    # ULTRAFRAME (2026-12-07): pih3_version "UltraFrame DWD (Ref2VA)" on the Ref2VA base (audio shift 6 is automatic). chain_overlap_stab = the
-    # closed-loop overlap stabilizer (histogram LUT + capped HF attenuation against the previous clip's tail, plus a boundary exposure
-    # crossfade); it is already ON by default for UltraFrame, written out here so the recipe is explicit.
+    # ULTRAFRAME (pih3_version "UltraFrame DWD (Ref2VA)", Ref2VA base; audio shift 6 is automatic). chain_overlap_stab = closed-loop overlap
+    # stabilizer (on by default for UltraFrame, written out so the recipe is explicit). v2 polish = 70/30 merge of pi-H3 1.5's 4-step adapter
+    # (blocks 0-45 attn + mlp only) + RGB fold + text-attention boost + step-4 video_token_mlp on 46-49 + audio_token_mlp on 46-49.
     "UltraFrame \u00b7 stock (Ref2VA, overlap stab)": '{"chain_overlap_stab": true}',
-    # 70/30 merge: 30 % of pi-H3 1.5's 4-step DWD adapter, blocks 0-45 attn + mlp LoRA deltas ONLY (exact rank concatenation). adaln_proj,
-    # blocks 46-49, dwd_pixel_refiner and final_layer.audio_out stay 100 % UltraFrame.
-    "UltraFrame \u00b7 70/30 pi-H3 1.5 action merge (blocks 0-45)": '{"adapter_blend": {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.30, "blocks": "0-45", "modules": ["attn", "mlp"]}, "chain_overlap_stab": true}',
-    "UltraFrame \u00b7 70/30 pi-H3 1.5 action merge + Audio-Post 320p 8-step CFG4": '{"adapter_blend": {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.30, "blocks": "0-45", "modules": ["attn", "mlp"]}, "audio_post": {"width": 320, "height": 192, "steps": 8, "cfg": 4.0}, "chain_overlap_stab": true}',
-    "UltraFrame \u00b7 stock + Audio-Post 320p 8-step CFG4": '{"audio_post": {"width": 320, "height": 192, "steps": 8, "cfg": 4.0}, "chain_overlap_stab": true}',
+    "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish (recommended)": '{"adapter_blend": {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.30, "blocks": "0-45", "modules": ["attn", "mlp"]}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.5}, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "chain_overlap_stab": true}',
+    # + RealismSlider 1.2 merged into the base: removes the glossy / oily skin sheen on live-action portraits and dialogue.
+    "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)": '{"adapter_blend": {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.30, "blocks": "0-45", "modules": ["attn", "mlp"]}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.5}, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "pre_loras": [["h3\\\\MMH3-RealismSlider-V1.safetensors", 1.2]], "chain_overlap_stab": true}',
+    # Audio-Post replaces the audio anyway, so audio_token_mlp stays off here.
+    "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + Audio-Post 320p 8-step CFG4": '{"adapter_blend": {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.30, "blocks": "0-45", "modules": ["attn", "mlp"]}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}, "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.5}, "audio_post": {"width": 320, "height": 192, "steps": 8, "cfg": 4.0}, "chain_overlap_stab": true}',
 }
 
 

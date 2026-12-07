@@ -6,8 +6,8 @@ import { pih3RecipeValue, PIH3_RECIPE_DEFAULT } from "../web/widget_migration.js
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 assert.equal(new Set(MASTER_PRESETS.map(p => p.id)).size, MASTER_PRESETS.length, "unique ids");
-const PRIMARY = ["pih3_15_dwd_single_4_720_audiopost", "standard_sol", "pika_single_4_720", "pih3_15_dwd_single_4_720_fast_audiopost", "pih3_15_dwd_single_4_720", "pih3_15_dwd_single_4_720_fast", "uf_70_30_full720", "uf_70_30_3p1", "uf_70_30_3p1_audiopost"];
-const OTHER = ["standard", "pika_single_720", "pih3_15_lora_single_4_720", "pih3_15_lora_single_2_720", "uf_stock_3p1", "uf_stock_2p1"];
+const PRIMARY = ["pih3_15_dwd_single_4_720_audiopost", "standard_sol", "pika_single_4_720", "pih3_15_dwd_single_4_720_fast_audiopost", "pih3_15_dwd_single_4_720", "pih3_15_dwd_single_4_720_fast", "uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1"];
+const OTHER = ["standard", "pika_single_720", "pih3_15_lora_single_4_720", "pih3_15_lora_single_2_720"];
 const DELETED = ["pih3_full_2", "pih3_full_4", "pih3_single_2_720", "pih3_single_4_720", "pika_pih3_refine_2", "pika_pih3_refine_4", "pika720_pih3_refine_4_same", "pika2_pih3_2_handover_720"];
 for (const id of DELETED) assert(!MASTER_PRESETS.some(p => p.id === id), `${id} was removed`);
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), [...PRIMARY, ...OTHER], "exact dropdown order");
@@ -26,11 +26,10 @@ const EXPECTED_LABEL = {
     pika_single_720: "Pika \u00b7 Single-Pass 720p (6-step, no DMAD) \u00b7 ~155 s",
     pih3_15_lora_single_4_720: "pi-H3 1.5 LoRA (Kijai 4-step, VAE decode) \u00b7 ~95 s",
     pih3_15_lora_single_2_720: "pi-H3 1.5 LoRA (Kijai 2-step, VAE decode) \u00b7 ~62 s",
-    uf_70_30_full720: "UltraFrame + 1.5 (70/30) \u00b7 Single-Pass 720p (4-step) \u00b7 ~100 s",
-    uf_70_30_3p1: "UltraFrame + 1.5 (70/30) \u00b7 Fast 3+1 720p \u00b7 ~72 s",
-    uf_70_30_3p1_audiopost: "UltraFrame + 1.5 (70/30) \u00b7 Fast 3+1 + Audio-Post \u00b7 ~85 s",
-    uf_stock_3p1: "UltraFrame \u00b7 Pure 3+1 720p (Ref2VA) \u00b7 ~65 s",
-    uf_stock_2p1: "UltraFrame \u00b7 Pure 2+1 720p (3-step, fastest) \u00b7 ~60 s",
+    uf_best_2p2_dense10: "UltraFrame \u00b7 Best (2+2 Dense10) \u00b7 ~88 s",
+    uf_best_photoreal_2p2_dense10: "UltraFrame \u00b7 Best Photoreal (2+2 Dense10) \u00b7 ~88 s",
+    uf_allrounder_2p2: "UltraFrame \u00b7 All-Rounder (2+2) \u00b7 ~74 s",
+    uf_fast_3p1: "UltraFrame \u00b7 Fast (3+1) \u00b7 ~62 s",
 };
 assert.deepEqual(LABEL, EXPECTED_LABEL, "exact labels");
 for (const p of MASTER_PRESETS) assert(/~\d+ s$/.test(p.label), `${p.id}: label ends with a ~N s estimate`);
@@ -137,37 +136,39 @@ assert.equal(pih3RecipeValue("gone", [AUDIO_POST]), STOCK);
 assert.equal(pih3RecipeValue(AUDIO_POST, [STOCK, AUDIO_POST]), AUDIO_POST);
 console.log("pih3_recipe presets ok");
 
-// UltraFrame presets (2026-12-07)
+// UltraFrame presets: the four benchmarked v2 polish configurations (the five earlier ones are gone)
 const UF = "UltraFrame DWD (Ref2VA)";
 const UF_BASE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
-const UF_STOCK = "UltraFrame \u00b7 stock (Ref2VA, overlap stab)";
-const UF_MERGE = "UltraFrame \u00b7 70/30 pi-H3 1.5 action merge (blocks 0-45)";
-const UF_MERGE_AP = "UltraFrame \u00b7 70/30 pi-H3 1.5 action merge + Audio-Post 320p 8-step CFG4";
+const UF_V2 = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish (recommended)";
+const UF_V2_REAL = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)";
 const byId = (id) => MASTER_PRESETS.find(p => p.id === id);
-const ufs = MASTER_PRESETS.filter(p => p.id.startsWith("uf_"));
-assert.equal(ufs.length, 5);
-assert(MASTER_PRESETS.some(p => p.id === "pika_single_4_720"), "existing presets stay");
+const ufs = MASTER_PRESETS.filter(p => p.values.pih3_version === UF);
+assert.deepEqual(ufs.map(p => p.id), ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1"]);
+assert(ufs.every(p => p.group === "primary"));
+for (const old of ["uf_70_30_full720", "uf_70_30_3p1", "uf_70_30_3p1_audiopost", "uf_stock_3p1", "uf_stock_2p1"]) assert(!byId(old), `${old} removed`);
+for (const id of ["standard_sol", "standard", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720"]) assert(byId(id), `${id} stays`);
 for (const p of ufs) {
-    assert.equal(p.values.pih3_version, UF, `${p.id}: version`);
-    assert.equal(p.values.pih3_base_file, UF_BASE, `${p.id}: Ref2VA base`);
-    assert.equal(p.values.accel_mode, "pi-H3 (FL2VA adapter)");
-    assert.equal(p.values.sparse_method, "sol-attn");
-    assert.equal(p.values.sparse_tau, 1);
-    assert.equal(p.values.sparse_dense_blocks, "0, 1");
-    assert.equal(p.values.sparse_sink, "exact_kv_and_rows");
-    assert.equal(p.values.diversity_lora, "none");
-    assert(!("shift_audio" in p.values), "shift_audio is derived from pih3_version, not a widget");
+    const v = p.values;
+    assert.deepEqual([v.pih3_base_file, v.accel_mode, v.diversity_lora, v.handover_pass1_steps, v.pass1_resolution, v.pass2_resolution, v.pass2_engine, v.upscaler_model, v.pih3_steps, v.pih3_refine_steps, v.sla_enabled, v.sparse_method, v.sparse_sink],
+        [UF_BASE, "pi-H3 (FL2VA adapter)", "none", 0, "608x352 (16:9)", "1280x720", REFINE, "h3_upscaler_lms_v0.1.safetensors", 4, 4, true, "sol-attn", "exact_kv_and_rows"], p.id);
+    assert(!("shift_audio" in v), "shift_audio is derived from pih3_version, not a widget");
 }
-const full = byId("uf_70_30_full720").values;
-assert.deepEqual([full.pih3_steps, full.pass1_resolution, full.pass2_resolution, full.pass2_engine, full.pih3_recipe], [4, "1280x720 (16:9)", "off (pass 1 only)", "LoRA refine", UF_MERGE]);
-for (const [id, steps, recipe] of [["uf_70_30_3p1", 4, UF_MERGE], ["uf_70_30_3p1_audiopost", 4, UF_MERGE_AP], ["uf_stock_3p1", 4, UF_STOCK], ["uf_stock_2p1", 3, UF_STOCK]]) {
+const DENSE10 = { sparse_tau: 0.7, sparse_start_percent: 0.25, sparse_dense_blocks: "0, 1, 2, 3, 44, 45, 46, 47, 48, 49" };
+const STD_UF = { sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1" };
+for (const [id, tail, sparse, recipe] of [["uf_best_2p2_dense10", 2, DENSE10, UF_V2], ["uf_best_photoreal_2p2_dense10", 2, DENSE10, UF_V2_REAL], ["uf_allrounder_2p2", 2, STD_UF, UF_V2], ["uf_fast_3p1", 1, STD_UF, UF_V2]]) {
     const v = byId(id).values;
-    assert.deepEqual([v.pih3_steps, v.pih3_refine_steps, v.pih3_refine_tail, v.pass1_resolution, v.pass2_resolution, v.pass2_engine, v.upscaler_model, v.pih3_recipe],
-        [steps, steps, 1, "608x352 (16:9)", "1280x720", REFINE, "h3_upscaler_lms_v0.1.safetensors", recipe], id);
+    assert.equal(v.pih3_refine_tail, tail, id);
+    assert.equal(v.pih3_recipe, recipe, id);
+    for (const [k, w] of Object.entries(sparse)) assert.equal(v[k], w, `${id}: ${k}`);
 }
-assert.deepEqual({ ...byId("uf_70_30_3p1_audiopost").values, pih3_recipe: UF_MERGE }, byId("uf_70_30_3p1").values, "audiopost = 3+1 + a recipe");
-// leaving UltraFrame resets the widgets the other presets do not set; entering / non-UltraFrame moves do not
-for (const to of MASTER_PRESETS.filter(p => !p.id.startsWith("uf_"))) {
+assert.deepEqual({ ...byId("uf_best_photoreal_2p2_dense10").values, pih3_recipe: UF_V2 }, byId("uf_best_2p2_dense10").values, "photoreal = best + the RealismSlider recipe");
+assert.deepEqual({ ...byId("uf_fast_3p1").values, pih3_refine_tail: 2 }, byId("uf_allrounder_2p2").values, "fast = all-rounder with tail 1");
+// every preset matches only itself
+for (const p of MASTER_PRESETS) assert.equal(matchPreset((n) => p.values[n])?.id, p.id, `${p.id} matches itself`);
+// leaving UltraFrame resets the widgets the other presets do not set
+assert.equal(UF_EXIT_RESETS.sparse_start_percent, -1);
+assert.equal(UF_EXIT_RESETS.sparse_sink, "auto");
+for (const to of MASTER_PRESETS.filter(p => p.values.pih3_version !== UF)) {
     for (const from of ufs) {
         const node = { ...from.values, ...presetValuesToApply(from, to) };
         assert.equal(matchPreset((n) => node[n])?.id, to.id, `${from.id} -> ${to.id}`);
@@ -175,7 +176,16 @@ for (const to of MASTER_PRESETS.filter(p => !p.id.startsWith("uf_"))) {
         assert.equal(node.pih3_version, to.values.pih3_version, "version resets (so the derived audio shift does too)");
     }
 }
+{
+    const best = byId("uf_best_2p2_dense10");
+    const ap = presetValuesToApply(best, byId("pih3_15_dwd_single_4_720_audiopost"));
+    assert.equal(ap.sparse_start_percent, -1, "start percent restored leaving Dense10");
+    assert.equal(ap.sparse_sink, "auto", "sink restored leaving Dense10");
+    const sol = presetValuesToApply(best, byId("standard_sol"));
+    assert.equal(sol.sparse_start_percent, 0, "standard_sol keeps its own start percent");
+    assert.equal(sol.sparse_sink, "exact_kv_and_rows", "standard_sol keeps its own sink");
+}
 assert.deepEqual(presetValuesToApply(byId("standard"), byId("pika_single_4_720")), byId("pika_single_4_720").values, "no resets outside UltraFrame");
-assert.deepEqual(presetValuesToApply(byId("standard"), byId("uf_stock_3p1")), byId("uf_stock_3p1").values);
-assert.deepEqual(presetValuesToApply(byId("uf_stock_3p1"), byId("uf_stock_2p1")), byId("uf_stock_2p1").values, "UltraFrame -> UltraFrame sets its own values");
+assert.deepEqual(presetValuesToApply(byId("standard"), byId("uf_fast_3p1")), byId("uf_fast_3p1").values);
+assert.deepEqual(presetValuesToApply(byId("uf_fast_3p1"), byId("uf_best_2p2_dense10")), byId("uf_best_2p2_dense10").values, "UltraFrame -> UltraFrame sets its own values");
 console.log("ultraframe presets ok");
