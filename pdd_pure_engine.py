@@ -3623,7 +3623,8 @@ class MasterEngine:
                 lut_skipped = bool(info.get("lut_skipped"))
                 applied = bool(info.get("applied"))
                 if applied and float(cfg.get("hf_max", 0.0)) <= 0.0:
-                    _LOG.info("Clip %d: overlap stabilizer: LUT only (no HF blur)", clip_index + 1)
+                    _LOG.info("Clip %d: overlap stabilizer: smooth YCbCr seam match (no HF blur, gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f)",
+                              clip_index + 1, info.get("gamma", 1.0), info.get("c_gain", 1.0), info.get("cb_gain", 1.0), info.get("cr_gain", 1.0))
                 elif applied:
                     _LOG.info("Clip %d: overlap stabilizer: LUT + HF attenuation %.3f (lapV src %.1f ref %.1f target %.1f)", clip_index + 1,
                               info["hf_a"], info["src_lap_v"], info["ref_lap_v"], info["target_lap_v"])
@@ -3636,7 +3637,7 @@ class MasterEngine:
             # A cut: no seam LUT, no boundary offset, no legacy correction. When the lighting is the same (a new camera angle in the same
             # room) the body's chroma / contrast is still pulled toward the previous clip's, so a warm drift cannot ratchet across cuts.
             if prev_grade is not None:
-                ginfo = uf_overlap.match_body_grade_inplace(pixels, prev_grade, overlap=overlap, chroma_str=0.80, luma_str=0.45, ramp_frames=0)
+                ginfo = uf_overlap.match_body_grade_inplace(pixels, prev_grade, overlap=overlap, chroma_str=0.65, luma_str=0.35, ramp_frames=0)
                 if ginfo["applied"]:
                     _LOG.info("Clip %d: overlap stabilizer: same-lighting cut chroma/contrast match (gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f)",
                               clip_index + 1, ginfo["gamma"], ginfo["c_gain"], ginfo["cb_gain"], ginfo["cr_gain"])
@@ -3647,7 +3648,7 @@ class MasterEngine:
             # Continuous join: the seam LUT only fit the first frames, so keep the rest of the body from drifting warmer / harder into the
             # next clip. The ramp starts at 0 at frame `overlap`, leaving the LUT-matched join exactly as it is.
             if prev_grade is not None:
-                ginfo = uf_overlap.match_body_grade_inplace(pixels, prev_grade, overlap=overlap, chroma_str=0.65, luma_str=0.35, ramp_frames=24)
+                ginfo = uf_overlap.match_body_grade_inplace(pixels, prev_grade, overlap=overlap, chroma_str=0.45, luma_str=0.25, ramp_frames=24)
                 if ginfo["applied"]:
                     _LOG.info("Clip %d: overlap stabilizer: body chroma/contrast stabilization (ramped 24f, gamma=%.3f, cb_g=%.2f, cr_g=%.2f)",
                               clip_index + 1, ginfo["gamma"], ginfo["cb_gain"], ginfo["cr_gain"])

@@ -224,16 +224,22 @@ class LutOnly(unittest.TestCase):
         after = (out[24:40].mean((0, 1, 2)) - ref[-16:].mean((0, 1, 2))).abs().max()
         self.assertLess(float(after), float(before))
 
-    def test_lut_only_equals_the_lut_step_of_the_full_path_and_keeps_every_guard(self):
+    def test_hf_max_zero_is_the_smooth_ycbcr_grade_and_keeps_every_guard(self):
         ref = _frames(t=40, seed=1, tex_amp=0.02)
         pix = _drift(_frames(t=60, seed=1, tex_amp=0.02), tint=(1.15, 1.05, 0.9), contrast=1.0)
-        lut_only, full = pix.clone(), pix.clone()
-        a = ufo.stabilize_dwd_overlap_frames(lut_only, ref, 22, hf_max=0.0)
-        b = ufo.stabilize_dwd_overlap_frames(full, ref, 22, hf_max=0.35)
-        self.assertTrue(np.array_equal(a["lut"], b["lut"]))
-        self.assertEqual(float(np.abs(a["lut"] - np.arange(256)).max()) <= 18.0 + 1e-9, True)
-        self.assertTrue(np.all(a["lut"][:, 0] == 0.0))
-        # the scene-cut guard still applies in LUT-only mode
+        smooth, legacy = pix.clone(), pix.clone()
+        a = ufo.stabilize_dwd_overlap_frames(smooth, ref, 22, hf_max=0.0)
+        b = ufo.stabilize_dwd_overlap_frames(legacy, ref, 22, hf_max=0.35)
+        self.assertEqual(a["mode"], "smooth_ycbcr")
+        self.assertNotIn("lut", a, "no 256-bin per-channel CDF LUT in the default mode")
+        self.assertTrue(a["applied"])
+        self.assertEqual(a["hf_a"], 0.0)
+        for k in ("gamma", "c_gain", "cb_gain", "cr_gain"):
+            self.assertIn(k, a)
+        # the legacy hf_max > 0 branch still fits the anchored, clamped CDF LUT
+        self.assertEqual(float(np.abs(b["lut"] - np.arange(256)).max()) <= 18.0 + 1e-9, True)
+        self.assertTrue(np.all(b["lut"][:, 0] == 0.0))
+        # the scene-cut guard still applies in smooth mode
         cut = _frames(t=60, seed=9) * 0.4
         before = cut.clone()
         info = ufo.stabilize_dwd_overlap_frames(cut, _frames(t=40, seed=1) * 0.5 + 0.35, 22, hf_max=0.0)
@@ -242,7 +248,7 @@ class LutOnly(unittest.TestCase):
 
     def test_engine_logs_lut_only_and_skips_the_floor(self):
         self.assertIn('float(cfg.get("hf_max", 0.0)) > 0.0', SRC)
-        self.assertIn("LUT only (no HF blur)", SRC)
+        self.assertIn("smooth YCbCr seam match (no HF blur, gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f)", SRC)
 
 
 class ScenecutSafeSeam(unittest.TestCase):
@@ -532,6 +538,97 @@ class PairwiseGradeEngine(unittest.TestCase):
         self.assertEqual(self.refs[0]["ym"], ufo.compute_body_grade_stats(_natural_clip(t=40, seed=1))["ym"])
 
 
+class SmoothSeam(unittest.TestCase):
+    """b531a66b: a 0.155 cut slipped under the old 0.16 threshold and the per-channel CDF LUT blotched a lighter face after a dark one."""
+    OVERLAP = 22
+
+    @staticmethod
+    def skin(t, h, w, lo, hi, seed=0, black=True):
+        """A horizontal skin-tone gradient, lo -> hi (RGB triples), with a pure-black patch and a little temporal-static texture."""
+        g = torch.Generator().manual_seed(seed)
+        x = torch.linspace(0, 1, w).view(1, 1, w, 1)
+        lo_t, hi_t = torch.tensor(lo).view(1, 1, 1, 3), torch.tensor(hi).view(1, 1, 1, 3)
+        base = (lo_t + (hi_t - lo_t) * x).expand(t, h, w, 3).clone()
+        base = base + 0.004 * (torch.rand(1, h, w, 3, generator=g) - 0.5)
+        base = base.clamp(0.02, 0.98)
+        if black:
+            base[:, :4, :4] = 0.0
+        return base
+
+    def test_a_0_14_seam_is_a_scene_cut_now(self):
+        self.assertEqual(ufo.CUT_SEAM_MAD, 0.10)
+        ref = _frames(t=40, seed=1, tex_amp=0.02)
+        pix = (_frames(t=60, seed=1, tex_amp=0.02) + 0.14).clamp(0, 1)
+        before = pix.clone()
+        info = ufo.stabilize_dwd_overlap_frames(pix, ref, self.OVERLAP, hf_max=0.0)
+        self.assertTrue(0.10 < info["seam_mad"] < 0.16, info["seam_mad"])        # under the OLD threshold, over the new one
+        self.assertTrue(info["lut_skipped"])
+        self.assertFalse(info["applied"])
+        self.assertTrue(torch.equal(pix, before))
+        # real continuous joins (0.013-0.046) are nowhere near it
+        pix2 = (_frames(t=60, seed=1, tex_amp=0.02) + 0.04).clamp(0, 1)
+        self.assertTrue(ufo.stabilize_dwd_overlap_frames(pix2, ref, self.OVERLAP, hf_max=0.0)["applied"])
+
+    def test_smooth_grade_keeps_a_lighter_skin_gradient_monotonic(self):
+        dark = self.skin(40, 48, 64, (0.46, 0.32, 0.25), (0.66, 0.50, 0.41), seed=1)
+        light = self.skin(60, 48, 64, (0.51, 0.37, 0.29), (0.74, 0.57, 0.47), seed=2)
+        ref_stats = ufo.compute_body_grade_stats(dark)
+        before_y = abs(ufo.compute_body_grade_stats(light)["ym"] - ref_stats["ym"])
+        pix = light.clone()
+        info = ufo.stabilize_dwd_overlap_frames(pix, dark, self.OVERLAP, hf_max=0.0)
+        self.assertEqual(info["mode"], "smooth_ycbcr", info)
+        self.assertTrue(info["applied"])
+        # tone / chroma alignment moved toward the reference
+        st = ufo.compute_body_grade_stats(pix)
+        self.assertLess(abs(st["ym"] - ref_stats["ym"]), before_y)
+        self.assertLess(abs(st["cbm"] - ref_stats["cbm"]) + abs(st["crm"] - ref_stats["crm"]),
+                        abs(ufo.compute_body_grade_stats(light)["cbm"] - ref_stats["cbm"]) + abs(ufo.compute_body_grade_stats(light)["crm"] - ref_stats["crm"]))
+        # a strictly monotonic luminance gradient on every frame: no tonal inversions, no patchy shelves
+        y = ufo._rgb_to_ycbcr(pix[:, 8:, :])[0].mean(dim=1)                 # (T, W): row-averaged luma profile, away from the black patch
+        steps = y[:, 1:] - y[:, :-1]
+        self.assertTrue(bool((steps > 0).all()), float(steps.min()))
+        # pure black stays exactly 0
+        self.assertEqual(float(pix[:, :4, :4].abs().max()), 0.0)
+        # the input gradient is itself monotonic, so this is a property of the transform
+        y_in = ufo._rgb_to_ycbcr(light[:, 8:, :])[0].mean(dim=1)
+        self.assertTrue(bool(((y_in[:, 1:] - y_in[:, :-1]) > 0).all()))
+
+    def test_smooth_grade_is_a_single_affine_in_ycbcr_with_no_per_channel_curves(self):
+        # two pixels of the same luma but different hue move by the same luma factor and keep their relative chroma ordering
+        dark = self.skin(40, 48, 64, (0.46, 0.32, 0.25), (0.66, 0.50, 0.41), seed=1)
+        light = self.skin(60, 48, 64, (0.51, 0.37, 0.29), (0.74, 0.57, 0.47), seed=2)
+        pix = light.clone()
+        ufo.stabilize_dwd_overlap_frames(pix, dark, self.OVERLAP, hf_max=0.0)
+        src_y = ufo._rgb_to_ycbcr(light[30])[0].flatten()
+        out_y = ufo._rgb_to_ycbcr(pix[30])[0].flatten()
+        order = torch.argsort(src_y)
+        self.assertTrue(bool((out_y[order][1:] >= out_y[order][:-1] - 1e-4).all()), "luma ordering preserved pixel for pixel")
+
+    def test_tight_chroma_clamps_cap_a_monochrome_close_ups_boost(self):
+        self.assertEqual((ufo.GRADE_CHROMA_GAIN_LO, ufo.GRADE_CHROMA_GAIN_HI, ufo.GRADE_CHROMA_SHIFT_MAX), (0.82, 1.12, 0.04))
+        self.assertEqual((ufo.GRADE_GAMMA_LO, ufo.GRADE_GAMMA_HI, ufo.GRADE_CONTRAST_LO, ufo.GRADE_CONTRAST_HI), (0.90, 1.12, 0.88, 1.12))
+        ref = ufo.compute_body_grade_stats(_natural_clip(seed=1))
+        gray = _natural_clip(t=40, seed=2)
+        luma = ufo._rgb_to_ycbcr(gray)[0].unsqueeze(-1)
+        mono = (luma * 0.9 + gray * 0.1).clamp(0, 1)                            # almost no chroma: wants a huge boost
+        mono[:, :4, :4] = 0.0
+        src = ufo.compute_body_grade_stats(mono)
+        self.assertGreater(ref["cbs"] / src["cbs"], 2.0)                        # the old 1.28 clamp would have been hit
+        info = ufo.match_body_grade_inplace(mono, ref, overlap=0, chroma_str=1.0)
+        self.assertTrue(info["applied"])
+        self.assertAlmostEqual(info["cb_gain"], 1.12, places=6)
+        self.assertLessEqual(info["cr_gain"], 1.12 + 1e-9)
+        self.assertLessEqual(abs(info["cb_shift"]), 0.04 + 1e-9)
+        self.assertLessEqual(abs(info["cr_shift"]), 0.04 + 1e-9)
+        self.assertTrue(0.90 <= info["gamma"] <= 1.12 and 0.88 <= info["c_gain"] <= 1.12)
+        # and over-saturated drift is pulled down by at most 18 %
+        sat = _warm_blue_collapse(_natural_clip(t=40, seed=3))
+        info2 = ufo.match_body_grade_inplace(sat, ufo.compute_body_grade_stats(_natural_clip(t=40, seed=3) * 0.0 + 0.4), overlap=0)
+        if info2["applied"]:
+            self.assertGreaterEqual(info2["cb_gain"], 0.82 - 1e-9)
+            self.assertGreaterEqual(info2["cr_gain"], 0.82 - 1e-9)
+
+
 class IntraWindowCuts(unittest.TestCase):
     OVERLAP = 22
 
@@ -559,8 +656,8 @@ class IntraWindowCuts(unittest.TestCase):
         cut = clean.clone()
         cut[self.OVERLAP + 2 + 8:] = b[self.OVERLAP + 2 + 8:60]       # camera cut at +8 inside pixels[overlap+2 : overlap+18]
         x_clean, x_cut = clean.clone(), cut.clone()
-        i_clean = ufo.stabilize_dwd_overlap_frames(x_clean, ref, self.OVERLAP, hf_max=0.0)
-        i_cut = ufo.stabilize_dwd_overlap_frames(x_cut, ref, self.OVERLAP, hf_max=0.0)
+        i_clean = ufo.stabilize_dwd_overlap_frames(x_clean, ref, self.OVERLAP, hf_max=0.35)      # the legacy CDF LUT path exposes the LUT
+        i_cut = ufo.stabilize_dwd_overlap_frames(x_cut, ref, self.OVERLAP, hf_max=0.35)
         self.assertTrue(i_cut["applied"], i_cut)
         # the LUT is fitted on the 8 pre-cut frames only: it matches what the clean clip got from its first 8-frame prefix
         prefix = clean.clone()
@@ -869,7 +966,7 @@ class ChainStabModes(unittest.TestCase):
         # clip 1 -> stats {clip 0}; clip 2 (a cut) is matched to clip 1's stats, clip 3 (a cut) to clip 2's: pairwise, never to clip 1's
         self.assertEqual([c[0]["clip"] for c in self.grade_calls], [0, 1])
         for _, k in self.grade_calls:
-            self.assertEqual((k["chroma_str"], k["luma_str"], k["ramp_frames"], k["overlap"]), (0.80, 0.45, 0, 22))
+            self.assertEqual((k["chroma_str"], k["luma_str"], k["ramp_frames"], k["overlap"]), (0.65, 0.35, 0, 22))
         self.assertEqual((self.registered, self.skips), ([None, None, None], [False, True, True]))      # still a cut: no xfade, no legacy correction
 
     def test_continuous_join_runs_the_ramped_body_grade_after_the_lut(self):
@@ -877,7 +974,7 @@ class ChainStabModes(unittest.TestCase):
         self.run_clips(eng, n=3)
         self.assertEqual([c[0]["clip"] for c in self.grade_calls], [0, 1])
         for _, k in self.grade_calls:
-            self.assertEqual((k["chroma_str"], k["luma_str"], k["ramp_frames"], k["overlap"]), (0.65, 0.35, 24, 22))
+            self.assertEqual((k["chroma_str"], k["luma_str"], k["ramp_frames"], k["overlap"]), (0.45, 0.25, 24, 22))
         self.assertEqual((self.registered, self.skips), ([None, 4, 4], [False, True, True]))
 
     def test_truncated_join_with_an_applied_lut_still_gets_the_ramped_grade_and_stays_a_cut(self):
@@ -1291,16 +1388,18 @@ class SceneCutGuard(unittest.TestCase):
         self.assertFalse(info["applied"])
         self.assertTrue(info.get("lut_skipped"))
         self.assertIn("scene cut", info["reason"])
-        self.assertTrue(info["seam_mad"] > 0.16 or info["luma_diff"] > 0.10, info)
+        self.assertTrue(info["seam_mad"] > 0.10 or info.get("luma_diff", 0) > 0.10, info)
         self.assertTrue(torch.equal(pix, before), "pixels untouched: no cross-shot LUT, no forced blur")
 
     def test_lighting_jump_alone_skips(self):
         ref = _frames(t=40, seed=1)
-        pix = (_frames(t=60, seed=1) + 0.13).clamp(0, 1)        # same shot, +33 levels: dluma > 0.10 but no hard cut at the seam
+        pix = (_frames(t=60, seed=1) + 0.13).clamp(0, 1)        # same shot, +33 levels: a hard lighting step at the seam
         before = pix.clone()
         info = ufo.stabilize_dwd_overlap_frames(pix, ref, self.OVERLAP)
         self.assertFalse(info["applied"])
-        self.assertGreater(info["luma_diff"], 0.10)
+        self.assertTrue(info["lut_skipped"])
+        self.assertTrue(info["reason"].startswith("scene cut"))
+        self.assertGreater(info["seam_mad"], ufo.CUT_SEAM_MAD)
         self.assertTrue(torch.equal(pix, before))
 
     def test_continuous_scene_with_mild_drift_is_still_stabilized(self):
@@ -1320,7 +1419,7 @@ class SceneCutGuard(unittest.TestCase):
         self.assertNotIn("seam_mad", info)
 
     def test_guard_thresholds(self):
-        self.assertEqual((ufo.CUT_SEAM_MAD, ufo.CUT_LUMA_DIFF, ufo.MAX_LUT_DELTA), (0.16, 0.10, 18.0))
+        self.assertEqual((ufo.CUT_SEAM_MAD, ufo.CUT_LUMA_DIFF, ufo.MAX_LUT_DELTA), (0.10, 0.10, 18.0))
 
 
 class DiskJoinUltraFrameBranch(unittest.TestCase):
@@ -1431,7 +1530,7 @@ class Crossfade(unittest.TestCase):
         self.assertLess(float((lev[1:] - lev[:-1]).abs().max()), 0.06 * 0.1)
 
     def test_offset_is_capped_and_degenerate_inputs_are_safe(self):
-        prev, cur = torch.full((4, 16, 16, 3), 0.50), torch.full((10, 16, 16, 3), 0.35)    # a 0.15 step: a seam, not a cut
+        prev, cur = torch.full((4, 16, 16, 3), 0.50), torch.full((10, 16, 16, 3), 0.42)    # an 0.08 step: a seam, not a cut
         off = ufo.boundary_offset_decay(prev, cur)
         self.assertTrue(torch.all(off.abs() <= 0.06 + 1e-9))
         self.assertEqual(cur.shape[0], 10)

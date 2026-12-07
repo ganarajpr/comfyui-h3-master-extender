@@ -85,7 +85,7 @@ def _histograms(frames):
 
 
 MAX_LUT_DELTA = 18.0       # a LUT entry never moves more than this many levels from identity (real per-clip drift is ~5-12)
-CUT_SEAM_MAD = 0.16        # downsampled mean |prev last frame - first fit frame| above this = a different camera shot
+CUT_SEAM_MAD = 0.10        # (25.5 / 255; real continuous joins measure 0.013-0.046, cuts 0.15+) downsampled mean |prev last frame - first fit frame| above this = a different camera shot
 CUT_LUMA_DIFF = 0.10       # |mean luma(fit window) - mean luma(reference)| above this = a lighting / shot jump (> 25 levels)
 
 
@@ -268,14 +268,19 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
             info["reason"] = f"scene cut (mad={seam_mad:.3f}, dluma={luma_diff:.3f})"
             info["lut_skipped"] = True
             return info
+    if float(hf_max) <= 0.0:
+        # Default (v3 clean chain): a SMOOTH YCbCr grade, no blur. Three independent non-linear 256-bin RGB curves (fit_cdf_lut) can warp
+        # skin tones into patchy blotches when the reference is a very different face; a gamma + contrast + chroma affine cannot.
+        src_stats, ref_stats = compute_body_grade_stats(src), compute_body_grade_stats(ref)
+        if src_stats is None or ref_stats is None:
+            info["reason"] = "no stats"
+            return info
+        params = _apply_ycbcr_grade_inplace(pixels, src_stats, ref_stats, src, overlap=0, chroma_str=0.85, luma_str=0.85, ramp_frames=0)
+        info.update(applied=True, hf_a=0.0, mode="smooth_ycbcr", **params)
+        return info
     sh, rh = _histograms(src), _histograms(ref)
     luts = np.stack([fit_cdf_lut(sh[c], rh[c]) for c in range(3)])
     info["lut"] = luts
-    if float(hf_max) <= 0.0:
-        # LUT only: black-anchored, clamped, scene-cut-guarded tone / contrast / colour matching. No sharpness measure, no blur.
-        apply_luts_inplace(pixels, luts)
-        info.update(applied=True, hf_a=0.0)
-        return info
     # Colour first on the overlap probe, then the sharpness fit against what the colour step leaves.
     col = src.clone()
     apply_luts_inplace(col, luts)
@@ -332,38 +337,35 @@ def _clampf(x, lo, hi):
     return max(lo, min(hi, float(x)))
 
 
-def match_body_grade_inplace(pixels, ref_stats, overlap=0, chroma_str=0.80, luma_str=0.45, max_luma_diff=BODY_GRADE_MAX_LUMA_DIFF,
-                             ramp_frames=0, chunk=8):
-    """Pairwise tone / chroma match of a clip's body to the PREVIOUS clip's body stats (no anchor to clip 1: a film that changes lighting on
-    purpose keeps it). IN PLACE on `pixels` ((T, H, W, 3) in [0, 1]) in YCbCr: chroma gets a clamped per-channel gain / shift toward the
-    reference, luma a gamma and contrast pull (partial strengths), both tapered to zero at pure black and pure white. When the mean luma
-    differs by max_luma_diff or more it is a lighting change and nothing is touched. With ramp_frames > 0 the correction fades in from
-    0 at frame `overlap` to full over ramp_frames frames (frames before `overlap` are never touched); 0 = full strength everywhere."""
-    overlap = int(overlap)
-    body = pixels[overlap:] if int(pixels.shape[0]) > overlap + 4 else pixels
-    src = compute_body_grade_stats(body)
-    if src is None or ref_stats is None:
-        return {"applied": False, "reason": "no stats"}
-    dluma = abs(src["ym"] - ref_stats["ym"])
-    if dluma >= float(max_luma_diff):
-        return {"applied": False, "reason": f"lighting change (dluma={dluma:.3f})", "dluma": dluma}
-    cb_gain = _clampf(ref_stats["cbs"] / max(src["cbs"], 1e-4), 0.72, 1.28)
-    cr_gain = _clampf(ref_stats["crs"] / max(src["crs"], 1e-4), 0.72, 1.28)
-    cb_shift = _clampf(ref_stats["cbm"] - src["cbm"] * cb_gain, -0.08, 0.08)
-    cr_shift = _clampf(ref_stats["crm"] - src["crm"] * cr_gain, -0.08, 0.08)
-    ym_t = src["ym"] + luma_str * (ref_stats["ym"] - src["ym"])
-    ys_t = src["ys"] + luma_str * (ref_stats["ys"] - src["ys"])
-    gamma = _clampf(math.log(_clampf(ym_t, 0.05, 0.95)) / math.log(_clampf(src["ym"], 0.05, 0.95)), 0.88, 1.15)
+GRADE_CHROMA_GAIN_LO, GRADE_CHROMA_GAIN_HI = 0.82, 1.12    # chroma gain: pulls oversaturated drift down 18 %, never blasts a close-up by more than 12 %
+GRADE_CHROMA_SHIFT_MAX = 0.04                              # chroma offset (Cb / Cr units): corrects white-balance drift, never pushes skin brown
+GRADE_GAMMA_LO, GRADE_GAMMA_HI = 0.90, 1.12
+GRADE_CONTRAST_LO, GRADE_CONTRAST_HI = 0.88, 1.12
+
+
+def _apply_ycbcr_grade_inplace(pixels, src, ref, probe, overlap=0, chroma_str=0.80, luma_str=0.45, ramp_frames=0, chunk=8):
+    """Shared core of the smooth, black / white anchored YCbCr grade (body matcher AND the LUT-free seam match). `src` / `ref` are
+    compute_body_grade_stats dicts of what is being fixed and what it should look like; `probe` = the frames `src` came from (for the
+    post-gamma contrast statistics). Chroma gets a clamped gain / shift toward `ref`, luma a gamma and contrast pull, both tapered to zero at
+    pure black / white. ramp_frames > 0: weight 0 before `overlap`, easing to 1 over ramp_frames frames after it. Returns the parameters."""
+    cb_gain = _clampf(ref["cbs"] / max(src["cbs"], 1e-4), GRADE_CHROMA_GAIN_LO, GRADE_CHROMA_GAIN_HI)
+    cr_gain = _clampf(ref["crs"] / max(src["crs"], 1e-4), GRADE_CHROMA_GAIN_LO, GRADE_CHROMA_GAIN_HI)
+    cb_shift = _clampf(ref["cbm"] - src["cbm"] * cb_gain, -GRADE_CHROMA_SHIFT_MAX, GRADE_CHROMA_SHIFT_MAX)
+    cr_shift = _clampf(ref["crm"] - src["crm"] * cr_gain, -GRADE_CHROMA_SHIFT_MAX, GRADE_CHROMA_SHIFT_MAX)
+    ym_t = src["ym"] + luma_str * (ref["ym"] - src["ym"])
+    ys_t = src["ys"] + luma_str * (ref["ys"] - src["ys"])
+    gamma = _clampf(math.log(_clampf(ym_t, 0.05, 0.95)) / math.log(_clampf(src["ym"], 0.05, 0.95)), GRADE_GAMMA_LO, GRADE_GAMMA_HI)
     dev = _device()
-    probe = body[_pick_indices(int(body.shape[0]), 16)].to(dev).float().clamp(0.0, 1.0)
-    yp = _rgb_to_ycbcr(probe)[0]
+    pr = probe[_pick_indices(int(probe.shape[0]), 16)].to(dev).float().clamp(0.0, 1.0)
+    yp = _rgb_to_ycbcr(pr)[0]
     y1p = torch.where(yp > 0, yp.clamp(1e-4, 1.0).pow(gamma), yp)
     y1_mean, y1_std = float(y1p.mean()), float(y1p.std(unbiased=False))
-    c_gain = _clampf(ys_t / max(y1_std, 1e-4), 0.88, 1.14)
-    del probe, yp, y1p
+    c_gain = _clampf(ys_t / max(y1_std, 1e-4), GRADE_CONTRAST_LO, GRADE_CONTRAST_HI)
+    del pr, yp, y1p
 
     T = int(pixels.shape[0])
     ramp = int(ramp_frames)
+    overlap = int(overlap)
 
     def weight(t):
         if ramp <= 0:
@@ -393,8 +395,26 @@ def match_body_grade_inplace(pixels, ref_stats, overlap=0, chroma_str=0.80, luma
             if wi > 0.0:                      # frames with weight 0 are never written back (bit-identical, no colour-space round trip)
                 pixels[s0 + i] = out[i].to(device=pixels.device, dtype=pixels.dtype)
         del x, y, cb, cr, y1, taper, y_target, y_out, cb_out, cr_out, out
-    return {"applied": True, "dluma": dluma, "gamma": gamma, "c_gain": c_gain, "cb_gain": cb_gain, "cr_gain": cr_gain,
-            "cb_shift": cb_shift, "cr_shift": cr_shift}
+    return {"gamma": gamma, "c_gain": c_gain, "cb_gain": cb_gain, "cr_gain": cr_gain, "cb_shift": cb_shift, "cr_shift": cr_shift}
+
+
+def match_body_grade_inplace(pixels, ref_stats, overlap=0, chroma_str=0.80, luma_str=0.45, max_luma_diff=BODY_GRADE_MAX_LUMA_DIFF,
+                             ramp_frames=0, chunk=8):
+    """Pairwise tone / chroma match of a clip's body to the PREVIOUS clip's body stats (no anchor to clip 1: a film that changes lighting on
+    purpose keeps it). IN PLACE on `pixels` ((T, H, W, 3) in [0, 1]) in YCbCr (see _apply_ycbcr_grade_inplace; GRADE_* clamps). When the mean
+    luma differs by max_luma_diff or more it is a lighting change and nothing is touched. With ramp_frames > 0 the correction fades in from
+    0 at frame `overlap` to full over ramp_frames frames (frames before `overlap` are never touched); 0 = full strength everywhere."""
+    overlap = int(overlap)
+    body = pixels[overlap:] if int(pixels.shape[0]) > overlap + 4 else pixels
+    src = compute_body_grade_stats(body)
+    if src is None or ref_stats is None:
+        return {"applied": False, "reason": "no stats"}
+    dluma = abs(src["ym"] - ref_stats["ym"])
+    if dluma >= float(max_luma_diff):
+        return {"applied": False, "reason": f"lighting change (dluma={dluma:.3f})", "dluma": dluma}
+    params = _apply_ycbcr_grade_inplace(pixels, src, ref_stats, body, overlap=overlap, chroma_str=chroma_str, luma_str=luma_str,
+                                        ramp_frames=ramp_frames, chunk=chunk)
+    return {"applied": True, "dluma": dluma, **params}
 
 
 def tail_floor_lap_v(tail_frames, factor=FLOOR_FACTOR):
