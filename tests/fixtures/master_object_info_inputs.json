@@ -1258,9 +1258,9 @@
    "1.5 DWD 4-step clean audio + balanced look, faster (opt_v3_crisp)",
    "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)",
    "UltraFrame \u00b7 stock (Ref2VA, overlap stab)",
-   "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish (recommended)",
-   "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)",
-   "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + Audio-Post 320p 8-step CFG4"
+   "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish (recommended)",
+   "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)",
+   "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + Audio-Post 320p 8-step CFG4"
   ]
  }
 }

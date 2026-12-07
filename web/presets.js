@@ -17,8 +17,8 @@ const UF = "UltraFrame DWD (Ref2VA)";
 const UF_BASE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
 const REFINE = "pi-H3 refine (DWD, no VAE decode)";
 const UF_LMS = "h3_upscaler_lms_v0.1.safetensors";
-const UF_V2 = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish (recommended)";
-const UF_V2_REAL = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)";
+const UF_V2 = "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish (recommended)";
+const UF_V2_REAL = "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)";
 const UF_SPARSE = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows" };
 // MoreDense10: dense attention in the first 4 and last 6 blocks, later start, tighter tau (benchmarked 2+2 winner)
 const UF_DENSE10 = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 0.7, sparse_start_percent: 0.25, sparse_dense_blocks: "0, 1, 2, 3, 44, 45, 46, 47, 48, 49", sparse_sink: "exact_kv_and_rows" };
@@ -32,7 +32,7 @@ export const MASTER_PRESETS = [
         id: "uf_best_2p2_dense10",
         group: "primary",
         label: "UltraFrame \u00b7 Best (2+2 Dense10) \u00b7 ~88 s",
-        hint: "UltraFrame 2+2: 2 of 4 steps at 608x352, 3D latent upscale, the last 2 steps at 1280x720 with MoreDense10 sol-attn (tau 0.7, start 0.25, dense blocks 0-3 and 44-49) and the 70/30 pi-H3 1.5 v2 polish. Benchmark: crispest action and portraits of the UltraFrame set; without Audio-Post the audio sits at -62 dB / -25 dB hiss. ~88 s per 15 s 720p clip.",
+        hint: "UltraFrame 2+2: 2 of 4 steps at 608x352, 3D latent upscale, the last 2 steps at 1280x720 with MoreDense10 sol-attn (tau 0.7, start 0.25, dense blocks 0-3 and 44-49) and the 50/50 pi-H3 1.5 v2 polish. Benchmark: crispest action and portraits of the UltraFrame set; without Audio-Post the audio sits at -62 dB / -25 dB hiss. ~88 s per 15 s 720p clip.",
         values: { ...UF_TWO_PASS, ...UF_DENSE10, pih3_refine_tail: 2, pih3_recipe: UF_V2 },
     },
     {

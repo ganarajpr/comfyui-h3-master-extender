@@ -161,13 +161,13 @@ class AdapterJson(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         stock = "UltraFrame \u00b7 stock (Ref2VA, overlap stab)"
-        v2 = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish (recommended)"
-        real = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)"
-        ap = "UltraFrame \u00b7 70/30 pi-H3 1.5 + v2 polish + Audio-Post 320p 8-step CFG4"
+        v2 = "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish (recommended)"
+        real = "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + RealismSlider (photoreal)"
+        ap = "UltraFrame \u00b7 50/50 pi-H3 1.5 + v2 polish + Audio-Post 320p 8-step CFG4"
         self.assertEqual([k for k in mod.PIH3_RECIPES if k.startswith("UltraFrame")], [stock, v2, real, ap], "exactly the four, superseded ones gone")
         for n in (stock, v2, real, ap):
             self.assertTrue(self.P(mod.PIH3_RECIPES[n])["chain_overlap_stab"]["enabled"], n)
-        merge = {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.30, "blocks": list(range(46)), "modules": ["attn", "mlp"], "nonblock": False}
+        merge = {"file": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors", "mix": 0.50, "blocks": list(range(46)), "modules": ["attn", "mlp"], "nonblock": False}
         polish = {"dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93},
                   "text_attn_boost": {"blocks": "0-20", "k_scale": 1.25, "v_scale": 1.0, "sigma_min": 0.85}}
         for n in (v2, real, ap):
