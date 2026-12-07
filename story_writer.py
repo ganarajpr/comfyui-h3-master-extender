@@ -1290,7 +1290,7 @@ def open_model(writer_label: str, budget: int, *, slot_ctx: int, concurrency: in
     nodes, paths, mtmd, server_engine, runner = _pack()
     if not writer_label or writer_label.startswith("("):
         raise StoryWriterError("writer_model: pick a model from the list (the rewriter pack's model list)")
-    strata = writer_label == strata_backend.LABEL
+    strata = strata_backend.is_strata(writer_label)
     model_path, mmproj_path = ("", "") if strata else prompt_rewriter._vision_files(nodes, paths, writer_label)
     if not strata and not model_path:
         raise StoryWriterError("the story writer needs a model that runs on a server (a vision model from the pack's list, or Strata); "
@@ -1320,7 +1320,8 @@ def open_model(writer_label: str, budget: int, *, slot_ctx: int, concurrency: in
         with contextlib.ExitStack() as stack:
             if strata:
                 say("starting Strata")
-                server = stack.enter_context(strata_backend.open_strata(budget, adopt=getattr(runner, "_adopt", None), on_wait=lambda s: say(f"waiting for Strata ({s:.0f} s)")))
+                server = stack.enter_context(strata_backend.open_strata(budget, adopt=getattr(runner, "_adopt", None), on_wait=lambda s: say(f"waiting for Strata ({s:.0f} s)"),
+                                                                   label=writer_label, ensure_vram=getattr(runner, "ensure_vram", None)))
             else:
                 say(f"loading {os.path.basename(model_path)}")
                 server = stack.enter_context(shared_server.use(shared_server.key_of(model_path, mmproj_path), launch, fits=fits, say=say, keep=lambda: bool(plan)))

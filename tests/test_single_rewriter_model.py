@@ -75,7 +75,7 @@ class OneModelTests(unittest.TestCase):
             yield Server()
 
         @contextlib.contextmanager
-        def open_strata(budget, adopt=None, on_wait=None):
+        def open_strata(budget, adopt=None, on_wait=None, **_kw):
             log.strata.append(budget)
             yield Server()
 
@@ -122,7 +122,7 @@ class OneModelTests(unittest.TestCase):
         pr._load_cache = lambda: {}
         pr._save_cache = lambda c: None
         sb.open_strata = open_strata
-        sb.vision_available = lambda: strata_vision
+        sb.vision_available = lambda *_a: strata_vision
         messages = []
         class Collect(logging.Handler):
             def emit(self, record):

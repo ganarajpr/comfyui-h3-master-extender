@@ -101,6 +101,18 @@ E4_SCORES = e4_engine.SCORES
 E4_DECISION_BUDGETS = e4_engine.DECISION_BUDGETS
 
 REASONING_BUDGETS = ["1024", "2048", "4096"]
+AUTO_PARALLEL = 3   # rewrite_parallel 0 (auto) for every writer but Strata - Qwen4
+
+
+def resolve_parallel(setting: int, qwen4: bool, clips_to_write: int) -> int:
+    """``rewrite_parallel`` 0 is auto: Qwen4 uses the clips to write up to ``QWEN4_AUTO_SLOTS``, every other writer ``AUTO_PARALLEL``."""
+    if setting >= 1:
+        return setting
+    if qwen4:
+        return max(1, min(clips_to_write or strata_backend.QWEN4_AUTO_SLOTS, strata_backend.QWEN4_AUTO_SLOTS))
+    return AUTO_PARALLEL
+
+
 SHARED_SLOTS = 8   # slots of a server the Shot Writer leaves for this rewriter (ninfer, 65536 per slot: 8 clients gave ~1,110 tok/s against ~770 at 4)
 
 
@@ -227,9 +239,10 @@ def _mod(name: str):
 
 def writer_choices() -> list[str]:
     try:
-        # The pack's list is built from GGUF files only (catalog entries without 'repo'/'file' are skipped),
-        # so an endpoint backend is appended here, last: the pack's first entry stays the dropdown default.
-        return list(_mod("nodes").writer_choices()) + [strata_backend.LABEL]
+        # The pack's list is built from GGUF files only (catalog entries without 'repo'/'file' are skipped), so the
+        # Strata backends are added here: Qwen4 first (the dropdown default), Flash-Next last. The pack's own entries
+        # keep their order between them, and a saved workflow that names any of them still resolves.
+        return [strata_backend.QWEN4_LABEL] + list(_mod("nodes").writer_choices()) + [strata_backend.LABEL]
     except Exception:
         return [MISSING]
 
@@ -254,7 +267,7 @@ def shared_plan(inputs, model_path: str, nodes, paths):
         return None if isinstance(value, list) else value
 
     mode, label = plain("rewrite_mode", "off"), plain("rewrite_writer_model", "")
-    if not isinstance(mode, str) or mode == "off" or not isinstance(label, str) or not label or label.startswith("(") or label == strata_backend.LABEL:
+    if not isinstance(mode, str) or mode == "off" or not isinstance(label, str) or not label or label.startswith("(") or strata_backend.is_strata(label):
         return None
     try:
         files = _vision_files(nodes, paths, label)
@@ -670,7 +683,7 @@ def rewrite_clips(clips: list, refs: dict, settings: dict, *, aspect_text: str, 
     thinking = bool(settings.get("rewrite_thinking", False))
     budget = int(reasoning_budget(settings.get("rewrite_reasoning_budget", "4096")))
     budget_message = str(settings.get("rewrite_reasoning_budget_message", "") or "")
-    slots = max(1, int(settings.get("rewrite_parallel", 3)))
+    slots = max(0, int(settings.get("rewrite_parallel", 0) or 0))
     continuity = str(settings.get("rewrite_previous_clips", "raw asks"))
     if continuity not in CONTINUITY:
         continuity = RAW_ASKS
@@ -687,7 +700,7 @@ def rewrite_clips(clips: list, refs: dict, settings: dict, *, aspect_text: str, 
     if writer_label.startswith("(") or not writer_label:
         raise RuntimeError("rewrite_writer_model: pick a GGUF from the list (the rewriter pack's model list).")
 
-    strata = writer_label == strata_backend.LABEL
+    strata = strata_backend.is_strata(writer_label)
     writer_file = "" if strata else _writer_file(nodes, paths, writer_label)
     ordered = _ordered_refs(refs)
     ordered_videos = _ordered(videos, "ref_video_")
@@ -709,7 +722,7 @@ def rewrite_clips(clips: list, refs: dict, settings: dict, *, aspect_text: str, 
     # or, for Strata, when its config has the vision section and the --vision flag. Any other writer does not: the
     # references are then labelled but not described.
     model_path, mmproj_path = ("", "") if strata else _vision_files(nodes, paths, writer_label)
-    sees = strata_backend.vision_available() if strata else bool(model_path)
+    sees = strata_backend.vision_available(writer_label) if strata else bool(model_path)
     if not sees:
         model_path = writer_file
     can_caption = sees and not strata
@@ -859,7 +872,9 @@ def rewrite_clips(clips: list, refs: dict, settings: dict, *, aspect_text: str, 
     if story:
         rough[1]["content"] += "\nstory:\n" + story
     writer_ctx = guide_prompt.context_needed(rough, writer_budget + picture_tokens)
-    writers_at_once = min(len(todo), slots) if writer_on_server and not chained else 1
+    strata_parallel = strata and strata_backend.is_qwen4(writer_label)
+    slots = resolve_parallel(slots, strata_parallel, len(todo))
+    writers_at_once = min(len(todo), slots) if (writer_on_server or strata_parallel) and not chained else 1
     pool_ctx = writer_ctx * writers_at_once if writer_on_server else 0
     plan_tokens = max(max_new_tokens, 900 * plan_n + 1500) if planning else 0
     plan_budget = plan_tokens + (max(budget, 0) if reasoning["enabled"] else 0)
@@ -961,7 +976,13 @@ def rewrite_clips(clips: list, refs: dict, settings: dict, *, aspect_text: str, 
             say("rewrite", "starting Strata" + (f" (thinking budget {budget})" if reasoning["enabled"] else ""), 0.18)
             server = stack.enter_context(strata_backend.open_strata(
                 budget, adopt=getattr(_mod("runner"), "_adopt", None),
-                on_wait=lambda seconds: say("rewrite", f"waiting for Strata to load ({seconds:.0f} s)", 0.18)))
+                on_wait=lambda seconds: say("rewrite", f"waiting for Strata to load ({seconds:.0f} s)", 0.18),
+                label=writer_label, ensure_vram=getattr(_mod("runner"), "ensure_vram", None),
+                slots=server_slots if strata_parallel else 1,
+                slot_ctx=max(writer_ctx, plan_ctx_tokens, e4_engine.slot_ctx() if e4_plan else 0)))
+            have = getattr(server, "slots", None)
+            if isinstance(have, int) and have > 0:
+                writers_at_once, e4_workers = (max(1, min(n, have)) for n in (writers_at_once, e4_workers))
 
         # The reference block in the core node's label order: pictures, then each
         # video (its soundtrack's <Audio j> right before it), then standalone audio.
@@ -1213,7 +1234,7 @@ def rewrite_clips(clips: list, refs: dict, settings: dict, *, aspect_text: str, 
                 apply(result)
                 written.append(result)
         else:
-            if server is not None and writer_on_server and writers_at_once > 1:
+            if server is not None and (writer_on_server or strata_parallel) and writers_at_once > 1:
                 with ThreadPoolExecutor(max_workers=writers_at_once) as pool:
                     written = list(pool.map(write_one, todo))
             else:

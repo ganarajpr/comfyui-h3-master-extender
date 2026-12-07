@@ -136,7 +136,7 @@ def run_rewrite(root, settings, clips, *, refs, writer_suffix=".gguf", vision=Tr
         yield Server()
 
     @contextlib.contextmanager
-    def open_strata(budget, adopt=None, on_wait=None):
+    def open_strata(budget, adopt=None, on_wait=None, **_kw):
         rec.sessions.append({"strata": budget})
         yield Server()
 
@@ -158,7 +158,7 @@ def run_rewrite(root, settings, clips, *, refs, writer_suffix=".gguf", vision=Tr
     pr._load_cache = lambda: {}
     pr._save_cache = lambda c: None
     sb.open_strata = open_strata
-    sb.vision_available = lambda: vision
+    sb.vision_available = lambda *_a: vision
     if hasattr(pr, "e4_engine") and user_dir is not None:
         pr.e4_engine._user_dir = lambda: Path(user_dir)
 

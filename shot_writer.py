@@ -1421,8 +1421,8 @@ def fill_empty_clips(clips: list, refs: dict, *, writer_model: str, thinking_bud
     budget = int(prompt_rewriter.reasoning_budget(thinking_budget))
     slot_ctx = e4_engine.slot_ctx()
     pictures = pictures_of({}, refs)
-    strata = str(writer_model) == strata_backend.LABEL
-    sees = strata_backend.vision_available() if strata else True
+    strata = strata_backend.is_strata(str(writer_model))
+    sees = strata_backend.vision_available(str(writer_model)) if strata else True
     with open_model(str(writer_model), budget, slot_ctx=slot_ctx, concurrency=concurrency, say=say, max_slots=MAX_CONCURRENCY) as (endpoint, runner):
         chat = ServerChat(endpoint, interrupted=getattr(runner, "interrupted", None))
         result = write_shots(chat, brief="", clips=0, language=language, seed=seed, model=endpoint["model"], style=endpoint["style"], budget=budget, slot_ctx=slot_ctx,
@@ -1482,8 +1482,8 @@ class H3ShotWriter:
     def write(self, brief, clips, seconds, language, seed, writer_model, thinking_budget="4096", concurrency=SHOT_CONCURRENCY, unique_id=None, prompt=None, extra_pnginfo=None, last_output=None, **refs):
         say_early = lambda message: _LOG.info("H3 Shot Writer: %s", message)
         pictures = pictures_of(refs, gather_refs(prompt, unique_id, refs, say_early))
-        strata = str(writer_model) == strata_backend.LABEL
-        sees = strata_backend.vision_available() if strata else True
+        strata = strata_backend.is_strata(str(writer_model))
+        sees = strata_backend.vision_available(str(writer_model)) if strata else True
         budget = int(prompt_rewriter.reasoning_budget(thinking_budget))
         slot_ctx = e4_engine.slot_ctx()
         bar = None

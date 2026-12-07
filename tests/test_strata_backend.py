@@ -1,3 +1,4 @@
+from unittest import mock
 import contextlib
 import json
 import os
@@ -288,12 +289,200 @@ class OpenTests(unittest.TestCase):
         self.assertEqual(fake.posts("/v1/unload"), [])
 
 
+class Qwen4Tests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.folder, True)
+        self.files = {}
+        for name in ("python.exe", "fastserve.py"):
+            path = os.path.join(self.folder, name)
+            open(path, "w").close()
+            self.files[name] = path
+        self.config = os.path.join(self.folder, "S1.json")
+        self.original = {"exe": "strata.exe", "args": ["--kv", "int8"], "model_name": "qwen4-35b-a3b-uncensored",
+                         "log": "C:\\logs\\S1.log", "port": 8099, "reasoning_budget_tokens": 4096}
+        with open(self.config, "w") as handle:
+            json.dump(self.original, handle)
+        self.env = {k: os.environ.get(k) for k in (sb.QWEN4_CONFIG_ENV, sb.QWEN4_PYTHON_ENV, sb.QWEN4_FASTSERVE_ENV, sb.URL_ENV)}
+        os.environ[sb.QWEN4_CONFIG_ENV] = self.config
+        os.environ[sb.QWEN4_PYTHON_ENV] = self.files["python.exe"]
+        os.environ[sb.QWEN4_FASTSERVE_ENV] = self.files["fastserve.py"]
+        os.environ.pop(sb.URL_ENV, None)
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        for key, value in self.env.items():
+            os.environ.pop(key, None)
+            if value is not None:
+                os.environ[key] = value
+
+    def test_detection(self):
+        self.assertTrue(sb.is_strata(sb.QWEN4_LABEL) and sb.is_strata(sb.LABEL))
+        self.assertFalse(sb.is_strata("Swift-1.5-Qwen3.8-27B Uncensored (NInfer)"))
+        self.assertTrue(sb.is_qwen4(sb.QWEN4_LABEL))
+        self.assertFalse(sb.is_qwen4(sb.LABEL))
+        self.assertEqual(sb.model_id_of(sb.QWEN4_LABEL), "qwen4-35b-a3b-uncensored")
+        self.assertEqual(sb.model_id_of(sb.LABEL), sb.MODEL_ID)
+
+    def test_command_and_per_launch_config_copy(self):
+        spec = sb.qwen4_spec(51234, 1023, folder=os.path.join(self.folder, "run"))
+        self.assertEqual(spec["cmd"], [self.files["python.exe"], self.files["fastserve.py"], "--engine", "strata", "--config",
+                                       spec["copy"], "--port", "51234", "--no-api-key", "--offline"])
+        self.assertEqual(spec["cwd"], self.folder)
+        with open(spec["copy"]) as handle:
+            copy = json.load(handle)
+        self.assertEqual((copy["port"], copy["reasoning_budget_tokens"]), (51234, 1023))
+        self.assertEqual(os.path.dirname(copy["log"]), os.path.dirname(spec["copy"]))
+        self.assertEqual(copy["args"], self.original["args"])
+        with open(self.config) as handle:
+            self.assertEqual(json.load(handle), self.original)
+
+    def spec_args(self, slots, **kw):
+        spec = sb.qwen4_spec(1, 0, folder=os.path.join(self.folder, "run"), slots=slots, **kw)
+        with open(spec["copy"]) as handle:
+            return json.load(handle), spec
+
+    def test_one_slot_keeps_the_run_configs_args(self):
+        for slots in (1, 0, None):
+            copy, spec = self.spec_args(slots)
+            self.assertEqual(copy["args"], self.original["args"])
+            self.assertEqual(spec["slots"], 1)
+        self.assertNotIn("parallel", copy)
+
+    def test_slots_add_batch_batch_mtp_and_a_per_slot_context(self):
+        copy, spec = self.spec_args(8)
+        self.assertEqual(copy["args"], ["--kv", "int8", "--batch", "8", "--batch-mtp", "--max-context", "32768"])
+        self.assertEqual(spec["slots"], 8)
+        self.assertNotIn("parallel", copy)
+        with open(self.config) as handle:
+            self.assertEqual(json.load(handle), self.original)
+
+    def test_slots_are_clamped_to_1_12(self):
+        self.assertEqual(sb.QWEN4_MAX_SLOTS, 12)
+        self.assertEqual(self.spec_args(12)[1]["slots"], 12)
+        self.assertEqual(self.spec_args(16)[1]["slots"], 12)
+        self.assertEqual(self.spec_args(3)[0]["args"][self.spec_args(3)[0]["args"].index("--batch") + 1], "3")
+        self.assertEqual(self.spec_args(-4)[1]["slots"], 1)
+
+    def test_existing_batch_and_context_are_replaced_not_repeated(self):
+        self.original["args"] = ["--max-context", "262144", "--batch", "2", "--kv", "int8", "--batch-mtp"]
+        with open(self.config, "w") as handle:
+            json.dump(self.original, handle)
+        args = self.spec_args(5)[0]["args"]
+        self.assertEqual(args, ["--max-context", "32768", "--batch", "5", "--kv", "int8", "--batch-mtp"])
+        self.assertEqual((args.count("--batch"), args.count("--batch-mtp"), args.count("--max-context")), (1, 1, 1))
+
+    def test_a_run_that_needs_more_context_raises_it_rounded_to_4096(self):
+        args = self.spec_args(4, slot_ctx=40000)[0]["args"]
+        self.assertEqual(args[args.index("--max-context") + 1], "40960")
+        args = self.spec_args(4, slot_ctx=10)[0]["args"]
+        self.assertEqual(args[args.index("--max-context") + 1], "32768")
+
+    def test_the_opened_server_reports_the_slots_it_was_launched_with(self):
+        fake = FakeStrata()
+        self.addCleanup(fake.close)
+        saved = {n: getattr(sb, n) for n in ("_spawn", "_stop", "free_comfy_vram", "_free_port")}
+        self.addCleanup(lambda: [setattr(sb, n, v) for n, v in saved.items()])
+        sb._free_port = lambda: int(fake.url.rsplit(":", 1)[1])
+        sb.free_comfy_vram = lambda: None
+        sb._spawn = lambda spec, adopt=None: types.SimpleNamespace(poll=lambda: None, returncode=None, pid=1)
+        sb._stop = lambda p: None
+        with sb.open_strata(1023, label=sb.QWEN4_LABEL, slots=6) as server:
+            self.assertEqual(server.slots, 6)
+        with sb.open_strata(1023, label=sb.QWEN4_LABEL) as server:
+            self.assertEqual(server.slots, 1)
+
+    def test_a_budget_of_zero_keeps_the_configs_own(self):
+        spec = sb.qwen4_spec(1, 0, folder=os.path.join(self.folder, "run"))
+        with open(spec["copy"]) as handle:
+            self.assertEqual(json.load(handle)["reasoning_budget_tokens"], 4096)
+
+    def test_missing_pieces_are_named(self):
+        os.environ[sb.QWEN4_CONFIG_ENV] = os.path.join(self.folder, "nope.json")
+        with self.assertRaises(sb.StrataUnavailable) as caught:
+            sb.qwen4_spec(1, 1, folder=self.folder)
+        self.assertIn("run config", str(caught.exception))
+
+    def test_request_names_the_qwen4_model_budget_and_no_repeat_penalty(self):
+        fake = FakeStrata()
+        self.addCleanup(fake.close)
+        server = sb.StrataServer(fake.url, sb.QWEN4_MODEL_ID, 1023)
+        server.chat(MSGS, seed=42, greedy=True, max_new_tokens=100 + 1023, repeat_penalty=1.05, enable_thinking=True)
+        sent = fake.posts("/v1/chat/completions")[0]
+        self.assertEqual(sent["model"], "qwen4-35b-a3b-uncensored")
+        self.assertEqual(sent["reasoning_budget_tokens"], 1023)
+        self.assertEqual(sent["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual((sent["temperature"], sent["seed"], sent["stream"]), (0.0, 42, True))
+        self.assertNotIn("repeat_penalty", sent)
+
+    def test_qwen4_vision_from_config_without_looking(self):
+        import json as _json, tempfile as _tempfile
+        saved = sb._healthy
+        sb._healthy = lambda base: (_ for _ in ()).throw(AssertionError("must not probe"))
+        self.addCleanup(setattr, sb, "_healthy", saved)
+        folder = _tempfile.mkdtemp()
+        for section, expected in (({"exe": "strata-vision.exe", "mmproj": "m.gguf", "model": "t.gguf"}, True), (None, False)):
+            path = os.path.join(folder, "cfg.json")
+            with open(path, "w", encoding="utf-8") as f:
+                _json.dump({"exe": "strata.exe", "args": [], **({"vision": section} if section else {})}, f)
+            with mock.patch.dict(os.environ, {sb.QWEN4_CONFIG_ENV: path}):
+                self.assertEqual(sb.vision_available(sb.QWEN4_LABEL), expected)
+        with mock.patch.dict(os.environ, {sb.QWEN4_CONFIG_ENV: os.path.join(folder, "missing.json")}):
+            self.assertFalse(sb.vision_available(sb.QWEN4_LABEL))
+
+    def test_open_never_attaches_spawns_after_vram_checks_and_kills_the_tree(self):
+        fake = FakeStrata()
+        self.addCleanup(fake.close)
+        saved = {n: getattr(sb, n) for n in ("_spawn", "_stop", "free_comfy_vram", "_free_port", "DEFAULT_URL")}
+        self.addCleanup(lambda: [setattr(sb, n, v) for n, v in saved.items()])
+        sb.DEFAULT_URL = fake.url            # a healthy gateway lane must be ignored
+        sb._free_port = lambda: int(fake.url.rsplit(":", 1)[1])
+        order, started, killed = [], [], []
+        sb.free_comfy_vram = lambda: order.append("free")
+        proc = types.SimpleNamespace(poll=lambda: None, returncode=None, pid=1)
+
+        def spawn(spec, adopt=None):
+            order.append("spawn")
+            started.append(spec)
+            return proc
+
+        sb._spawn = spawn
+        sb._stop = killed.append
+        asked = []
+        with sb.open_strata(1023, label=sb.QWEN4_LABEL, ensure_vram=lambda need, label: (order.append("vram"), asked.append((need, label)))) as server:
+            self.assertIs(server.process, proc)
+            self.assertEqual(server.model, "qwen4-35b-a3b-uncensored")
+            copy = started[0]["copy"]
+            self.assertTrue(os.path.isfile(copy))
+        self.assertEqual(order, ["free", "vram", "spawn"])
+        self.assertEqual(asked, [(sb.QWEN4_VRAM_BYTES, sb.QWEN4_LABEL)])
+        self.assertEqual(killed, [proc])
+        self.assertFalse(os.path.exists(copy))
+        self.assertEqual(fake.posts("/v1/unload"), [])
+
+    def test_a_server_that_exits_while_loading_raises_and_cleans_up(self):
+        saved = {n: getattr(sb, n) for n in ("_spawn", "_stop", "free_comfy_vram", "_free_port")}
+        self.addCleanup(lambda: [setattr(sb, n, v) for n, v in saved.items()])
+        sb.free_comfy_vram = lambda: None
+        sb._free_port = lambda: 9
+        proc = types.SimpleNamespace(poll=lambda: 3, returncode=3, pid=1)
+        killed, started = [], []
+        sb._spawn = lambda spec, adopt=None: started.append(spec) or proc
+        sb._stop = killed.append
+        with self.assertRaises(sb.StrataUnavailable) as caught:
+            with sb.open_strata(1023, label=sb.QWEN4_LABEL):
+                pass
+        self.assertIn("exited with code 3", str(caught.exception))
+        self.assertEqual(killed, [proc])
+        self.assertFalse(os.path.exists(started[0]["copy"]))
+
+
 class DropdownTests(unittest.TestCase):
-    def test_strata_is_appended_last_and_pack_default_stays_first(self):
+    def test_qwen4_is_the_default_and_flash_next_stays_last(self):
         saved = pr._mod
         pr._mod = lambda name: types.SimpleNamespace(writer_choices=lambda: ["Swift 1.5 (NInfer)", "Other"])
         try:
-            self.assertEqual(pr.writer_choices(), ["Swift 1.5 (NInfer)", "Other", sb.LABEL])
+            self.assertEqual(pr.writer_choices(), [sb.QWEN4_LABEL, "Swift 1.5 (NInfer)", "Other", sb.LABEL])
         finally:
             pr._mod = saved
 
@@ -311,7 +500,9 @@ class DropdownTests(unittest.TestCase):
 
 
 class RewriteWithStrataTests(unittest.TestCase):
-    def run_rewrite(self, thinking, budget, max_new=100):
+    ensure_vram = staticmethod(lambda need, label: None)
+
+    def run_rewrite(self, thinking, budget, max_new=100, label=sb.LABEL):
         events, chats = [], []
 
         class Server:
@@ -330,8 +521,9 @@ class RewriteWithStrataTests(unittest.TestCase):
                 events.append("session closed")
 
         @contextlib.contextmanager
-        def open_strata(budget_, adopt=None, on_wait=None):
+        def open_strata(budget_, adopt=None, on_wait=None, **_kw):
             self.opened_budget = budget_
+            self.opened_kw = _kw
             events.append("strata open")
             try:
                 yield Server()
@@ -352,7 +544,7 @@ class RewriteWithStrataTests(unittest.TestCase):
             "mtmd_engine": types.SimpleNamespace(session=session),
             "aspect": types.SimpleNamespace(resolve=lambda a, d: "16:9"),
             "constants": types.SimpleNamespace(answer_only=lambda t: t),
-            "runner": types.SimpleNamespace(_adopt=lambda p: None),
+            "runner": types.SimpleNamespace(_adopt=lambda p: None, ensure_vram=self.ensure_vram),
         }
         saved = (pr._mod, pr.available, pr._load_cache, sb.open_strata)
         pr._mod = lambda name: mods[name]
@@ -361,7 +553,7 @@ class RewriteWithStrataTests(unittest.TestCase):
         sb.open_strata = open_strata
         try:
             clips = [{"id": "1", "prompt": "ask", "duration": 10}]
-            settings = {"rewrite_mode": "pending clips", "rewrite_writer_model": sb.LABEL,
+            settings = {"rewrite_mode": "pending clips", "rewrite_writer_model": label,
                         "rewrite_task": "T2VA", "rewrite_parallel": 3, "rewrite_max_new_tokens": max_new,
                         "rewrite_thinking": thinking, "rewrite_reasoning_budget": budget}
             pr.rewrite_clips(clips, {}, settings, aspect_text="1280x720")
@@ -377,6 +569,14 @@ class RewriteWithStrataTests(unittest.TestCase):
         self.assertEqual(clips[0]["prompt"], "FINAL")
         self.assertEqual(events, ["strata open", "chat", "strata closed"])
 
+    def test_qwen4_label_is_passed_to_the_opener_with_the_vram_check(self):
+        clips, events, chats = self.run_rewrite(True, 1024, label=sb.QWEN4_LABEL)
+        self.assertEqual(self.opened_kw["label"], sb.QWEN4_LABEL)
+        self.assertIs(self.opened_kw["ensure_vram"], self.ensure_vram)
+        self.assertEqual(self.opened_budget, 1024)
+        self.assertEqual(chats[0]["max_new_tokens"], 100 + 1024)
+        self.assertEqual(clips[0]["prompt"], "FINAL")
+
     def test_thinking_off_gives_no_thinking_and_no_extra_tokens(self):
         _, _, chats = self.run_rewrite(False, 4096)
         self.assertEqual(chats[0]["max_new_tokens"], 100)
@@ -386,6 +586,117 @@ class RewriteWithStrataTests(unittest.TestCase):
         _, _, chats = self.run_rewrite(True, -1)
         self.assertEqual(self.opened_budget, sb.DEFAULT_BUDGET)
         self.assertEqual(chats[0]["max_new_tokens"], 100 + sb.DEFAULT_BUDGET)
+
+
+class ParallelRewriteTests(RewriteWithStrataTests):
+    def run_parallel(self, label, clips_n=6, parallel=4, launched=None, chained=False):
+        import threading
+        import time as _time
+        lock, state = threading.Lock(), {"now": 0, "peak": 0}
+        opened = {}
+
+        class Server:
+            def __init__(self, slots):
+                self.slots = slots
+
+            def chat(self, messages, **kw):
+                with lock:
+                    state["now"] += 1
+                    state["peak"] = max(state["peak"], state["now"])
+                _time.sleep(0.15)
+                with lock:
+                    state["now"] -= 1
+                return "FINAL"
+
+        @contextlib.contextmanager
+        def open_strata(budget_, adopt=None, on_wait=None, **kw):
+            opened.update(kw)
+            yield Server(launched if launched is not None else kw.get("slots", 1))
+
+        def build(guide, task, prompt, resolution, duration, refs, system=""):
+            return [{"role": "system", "content": "SYS"}, {"role": "user", "content": f"original_prompt: {prompt}"}]
+
+        mods = {
+            "nodes": types.SimpleNamespace(DEFAULT_OPTIONS={}, caption_question=lambda *a: "?"),
+            "paths": types.SimpleNamespace(),
+            "guides": types.SimpleNamespace(text=lambda *a: "GUIDE"),
+            "guide_prompt": types.SimpleNamespace(GUIDE_FOR_MODE={"T2VA": 1}, FIELDS_FOR_MODE={"T2VA": ["a"]},
+                                                  build_messages=build, context_needed=lambda m, b: 4096),
+            "fields": types.SimpleNamespace(split_fields=lambda t, n: {"a": t}, missing=lambda s, n: []),
+            "checks": types.SimpleNamespace(looping=lambda t: False),
+            "mtmd_engine": types.SimpleNamespace(session=None),
+            "aspect": types.SimpleNamespace(resolve=lambda a, d: "16:9"),
+            "constants": types.SimpleNamespace(answer_only=lambda t: t),
+            "runner": types.SimpleNamespace(_adopt=lambda p: None, ensure_vram=lambda n, l: None),
+        }
+        saved = (pr._mod, pr.available, pr._load_cache, sb.open_strata)
+        pr._mod = lambda name: mods[name]
+        pr.available = lambda: True
+        pr._load_cache = lambda: {}
+        sb.open_strata = open_strata
+        try:
+            clips = [{"id": str(i), "prompt": f"ask {i}", "duration": 10} for i in range(clips_n)]
+            settings = {"rewrite_mode": "pending clips", "rewrite_writer_model": label, "rewrite_task": "T2VA",
+                        "rewrite_parallel": parallel, "rewrite_max_new_tokens": 100, "rewrite_thinking": False,
+                        "rewrite_previous_clips": "final prompts" if chained else "raw asks"}
+            pr.rewrite_clips(clips, {}, settings, aspect_text="1280x720")
+        finally:
+            pr._mod, pr.available, pr._load_cache, sb.open_strata = saved
+        return clips, opened, state["peak"]
+
+    def test_qwen4_is_started_with_the_slots_and_the_writers_overlap(self):
+        clips, opened, peak = self.run_parallel(sb.QWEN4_LABEL, clips_n=6, parallel=4)
+        self.assertEqual(opened["slots"], 4)
+        self.assertEqual(peak, 4)
+        self.assertTrue(all(c["prompt"] == "FINAL" for c in clips))
+
+    def test_slots_never_exceed_the_clips_to_write(self):
+        _, opened, peak = self.run_parallel(sb.QWEN4_LABEL, clips_n=2, parallel=8)
+        self.assertEqual((opened["slots"], peak), (2, 2))
+
+    def test_auto_slots_are_clips_capped_at_4(self):
+        for clips_n, want in ((2, 2), (8, 4), (20, 4)):
+            _, opened, peak = self.run_parallel(sb.QWEN4_LABEL, clips_n=clips_n, parallel=0)
+            self.assertEqual((opened["slots"], peak), (want, want))
+
+    def test_auto_is_the_default_when_the_setting_is_missing(self):
+        _, opened, _ = self.run_parallel(sb.QWEN4_LABEL, clips_n=8, parallel=None)
+        self.assertEqual(opened["slots"], 4)
+
+    def test_manual_slots_up_to_12(self):
+        _, opened, peak = self.run_parallel(sb.QWEN4_LABEL, clips_n=16, parallel=12)
+        self.assertEqual((opened["slots"], peak), (12, 12))
+        _, opened, _ = self.run_parallel(sb.QWEN4_LABEL, clips_n=20, parallel=16)
+        self.assertEqual(opened["slots"], 16)
+        self.assertEqual(sb.qwen4_slots(16), 12)
+
+    def test_manual_one_is_one_slot(self):
+        _, opened, peak = self.run_parallel(sb.QWEN4_LABEL, clips_n=4, parallel=1)
+        self.assertEqual((opened["slots"], peak), (1, 1))
+
+    def test_auto_for_a_non_strata_writer_is_3(self):
+        for clips_n in (1, 2, 8, 20):
+            self.assertEqual(pr.resolve_parallel(0, False, clips_n), 3)
+        self.assertEqual(pr.resolve_parallel(5, False, 20), 5)
+        self.assertEqual([pr.resolve_parallel(0, True, n) for n in (2, 8, 20)], [2, 4, 4])
+
+    def test_widget_spec(self):
+        import re
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "master_node.py"), encoding="utf-8").read()
+        m = re.search(r'"rewrite_parallel": \("INT", \{"default": (\d+), "min": (\d+), "max": (\d+)', src)
+        self.assertEqual(tuple(map(int, m.groups())), (0, 0, 12))
+
+    def test_a_server_with_fewer_slots_caps_the_writers(self):
+        _, _, peak = self.run_parallel(sb.QWEN4_LABEL, clips_n=6, parallel=6, launched=2)
+        self.assertEqual(peak, 2)
+
+    def test_final_prompt_chaining_stays_serial(self):
+        _, opened, peak = self.run_parallel(sb.QWEN4_LABEL, clips_n=4, parallel=4, chained=True)
+        self.assertEqual((opened["slots"], peak), (1, 1))
+
+    def test_flash_next_keeps_one_slot_and_one_writer(self):
+        _, opened, peak = self.run_parallel(sb.LABEL, clips_n=4, parallel=4)
+        self.assertEqual((opened["slots"], peak), (1, 1))
 
 
 if __name__ == "__main__":

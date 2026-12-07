@@ -27,6 +27,13 @@ is no per-request message field); ``chat_template_kwargs.enable_thinking`` can
 only switch thinking off; ``repeat_penalty`` is not part of its sampling; one
 sequence runs at a time.
 
+Qwen4-35B-A3B Uncensored (``QWEN4_LABEL``) is the second Strata writer and the dropdown default. It is
+always started here, never attached to: the gateway lane on 8095 serves the other model. The launch is the
+Strata front's own ``fastserve.py`` (its memoised-probe launcher) on a private port with a per-launch copy of
+the run config (``S1-direct-256k.json``: its own ``port``, ``log`` and the call's thinking budget; the original is never
+written), and the whole process tree is killed on release, so the gateway lane's strata.exe is left alone. It
+has no vision shard: pictures are labelled but not described, as for any writer without vision.
+
 Vision: Strata reads pictures when its config has a ``vision`` section (the model's
 mmproj through ``strata-vision``) and the engine was started with ``--vision``. Pictures
 arrive as OpenAI ``image_url`` parts (a ``data:`` URL), each up to ``vision.max_tokens``
@@ -52,13 +59,31 @@ import urllib.request
 _LOG = logging.getLogger("minimax_h3_master_extender.strata")
 
 LABEL = "Strata - Qwen3.8-Flash-Next (local endpoint, 5090)"
+QWEN4_LABEL = "Strata - Qwen4-35B-A3B Uncensored (local, 5090)"
+LABELS = (QWEN4_LABEL, LABEL)
 DEFAULT_URL = "http://127.0.0.1:8095"
 MODEL_ID = "qwen3.8-flash-next-iq3_s"
+QWEN4_MODEL_ID = "qwen4-35b-a3b-uncensored"
 DEFAULT_BUDGET = 4096
 
 URL_ENV = "MINIMAX_H3_STRATA_URL"
 GATEWAY_CONFIG_ENV = "MINIMAX_H3_GPU_GATEWAY_CONFIG"
 GATEWAY_LANE = "strata"
+
+QWEN4_CONFIG_ENV = "MINIMAX_H3_QWEN4_CONFIG"
+QWEN4_PYTHON_ENV = "MINIMAX_H3_QWEN4_PYTHON"
+QWEN4_FASTSERVE_ENV = "MINIMAX_H3_QWEN4_FASTSERVE"
+QWEN4_ROOT = r"C:\Users\user\Projects\strata-qwen4"
+QWEN4_CONFIG = os.path.join(QWEN4_ROOT, "S1V-direct-256k-vision.json")   # S1 + the Qwen4 mmproj on strata-vision (GPU reader)
+QWEN4_FASTSERVE = os.path.join(QWEN4_ROOT, "fastserve.py")
+QWEN4_PYTHON = os.path.join(QWEN4_ROOT, ".venv", "Scripts", "python.exe")
+# Measured 2026-12: ~10 s from spawn to /health, ~23 GB of VRAM (18.16 GiB expert cache), 18 GiB of pinned RAM.
+QWEN4_VRAM_BYTES = 24 << 30
+QWEN4_STARTUP_SECONDS = 180.0
+QWEN4_MAX_SLOTS = 12       # --batch slots Strata runs together: 12 at 32K keeps 98% of the experts on the card (16 drops to 88%, throughput is flat past 8)
+QWEN4_AUTO_SLOTS = 4       # rewrite_parallel 0 (auto): the fastest measured real run (8 clips: 58 s at 4 against 70 s at 8)
+QWEN4_SLOT_CTX = 32768     # context per slot when batched: a rewrite is ~13K (guide + pictures + thinking + answer); 64K/slot at 8 slots pushed experts out of VRAM
+QWEN4_MAX_CTX = 262144
 
 STARTUP_SECONDS = 420.0
 REQUEST_SECONDS = 900.0
@@ -68,6 +93,18 @@ RETRY_SECONDS = 5.0
 
 class StrataUnavailable(RuntimeError):
     pass
+
+
+def is_strata(label) -> bool:
+    return label in LABELS
+
+
+def is_qwen4(label) -> bool:
+    return label == QWEN4_LABEL
+
+
+def model_id_of(label) -> str:
+    return QWEN4_MODEL_ID if is_qwen4(label) else MODEL_ID
 
 
 def request_body(messages: list[dict], *, seed: int, greedy: bool, max_new_tokens: int, temperature: float = 0.7,
@@ -137,8 +174,9 @@ def _healthy(base: str) -> bool:
 class StrataServer:
     """One Strata endpoint, asked through ``chat()`` like the pack's own server."""
 
-    def __init__(self, base: str, model: str = MODEL_ID, budget: int = DEFAULT_BUDGET, process=None):
+    def __init__(self, base: str, model: str = MODEL_ID, budget: int = DEFAULT_BUDGET, process=None, slots: int = 1):
         self.base = base.rstrip("/")
+        self.slots = max(1, int(slots))
         self.model = model
         self.budget = budget if budget > 0 else DEFAULT_BUDGET
         self.process = process
@@ -235,6 +273,65 @@ def launch_spec(port: int) -> dict | None:
     return {"cmd": command, "cwd": lane.get("cwd") or None, "env": dict(lane.get("env") or {})}
 
 
+def qwen4_slots(slots) -> int:
+    return max(1, min(QWEN4_MAX_SLOTS, int(slots or 1)))
+
+
+def qwen4_slot_context(slots: int, slot_ctx: int = 0) -> int:
+    """Context per slot of a batched Qwen4: ``QWEN4_SLOT_CTX`` (a rewrite needs about 13K), raised to ``slot_ctx`` when a run needs more."""
+    need = max(QWEN4_SLOT_CTX, int(slot_ctx or 0))
+    return min(-(-need // 4096) * 4096, QWEN4_MAX_CTX)
+
+
+def _set_arg(args: list, flag: str, value=None) -> None:
+    """Put ``flag`` (with ``value``) in ``args`` once: an existing one is replaced, never repeated."""
+    if flag in args:
+        at = args.index(flag)
+        if value is not None:
+            if at + 1 < len(args):
+                args[at + 1] = str(value)
+            else:
+                args.append(str(value))
+        return
+    args += [flag] if value is None else [flag, str(value)]
+
+
+def qwen4_spec(port: int, budget: int, folder: str | None = None, slots: int = 1, slot_ctx: int = 0) -> dict:
+    """The command that starts Qwen4 on ``port``: fastserve.py with a copy of the run config.
+
+    The copy carries this launch's ``port``, its own ``log`` (beside the copy, so two launches never share one) and the
+    thinking budget; every request also names its budget, which wins. ``spec["copy"]`` is the file to delete afterwards.
+    ``slots`` (1..12) above 1 adds ``--batch N --batch-mtp`` to the copy's engine args (N requests decode together) and sets
+    ``--max-context`` to the context of ONE slot there (``qwen4_slot_context``); one slot keeps the run config's own value.
+    The server reads the slot count from ``--batch`` (parallel_args skips the config's "parallel" key when ``--batch`` is in the args).
+    """
+    source = os.environ.get(QWEN4_CONFIG_ENV) or QWEN4_CONFIG
+    fastserve = os.environ.get(QWEN4_FASTSERVE_ENV) or QWEN4_FASTSERVE
+    python = os.environ.get(QWEN4_PYTHON_ENV) or QWEN4_PYTHON
+    for what, path in (("run config", source), ("launcher", fastserve), ("python", python)):
+        if not os.path.isfile(path):
+            raise StrataUnavailable(f"Qwen4 {what} not found: {path}")
+    with open(source, "r", encoding="utf-8-sig") as handle:
+        config = json.load(handle)
+    folder = folder or os.path.join(tempfile.gettempdir(), "minimax_h3_qwen4")
+    os.makedirs(folder, exist_ok=True)
+    copy = os.path.join(folder, f"run-{port}.json")
+    config.update(port=int(port), log=os.path.join(folder, f"run-{port}.log"))
+    slots = qwen4_slots(slots)
+    if slots > 1:
+        args = [str(a) for a in config.get("args") or []]
+        _set_arg(args, "--batch", slots)
+        _set_arg(args, "--batch-mtp")
+        _set_arg(args, "--max-context", qwen4_slot_context(slots, slot_ctx))
+        config["args"] = args
+    if int(budget) > 0:
+        config["reasoning_budget_tokens"] = int(budget)
+    with open(copy, "w", encoding="utf-8") as handle:
+        json.dump(config, handle, indent=1)
+    command = [python, fastserve, "--engine", "strata", "--config", copy, "--port", str(int(port)), "--no-api-key", "--offline"]
+    return {"cmd": command, "cwd": os.path.dirname(fastserve), "env": {}, "copy": copy, "log": config["log"], "slots": slots}
+
+
 def _config_of(command: list[str]) -> str:
     return command[command.index("--config") + 1] if "--config" in command[:-1] else ""
 
@@ -262,11 +359,19 @@ def _served_vision(base: str) -> bool:
         return False
 
 
-def vision_available() -> bool:
+def vision_available(label=LABEL) -> bool:
     """Can the Strata this run will use take pictures? Asks a running one; else reads the config it would start with.
 
     Never starts or loads anything. False when neither can be found, which sends the rewriter down its no-vision path.
+    Qwen4: True when its run config carries a "vision" section (strata-vision + the Qwen4 mmproj), read from the file only.
     """
+    if is_qwen4(label):
+        try:
+            with open(os.environ.get(QWEN4_CONFIG_ENV) or QWEN4_CONFIG, encoding="utf-8") as f:
+                vision = json.load(f).get("vision")
+        except (OSError, ValueError):
+            return False
+        return isinstance(vision, dict) and bool(vision.get("mmproj"))
     explicit = (os.environ.get(URL_ENV) or "").strip()
     base = explicit.rstrip("/") or DEFAULT_URL
     if _healthy(base):
@@ -281,6 +386,8 @@ def _spawn(spec: dict, adopt=None):
     environment = dict(os.environ)
     environment.update(spec["env"])
     log_path = os.path.join(tempfile.gettempdir(), "minimax_h3_strata.log")
+    if spec.get("copy"):
+        log_path = os.path.join(os.path.dirname(spec["copy"]), "launcher.log")
     log_file = open(log_path, "ab", buffering=0)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     _LOG.info("starting Strata: %s (log %s)", " ".join(spec["cmd"]), log_path)
@@ -326,19 +433,37 @@ def free_comfy_vram() -> None:
 
 
 @contextlib.contextmanager
-def open_strata(budget: int = DEFAULT_BUDGET, adopt=None, on_wait=None):
-    """Yield a ready :class:`StrataServer`; on exit kill what we started, or unload what we attached to."""
-    explicit = (os.environ.get(URL_ENV) or "").strip()
+def open_strata(budget: int = DEFAULT_BUDGET, adopt=None, on_wait=None, label: str = LABEL, ensure_vram=None, slots: int = 1, slot_ctx: int = 0):
+    """Yield a ready :class:`StrataServer`; on exit kill what we started, or unload what we attached to.
+
+    ``label`` picks the model. Qwen4 is always started here (never attached to), after ComfyUI's models are put
+    away, any parked shared server is closed and ``ensure_vram(bytes, label)`` has had its say about the card.
+    ``slots`` (Qwen4 only) is how many requests it runs together; the yielded server reports ``slots``. An attached server
+    (Flash-Next) keeps one.
+    """
+    qwen4 = is_qwen4(label)
+    explicit = "" if qwen4 else (os.environ.get(URL_ENV) or "").strip()
     base = explicit.rstrip("/") or DEFAULT_URL
     process = None
+    spec = None
+    deadline_seconds = QWEN4_STARTUP_SECONDS if qwen4 else STARTUP_SECONDS
     free_comfy_vram()
-    if _healthy(base):
+    if qwen4:
+        with contextlib.suppress(Exception):
+            try:
+                from . import shared_server
+            except ImportError:
+                import shared_server
+            shared_server.close()
+        if ensure_vram is not None:
+            ensure_vram(QWEN4_VRAM_BYTES, label)
+    if not qwen4 and _healthy(base):
         _LOG.info("Strata: attached to %s (not ours: unloaded, not killed, on release)", base)
     elif explicit:
         raise StrataUnavailable(f"Strata does not answer at {base} ({URL_ENV}); start it, or unset {URL_ENV}.")
     else:
         port = _free_port()
-        spec = launch_spec(port)
+        spec = qwen4_spec(port, budget, slots=slots, slot_ctx=slot_ctx) if qwen4 else launch_spec(port)
         if spec is None:
             raise StrataUnavailable(
                 f"Strata does not answer at {base} and no GPU gateway config was found to start it from "
@@ -350,22 +475,31 @@ def open_strata(budget: int = DEFAULT_BUDGET, adopt=None, on_wait=None):
             while not _healthy(base):
                 if process.poll() is not None:
                     raise StrataUnavailable(f"Strata exited with code {process.returncode} while loading "
-                                            f"(log: {os.path.join(tempfile.gettempdir(), 'minimax_h3_strata.log')}).")
-                if time.monotonic() - started > STARTUP_SECONDS:
-                    raise StrataUnavailable(f"Strata did not answer /health within {STARTUP_SECONDS:.0f} s.")
+                                            f"(log: {spec.get('log') or os.path.join(tempfile.gettempdir(), 'minimax_h3_strata.log')}).")
+                if time.monotonic() - started > deadline_seconds:
+                    raise StrataUnavailable(f"Strata did not answer /health within {deadline_seconds:.0f} s.")
                 if on_wait is not None:
                     on_wait(time.monotonic() - started)
                 time.sleep(HEALTH_INTERVAL)
         except BaseException:
             _stop(process)
+            _drop(spec)
             raise
         _LOG.info("Strata: started on %s in %.0f s", base, time.monotonic() - started)
-    server = StrataServer(base, MODEL_ID, budget, process)
+    server = StrataServer(base, model_id_of(label), budget, process, slots=spec["slots"] if spec and spec.get("slots") else 1)
     try:
         yield server
     finally:
         if process is not None:
             _stop(process)
+            _drop(spec)
             _LOG.info("Strata: stopped")
         else:
             _LOG.info("Strata: released (%s)", server.unload())
+
+
+def _drop(spec) -> None:
+    copy = (spec or {}).get("copy")
+    if copy:
+        with contextlib.suppress(OSError):
+            os.remove(copy)
