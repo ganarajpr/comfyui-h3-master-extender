@@ -290,6 +290,113 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
     return info
 
 
+BODY_GRADE_MAX_LUMA_DIFF = 0.15   # |mean luma(clip) - mean luma(previous clip)| at or above this = a real lighting / location change: left alone
+
+
+def _rgb_to_ycbcr(rgb):
+    """BT.601 full-range YCbCr of (..., 3) RGB in [0, 1]: (y, cb, cr), each (...), cb / cr centred on 0."""
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    y = 0.2990 * r + 0.5870 * g + 0.1140 * b
+    cb = -0.168736 * r - 0.331264 * g + 0.5000 * b
+    cr = 0.5000 * r - 0.418688 * g - 0.081312 * b
+    return y, cb, cr
+
+
+def _ycbcr_to_rgb(y, cb, cr):
+    r = y + 1.4020 * cr
+    g = y - 0.344136 * cb - 0.714136 * cr
+    b = y + 1.7720 * cb
+    return torch.stack((r, g, b), dim=-1)
+
+
+def compute_body_grade_stats(frames, max_samples=16):
+    """Luma and chroma statistics of a clip's body: up to `max_samples` evenly spaced frames of (T, H, W, 3) in [0, 1]. Chroma stats use
+    the non-black pixels (y > 0.03; all pixels when fewer than 100 qualify) so deep shadows do not dilute them. Returns plain floats
+    {"ym", "ys", "cbm", "cbs", "crm", "crs"} or None for empty / non-finite / malformed input."""
+    if frames is None or frames.ndim != 4 or frames.shape[-1] != 3 or int(frames.shape[0]) <= 0:
+        return None
+    sample = frames[_pick_indices(int(frames.shape[0]), int(max_samples))].to(_device()).float().clamp(0.0, 1.0)
+    if not bool(torch.isfinite(sample).all()):
+        return None
+    y, cb, cr = _rgb_to_ycbcr(sample)
+    mask = y > 0.03
+    if int(mask.sum()) < 100:
+        mask = torch.ones_like(mask)
+    cbv, crv = cb[mask], cr[mask]
+    return {"ym": float(y.mean()), "ys": float(y.std(unbiased=False)),
+            "cbm": float(cbv.mean()), "cbs": float(cbv.std(unbiased=False)),
+            "crm": float(crv.mean()), "crs": float(crv.std(unbiased=False))}
+
+
+def _clampf(x, lo, hi):
+    return max(lo, min(hi, float(x)))
+
+
+def match_body_grade_inplace(pixels, ref_stats, overlap=0, chroma_str=0.80, luma_str=0.45, max_luma_diff=BODY_GRADE_MAX_LUMA_DIFF,
+                             ramp_frames=0, chunk=8):
+    """Pairwise tone / chroma match of a clip's body to the PREVIOUS clip's body stats (no anchor to clip 1: a film that changes lighting on
+    purpose keeps it). IN PLACE on `pixels` ((T, H, W, 3) in [0, 1]) in YCbCr: chroma gets a clamped per-channel gain / shift toward the
+    reference, luma a gamma and contrast pull (partial strengths), both tapered to zero at pure black and pure white. When the mean luma
+    differs by max_luma_diff or more it is a lighting change and nothing is touched. With ramp_frames > 0 the correction fades in from
+    0 at frame `overlap` to full over ramp_frames frames (frames before `overlap` are never touched); 0 = full strength everywhere."""
+    overlap = int(overlap)
+    body = pixels[overlap:] if int(pixels.shape[0]) > overlap + 4 else pixels
+    src = compute_body_grade_stats(body)
+    if src is None or ref_stats is None:
+        return {"applied": False, "reason": "no stats"}
+    dluma = abs(src["ym"] - ref_stats["ym"])
+    if dluma >= float(max_luma_diff):
+        return {"applied": False, "reason": f"lighting change (dluma={dluma:.3f})", "dluma": dluma}
+    cb_gain = _clampf(ref_stats["cbs"] / max(src["cbs"], 1e-4), 0.72, 1.28)
+    cr_gain = _clampf(ref_stats["crs"] / max(src["crs"], 1e-4), 0.72, 1.28)
+    cb_shift = _clampf(ref_stats["cbm"] - src["cbm"] * cb_gain, -0.08, 0.08)
+    cr_shift = _clampf(ref_stats["crm"] - src["crm"] * cr_gain, -0.08, 0.08)
+    ym_t = src["ym"] + luma_str * (ref_stats["ym"] - src["ym"])
+    ys_t = src["ys"] + luma_str * (ref_stats["ys"] - src["ys"])
+    gamma = _clampf(math.log(_clampf(ym_t, 0.05, 0.95)) / math.log(_clampf(src["ym"], 0.05, 0.95)), 0.88, 1.15)
+    dev = _device()
+    probe = body[_pick_indices(int(body.shape[0]), 16)].to(dev).float().clamp(0.0, 1.0)
+    yp = _rgb_to_ycbcr(probe)[0]
+    y1p = torch.where(yp > 0, yp.clamp(1e-4, 1.0).pow(gamma), yp)
+    y1_mean, y1_std = float(y1p.mean()), float(y1p.std(unbiased=False))
+    c_gain = _clampf(ys_t / max(y1_std, 1e-4), 0.88, 1.14)
+    del probe, yp, y1p
+
+    T = int(pixels.shape[0])
+    ramp = int(ramp_frames)
+
+    def weight(t):
+        if ramp <= 0:
+            return 1.0
+        if t < overlap:
+            return 0.0
+        if t < overlap + ramp:
+            return 0.5 - 0.5 * math.cos(math.pi * (t - overlap) / ramp)
+        return 1.0
+
+    for s0 in range(0, T, int(chunk)):
+        e0 = min(T, s0 + int(chunk))
+        ws = [weight(t) for t in range(s0, e0)]
+        if not any(w > 0.0 for w in ws):
+            continue
+        w = torch.tensor(ws, dtype=torch.float32, device=dev).view(-1, 1, 1)
+        x = pixels[s0:e0].to(dev).float().clamp(0.0, 1.0)
+        y, cb, cr = _rgb_to_ycbcr(x)
+        y1 = torch.where(y > 0, y.clamp(1e-4, 1.0).pow(gamma), y)          # exact 0 stays exactly 0
+        taper = (y1 / 0.06).clamp(0.0, 1.0) * ((1.0 - y1) / 0.06).clamp(0.0, 1.0)
+        y_target = (y1 + (y1 - y1_mean) * (c_gain - 1.0) * taper).clamp(0.0, 1.0)
+        y_out = (y + w * (y_target - y)).clamp(0.0, 1.0)
+        cb_out = cb + (w * chroma_str) * ((cb * cb_gain + cb_shift) - cb) * taper
+        cr_out = cr + (w * chroma_str) * ((cr * cr_gain + cr_shift) - cr) * taper
+        out = _ycbcr_to_rgb(y_out, cb_out, cr_out).clamp_(0.0, 1.0)
+        for i, wi in enumerate(ws):
+            if wi > 0.0:                      # frames with weight 0 are never written back (bit-identical, no colour-space round trip)
+                pixels[s0 + i] = out[i].to(device=pixels.device, dtype=pixels.dtype)
+        del x, y, cb, cr, y1, taper, y_target, y_out, cb_out, cr_out, out
+    return {"applied": True, "dluma": dluma, "gamma": gamma, "c_gain": c_gain, "cb_gain": cb_gain, "cr_gain": cr_gain,
+            "cb_shift": cb_shift, "cr_shift": cr_shift}
+
+
 def tail_floor_lap_v(tail_frames, factor=FLOOR_FACTOR):
     """Sharpness floor recorded from clip 1's tail: 0.92 x its mean Laplacian variance."""
     return float(factor) * lap_variance(tail_frames)

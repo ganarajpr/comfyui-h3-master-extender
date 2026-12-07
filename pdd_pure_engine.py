@@ -3053,6 +3053,7 @@ class MasterEngine:
         self._uf_prev_tail = None          # previous clip's registered (stabilized) DWD tail
         self._uf_floor_lap_v = None        # 0.92 x clip 1's tail lapV: the sharpness floor of the whole chain
         self._uf_overlap = 22
+        self._uf_prev_body_grade = None    # luma / chroma stats of the PREVIOUS stabilized clip's body (pairwise: never clip 1's)
         self._uf_ctx_tail = None           # chain-memory context truncation: the DWD frames that actually conditioned this clip
         self._uf_ctx_truncated = False     # ... and that its physical join to the previous clip is therefore a visual cut
         self._last_dwd_frames = None
@@ -3576,6 +3577,10 @@ class MasterEngine:
         if ok and (getattr(self, "chain_overlap_stab", None) or {}).get("lut_hf", True) and getattr(self, "chain_overlap_stab", None) is not None:
             # the next clip's stabilizer reference: what was just registered (the stabilized pixels)
             self._uf_prev_tail = pixels[-max(int(self._uf_overlap), 8) - 2:].detach().float().cpu().clone()
+            # ... and the body grade of THIS clip: the next clip is matched to its immediate predecessor only (no clip-1 anchor)
+            ovl = int(self._uf_overlap)
+            body = pixels[ovl:] if clip_index > 0 and pixels.shape[0] > ovl + 4 else pixels
+            self._uf_prev_body_grade = uf_overlap.compute_body_grade_stats(body)
         # audio-post shrinks these same frames (a reference, not a copy); consumed and cleared by _sample_pih3_audio_post
         self._last_dwd_frames = pixels if ok and getattr(self, "pih3_audio_post", None) else None
         return ok
@@ -3626,12 +3631,32 @@ class MasterEngine:
                     _LOG.info("Clip %d: overlap stabilizer skipped (%s)", clip_index + 1, info["reason"])
         except Exception as exc:     # a stabilizer failure must never cost the clip
             _LOG.warning("Clip %d: overlap stabilizer failed (%s); the clip's pixels are used as they are", clip_index + 1, exc)
-        if lut_skipped or ctx_truncated:
-            if ctx_truncated:
-                _LOG.info("Clip %d: chain memory context join is a visual cut: no boundary crossfade, no legacy seam correction", clip_index + 1)
+        prev_grade = getattr(self, "_uf_prev_body_grade", None)
+        if lut_skipped:
+            # A cut: no seam LUT, no boundary offset, no legacy correction. When the lighting is the same (a new camera angle in the same
+            # room) the body's chroma / contrast is still pulled toward the previous clip's, so a warm drift cannot ratchet across cuts.
+            if prev_grade is not None:
+                ginfo = uf_overlap.match_body_grade_inplace(pixels, prev_grade, overlap=overlap, chroma_str=0.80, luma_str=0.45, ramp_frames=0)
+                if ginfo["applied"]:
+                    _LOG.info("Clip %d: overlap stabilizer: same-lighting cut chroma/contrast match (gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f)",
+                              clip_index + 1, ginfo["gamma"], ginfo["c_gain"], ginfo["cb_gain"], ginfo["cr_gain"])
+                else:
+                    _LOG.info("Clip %d: overlap stabilizer: cut grade match skipped (%s)", clip_index + 1, ginfo["reason"])
             return cut
         if applied:
+            # Continuous join: the seam LUT only fit the first frames, so keep the rest of the body from drifting warmer / harder into the
+            # next clip. The ramp starts at 0 at frame `overlap`, leaving the LUT-matched join exactly as it is.
+            if prev_grade is not None:
+                ginfo = uf_overlap.match_body_grade_inplace(pixels, prev_grade, overlap=overlap, chroma_str=0.65, luma_str=0.35, ramp_frames=24)
+                if ginfo["applied"]:
+                    _LOG.info("Clip %d: overlap stabilizer: body chroma/contrast stabilization (ramped 24f, gamma=%.3f, cb_g=%.2f, cr_g=%.2f)",
+                              clip_index + 1, ginfo["gamma"], ginfo["cb_gain"], ginfo["cr_gain"])
+            if ctx_truncated:
+                _LOG.info("Clip %d: chain memory context join is a visual cut: no boundary crossfade, no legacy seam correction", clip_index + 1)
+                return cut
             return {"xfade_frames": int(cfg["xfade_frames"]), "skip_seam_correct": True}
+        if ctx_truncated:
+            _LOG.info("Clip %d: chain memory context join is a visual cut: no boundary crossfade, no legacy seam correction", clip_index + 1)
         return cut
 
     def _pih3_clean_context(self, previous_draft, clip_index, context_frames=None):
