@@ -198,5 +198,134 @@ class PictureKeep(unittest.TestCase):
         self.assertLess(int(outside.sum()), 0.5 * (64 - 4))
 
 
+class Ref2vaMaxDecoupling(unittest.TestCase):
+    """MasterEngine._ref2va with ref_image_size="max": Qwen3-VL (core) stays at "match", only the VAE image blocks are encoded at "max".
+    The method is exec'd from the engine source with a fake core node, VAE and codec_prune (no ComfyUI needed)."""
+
+    class Vae:
+        def __init__(self):
+            self.encoded = []
+
+        def encode(self, x):
+            self.encoded.append(tuple(x.shape))
+            return ("latent", tuple(x.shape))
+
+    class Core:
+        calls = []
+        blocks = []
+
+        @classmethod
+        def execute(cls, **kw):
+            cls.calls.append(kw)
+            return ([[torch.zeros(1), {"minimax_refs": [dict(b) for b in cls.blocks], "other": 1}]], {"samples": "L"})
+
+    def setUp(self):
+        import ast
+        src = (ROOT / "pdd_pure_engine.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
+        fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_ref2va")
+        self.log = []
+        self.Core.calls = []
+        self.attached = []
+        fake_cp = types.SimpleNamespace(
+            ensure_reader=lambda: self.log.append("ensure_reader"),
+            install=lambda: self.log.append("install"),
+            resized_picture=lambda img, w, h, mode: (torch.zeros(1, 64 if mode == "max" else 32, 96 if mode == "max" else 48, 3),
+                                                     96 if mode == "max" else 48, 64 if mode == "max" else 32),
+            attach_keep=lambda cond, imgs, w, h, mode, **kw: (self.attached.append((mode, kw)), [[t, {**d, "attached": True}] for t, d in cond])[1])
+        ns = {"MiniMaxH3ReferenceToVideo": self.Core, "codec_prune": fake_cp, "torch": torch, "_LOG": __import__("logging").getLogger("t"),
+              "_safe_get_output": lambda out, i, name: out[i]}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+        self.ref2va = ns["_ref2va"]
+        self.vae = self.Vae()
+        self.img = torch.zeros(1, 1312, 2304, 3)
+
+    def engine(self, mode, prune=False):
+        return types.SimpleNamespace(ref_image_size=mode, ref_codec_prune=prune)
+
+    def call(self, eng, ref_videos=None, blocks=()):
+        self.Core.blocks = list(blocks)
+        return self.ref2va(eng, width=1280, height=720, length=121, ref_images={"ref_image_0": self.img, "ref_image_1": self.img, "ref_image_2": None},
+                           ref_videos=ref_videos, vae=self.vae, clip="clip", audio_vae="avae", prompt="p", ref_video_audios=None, ref_audios=None)
+
+    def test_max_without_videos_matches_qwen_skips_core_vae_and_prepends_max_blocks(self):
+        audio = {"kind": "audio", "ref_audio_t": 3}
+        cond, latent = self.call(self.engine("max"), blocks=[audio])
+        kw = self.Core.calls[0]
+        self.assertEqual(kw["ref_image_size"], "match")
+        self.assertIsNone(kw["vae"])
+        self.assertEqual((kw["audio_vae"], kw["clip"], kw["prompt"], kw["width"], kw["height"], kw["length"]), ("avae", "clip", "p", 1280, 720, 121))
+        self.assertEqual(self.vae.encoded, [(1, 64, 96, 3)] * 2)                 # two pictures, encoded at max, never at match
+        blocks = cond[0][1]["minimax_refs"]
+        self.assertEqual([b["kind"] for b in blocks], ["image", "image", "audio"])
+        self.assertEqual((blocks[0]["latent_h"], blocks[0]["latent_w"]), (4, 6))
+        self.assertEqual(blocks[0]["latent"], ("latent", (1, 64, 96, 3)))
+        self.assertEqual(blocks[2], audio)
+        self.assertEqual(cond[0][1]["other"], 1)
+        self.assertEqual(latent, {"samples": "L"})
+        self.assertEqual(self.log, [])                                           # no prune: reader / patch never touched
+        self.assertEqual(self.attached, [])
+
+    def test_max_without_videos_with_prune_attaches_masks_at_max(self):
+        cond, _ = self.call(self.engine("max", prune=True), blocks=[{"kind": "audio", "ref_audio_t": 3}])
+        self.assertEqual(self.log, ["ensure_reader", "install"])
+        self.assertEqual(self.attached[0][0], "max")
+        self.assertEqual(self.attached[0][1], {"ref_videos": None, "length": 121})
+        self.assertTrue(cond[0][1]["attached"])
+        self.assertEqual([b["kind"] for b in cond[0][1]["minimax_refs"]], ["image", "image", "audio"])
+        self.assertEqual(self.Core.calls[0]["ref_image_size"], "match")
+        self.assertIsNone(self.Core.calls[0]["vae"])
+
+    def test_max_with_videos_keeps_core_vae_and_replaces_image_blocks_in_place(self):
+        match_img = lambda: {"kind": "image", "latent_h": 2, "latent_w": 3, "latent": "match-latent"}
+        video = {"kind": "video", "latent_t": 5}
+        audio = {"kind": "audio", "ref_audio_t": 3}
+        cond, _ = self.call(self.engine("max"), ref_videos={"ref_video_0": torch.zeros(9, 8, 8, 3)}, blocks=[match_img(), match_img(), video, audio])
+        kw = self.Core.calls[0]
+        self.assertEqual(kw["ref_image_size"], "match")
+        self.assertIs(kw["vae"], self.vae)
+        blocks = cond[0][1]["minimax_refs"]
+        self.assertEqual([b["kind"] for b in blocks], ["image", "image", "video", "audio"])
+        self.assertEqual(blocks[0]["latent"], ("latent", (1, 64, 96, 3)))
+        self.assertEqual(blocks[1]["latent"], ("latent", (1, 64, 96, 3)))
+        self.assertEqual((blocks[2], blocks[3]), (video, audio))
+        with self.assertRaises(RuntimeError):                                    # core / reference count mismatch is loud
+            self.call(self.engine("max"), ref_videos={"ref_video_0": torch.zeros(9, 8, 8, 3)}, blocks=[match_img(), video])
+
+    def test_conditioning_returned_by_core_is_not_mutated(self):
+        shared = [[torch.zeros(1), {"minimax_refs": [{"kind": "audio"}]}]]
+        original = self.Core.__dict__["execute"]
+        self.Core.execute = classmethod(lambda cls, **kw: (shared, {"samples": "L"}))
+        try:
+            cond, _ = self.call(self.engine("max"), blocks=[])
+        finally:
+            self.Core.execute = original
+        self.assertEqual([b["kind"] for b in shared[0][1]["minimax_refs"]], ["audio"])
+        self.assertEqual([b["kind"] for b in cond[0][1]["minimax_refs"]], ["image", "image", "audio"])
+
+    def test_match_is_the_unchanged_core_call(self):
+        out = self.call(self.engine("match"), blocks=[{"kind": "image", "latent_h": 2, "latent_w": 3, "latent": "m"}])
+        kw = self.Core.calls[0]
+        self.assertEqual(kw["ref_image_size"], "match")
+        self.assertIs(kw["vae"], self.vae)
+        self.assertEqual(self.vae.encoded, [])
+        self.assertEqual(self.log, [])
+        self.assertEqual(out[0][0][1]["minimax_refs"][0]["latent"], "m")
+
+    def test_max_without_pictures_or_vae_is_the_unchanged_path(self):
+        self.Core.blocks = []
+        self.ref2va(self.engine("max"), width=1280, height=720, length=121, ref_images={}, ref_videos=None, vae=self.vae)
+        self.assertEqual(self.Core.calls[0]["ref_image_size"], "max")
+        self.assertIs(self.Core.calls[0]["vae"], self.vae)
+        self.ref2va(self.engine("max"), width=1280, height=720, length=121, ref_images={"a": self.img}, ref_videos=None, vae=None)
+        self.assertEqual(self.Core.calls[1]["ref_image_size"], "max")
+        self.assertEqual(self.vae.encoded, [])
+
+    def test_prune_with_match_still_attaches_at_match(self):
+        self.call(self.engine("match", prune=True), blocks=[{"kind": "image", "latent_h": 2, "latent_w": 3, "latent": "m"}] * 2)
+        self.assertEqual(self.attached[0][0], "match")
+
+
 if __name__ == "__main__":
     unittest.main()

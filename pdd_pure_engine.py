@@ -3960,17 +3960,60 @@ class MasterEngine:
 
     def _ref2va(self, *, width, height, length, ref_images=None, ref_videos=None, **kw):
         """Core MiniMaxH3ReferenceToVideo with this render's ref_image_size; with ref_codec_prune the
-        reference blocks also carry codec keep masks (and the runtime patch is installed first)."""
+        reference blocks also carry codec keep masks (and the runtime patch is installed first).
+
+        ref_image_size "max" decouples the two consumers of the resized pictures: core feeds the SAME resized images to Qwen3-VL
+        (vision tokens, +37 s and thousands of extra conditioning tokens at 2304x1312) and to the VAE (the minimax_refs blocks). Here
+        Qwen3-VL keeps the "match" size, and only the VAE image blocks are encoded at "max" (then pruned by the codec mask when on)."""
         size_mode = getattr(self, "ref_image_size", "match")
-        out = MiniMaxH3ReferenceToVideo.execute(width=width, height=height, length=length, ref_image_size=size_mode,
-                                                ref_images=ref_images, ref_videos=ref_videos, **kw)
-        if not getattr(self, "ref_codec_prune", False):
-            return out
-        codec_prune.ensure_reader()
-        codec_prune.install()
-        cond = codec_prune.attach_keep(_safe_get_output(out, 0, "positive"), ref_images, width, height, size_mode,
-                                       ref_videos=ref_videos, length=length)
-        return cond, _safe_get_output(out, 1, "latent")
+        vae = kw.get("vae")
+        images = [img for img in (ref_images or {}).values() if img is not None]
+        decouple = size_mode == "max" and bool(images) and vae is not None
+        if not decouple:
+            out = MiniMaxH3ReferenceToVideo.execute(width=width, height=height, length=length, ref_image_size=size_mode,
+                                                    ref_images=ref_images, ref_videos=ref_videos, **kw)
+            if not getattr(self, "ref_codec_prune", False):
+                return out
+            codec_prune.ensure_reader()
+            codec_prune.install()
+            cond = codec_prune.attach_keep(_safe_get_output(out, 0, "positive"), ref_images, width, height, size_mode,
+                                           ref_videos=ref_videos, length=length)
+            return cond, _safe_get_output(out, 1, "latent")
+
+        has_videos = any(v is not None for v in (ref_videos or {}).values())
+        core_kw = dict(kw)
+        if not has_videos:
+            core_kw["vae"] = None       # nothing left for core to encode: skip its wasted match-size image encodes
+        out = MiniMaxH3ReferenceToVideo.execute(width=width, height=height, length=length, ref_image_size="match",
+                                                ref_images=ref_images, ref_videos=ref_videos, **core_kw)
+        cond = _safe_get_output(out, 0, "positive")
+        max_blocks = []
+        for img in images:
+            resized, tw, th = codec_prune.resized_picture(img, width, height, "max")
+            max_blocks.append({"kind": "image", "latent_h": th // 16, "latent_w": tw // 16, "latent": vae.encode(resized)})
+        new_cond = []
+        for t, d in cond:
+            d = dict(d)
+            blocks = list(d.get("minimax_refs") or [])
+            image_idx = [i for i, blk in enumerate(blocks) if blk.get("kind") == "image"]
+            if has_videos:
+                if len(image_idx) != len(max_blocks):
+                    raise RuntimeError("ref_image_size max: %d core image blocks for %d reference pictures" % (len(image_idx), len(max_blocks)))
+                for i, blk in zip(image_idx, max_blocks):
+                    blocks[i] = blk
+            else:
+                # core's order is images -> videos -> audios; with no videos the image blocks go first
+                blocks = max_blocks + [blk for i, blk in enumerate(blocks) if i not in image_idx]
+            d["minimax_refs"] = blocks
+            new_cond.append([t, d])
+        _LOG.info("[ref2va] ref_image_size=max: Qwen3-VL encoded at match (%dx%d), %d VAE ref image(s) encoded at max",
+                  width, height, len(max_blocks))
+        latent = _safe_get_output(out, 1, "latent")
+        if getattr(self, "ref_codec_prune", False):
+            codec_prune.ensure_reader()
+            codec_prune.install()
+            new_cond = codec_prune.attach_keep(new_cond, ref_images, width, height, "max", ref_videos=ref_videos, length=length)
+        return new_cond, latent
 
     def _pass1_from_pass2(self, out_p2, ref_images, w1, h1, frame_count, clip_index):
         """Pass-1 conditioning + empty latent from the pass-2 encode: the text embedding is reused,
