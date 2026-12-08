@@ -1,6 +1,7 @@
 // Engine presets for the panel's Preset dropdown. One entry per preset: add a row here and it appears.
 // `values` are real widget values; the dropdown itself is never serialized, only these widgets are.
 const PIKA = "h3\\pika_h3_flex_ref2va_comfy_bf16.safetensors";
+const ANYFLOW2 = "h3\\AnyFlow2-H3-Ref2VA-33B-4step.pt";
 const DMAD = "h3\\minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors";
 
 // ReDiverse (first-step diversity LoRA) is OPT-IN (founder 2026-12-03): every preset sets diversity_lora "none", so picking a
@@ -26,6 +27,9 @@ const UF_COMMON = { diversity_lora: "none", handover_pass1_steps: 0, pih3_versio
 const UF_TWO_PASS = { ...UF_COMMON, pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: UF_LMS, pih3_steps: 4, pih3_refine_steps: 4 };
 // What leaving an UltraFrame preset puts back (widgets the non-UltraFrame presets do not set themselves). sparse_start_percent -1 / sink auto = piFlow's own.
 export const UF_EXIT_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto", pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors", pih3_refine_steps: 2, pih3_refine_tail: 1, pass2_engine: "LoRA refine" };
+
+// The sol-attn tuning widgets alone: what leaving ANY sol-attn preset (UltraFrame or AnyFlow 2.0 single-pass) for a sparse-less preset puts back.
+export const SOL_ATTN_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto" };
 
 export const MASTER_PRESETS = [
     {
@@ -82,6 +86,50 @@ export const MASTER_PRESETS = [
         },
     },
     {
+        id: "anyflow2_uf_refine",
+        group: "primary",
+        label: "AnyFlow 2.0 + UltraFrame Refine (4+1)",
+        hint: "AnyFlow 2.0 H3 Ref2VA (4 steps, euler, audio shift 3) at 608x352 for pass 1, 3D latent upscale, then 1-step UltraFrame DWD refine at 1280x720 (no VAE decode) with the v3 clean chain polish. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
+        values: {
+            ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
+            accel_mode: "AnyFlow 2.0",
+            turbo_lora: ANYFLOW2,
+            turbo_lora_strength: 1,
+            pdd_nfe: "4",
+            turbo_sampler: "euler",
+            turbo_scheduler: "simple",
+            pass1_resolution: "608x352 (16:9)",
+            pass2_resolution: "1280x720",
+            upscaler_model: UF_LMS,
+            pass2_engine: REFINE,
+            pih3_version: UF,
+            pih3_base_file: UF_BASE,
+            pih3_refine_steps: 4,
+            pih3_refine_tail: 1,
+            pih3_recipe: UF_V2,
+            ...UF_SPARSE,
+        },
+    },
+    {
+        id: "anyflow2_single",
+        group: "primary",
+        label: "AnyFlow 2.0 \u00b7 Single-Pass (4-step)",
+        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps, euler, one pass at 1280x720 (no pass 2) with Sol-Attn sparse attention, decoded through the video VAE. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
+        values: {
+            ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
+            accel_mode: "AnyFlow 2.0",
+            turbo_lora: ANYFLOW2,
+            turbo_lora_strength: 1,
+            pdd_nfe: "4",
+            turbo_sampler: "euler",
+            turbo_scheduler: "simple",
+            pass1_resolution: "1280x720 (16:9)",
+            pass2_resolution: "off (pass 1 only)",
+            pass2_engine: "LoRA refine",
+            ...UF_SPARSE,
+        },
+    },
+    {
         id: "standard",
         group: "primary",
         label: "Standard \u00b7 Pika + DMAD \u00b7 ~70 s",
@@ -127,7 +175,8 @@ export function presetSelectEntries(matched, presets = MASTER_PRESETS) {
 // leaving an UltraFrame preset first puts back the widgets the target does not set itself, then the target's own values.
 export function presetValuesToApply(previous, target) {
     const leavingUf = previous && previous.values.pih3_version === UF && target.values.pih3_version !== UF;
-    return { ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
+    const leavingSol = previous && previous.values.sparse_method === "sol-attn" && target.values.sparse_method !== "sol-attn";
+    return { ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
 }
 
 const same = (a, b) => (typeof b === "number" ? Number(a) === b : typeof b === "boolean" ? a === b : String(a) === String(b));

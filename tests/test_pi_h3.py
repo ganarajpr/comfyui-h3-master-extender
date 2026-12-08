@@ -656,7 +656,8 @@ class Wiring(unittest.TestCase):
         tree = ast.parse(self.node)
         modes = next(ast.literal_eval(n.value) for n in tree.body
                      if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "ACCEL_MODES" for t in n.targets))
-        self.assertEqual(modes[-1], MODE)
+        self.assertEqual(modes[-2], MODE)               # AnyFlow 2.0 was appended after it
+        self.assertEqual(modes[-1], "AnyFlow 2.0")
         self.assertEqual(modes[0], "Turbo LoRA")
         self.assertRegex(self.node, r'"accel_mode": \(ACCEL_MODES, \{"default": "Turbo LoRA"')
 

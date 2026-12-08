@@ -1,0 +1,249 @@
+"""AnyFlow 2.0 accel mode (NVlabs/AnyFlow, branch anyflow2-comfyui): accel-mode list, validation, pass-1 preparation, UltraFrame refine isolation.
+
+The modules use package-relative imports, so (like the other tests) the pieces under test are pulled out of the source with `ast`."""
+import ast
+import logging
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE_SRC = (ROOT / "pdd_pure_engine.py").read_text(encoding="utf-8")
+NODE_SRC = (ROOT / "master_node.py").read_text(encoding="utf-8")
+LORA = "h3\\AnyFlow2-H3-Ref2VA-33B-4step.pt"
+T2VA = "h3\\AnyFlow2-H3-T2VA-33B-4step.pt"
+LOG = logging.getLogger("test_anyflow2")
+
+
+def _module_names(tree, consts=(), funcs=()):
+    return [n for n in tree.body
+            if (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in consts for t in n.targets))
+            or (isinstance(n, ast.FunctionDef) and n.name in funcs)]
+
+
+def _engine_ns(extra_ns=None):
+    tree = ast.parse(ENGINE_SRC)
+    ns = {"_LOG": LOG, "nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS={}), "PASS2_ENGINE_PIH3": "pi-H3 refine (DWD, no VAE decode)"}
+    ns.update(extra_ns or {})
+    body = _module_names(tree, ("ANYFLOW2_ACCEL_MODE", "ANYFLOW2_LORA", "ANYFLOW2_SHIFT_AUDIO", "ANYFLOW2_NODES", "ANYFLOW2_INSTALL_HINT"),
+                         ("anyflow2_missing_nodes", "anyflow2_mode_for", "_safe_get_output"))
+    exec(compile(ast.Module(body=body, type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
+    return ns
+
+
+def _methods(ns, *names):
+    tree = ast.parse(ENGINE_SRC)
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    assert {m.name for m in methods} == set(names)
+    stub = ast.ClassDef(name="Engine", bases=[], keywords=[], body=methods, decorator_list=[])
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[stub], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+    return ns["Engine"]
+
+
+class FakeModel:
+    def __init__(self, tag="m"):
+        self.tag = tag
+
+
+class Recorder:
+    """Stand-ins for the AnyFlow ComfyUI nodes + SigmaShift, recording every call in order."""
+
+    def __init__(self):
+        self.calls = []
+        rec = self
+
+        class Loader:
+            def load(self, model, lora, strength):
+                rec.calls.append(("load", model.tag, lora, strength))
+                return (FakeModel(model.tag + "+af"),)
+
+        class Sigmas:
+            def sigmas(self, steps, mode):
+                rec.calls.append(("sigmas", steps, mode))
+                return ([1.0, 0.75, 0.5, 0.25, 0.0],)
+
+        self.mappings = {"AnyFlow2LoraLoader": Loader, "AnyFlow2Sigmas": Sigmas}
+
+
+class AcceleratorModes(unittest.TestCase):
+    def test_constants_and_mode_detection(self):
+        ns = _engine_ns()
+        self.assertEqual(ns["ANYFLOW2_ACCEL_MODE"], "AnyFlow 2.0")
+        self.assertEqual(ns["ANYFLOW2_LORA"], LORA)
+        self.assertEqual(ns["anyflow2_mode_for"](LORA), "ref2va")
+        self.assertEqual(ns["anyflow2_mode_for"](T2VA), "t2va")
+        self.assertEqual(ns["anyflow2_mode_for"](T2VA.upper()), "t2va")
+        self.assertEqual(ns["anyflow2_mode_for"](None), "ref2va")
+        self.assertIn("git clone -b anyflow2-comfyui https://github.com/NVlabs/AnyFlow", ns["ANYFLOW2_INSTALL_HINT"])
+
+    def test_accel_modes_append_only(self):
+        tree = ast.parse(NODE_SRC)
+        assign = next(n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "ACCEL_MODES")
+        ns = {}
+        exec(compile(ast.Module(body=[assign], type_ignores=[]), "master_node.py", "exec"), ns)
+        modes = ns["ACCEL_MODES"]
+        self.assertEqual(modes[:8], ["Turbo LoRA", "HyperFlow Flash (GGUF)", "Pika → Flash hand-off", "Base + CFG (undistilled)",
+                                     "CFG → Pika hand-off", "HyperFlow 8-step", "HyperFlow 8-step · dual sampling", "pi-H3 (FL2VA adapter)"])
+        self.assertEqual(modes[6], "HyperFlow 8-step · dual sampling", "DUAL_SAMPLING_ACCEL_MODE = ACCEL_MODES[6] must not shift")
+        self.assertEqual(modes[-1], "AnyFlow 2.0")
+        self.assertEqual(len(modes), 9)
+        self.assertIn("DUAL_SAMPLING_ACCEL_MODE = ACCEL_MODES[6]", NODE_SRC)
+        self.assertEqual(_engine_ns()["ANYFLOW2_ACCEL_MODE"], modes[-1])
+
+    def test_engine_flags(self):
+        self.assertIn("self.anyflow2_mode = self.accel_mode == ANYFLOW2_ACCEL_MODE", ENGINE_SRC)
+        self.assertIn("or self.cfg_mode or self.cfg_handoff_mode or self.anyflow2_mode)", ENGINE_SRC)
+
+
+class ValidateInputs(unittest.TestCase):
+    @staticmethod
+    def validate():
+        tree = ast.parse(NODE_SRC)
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                   and any(isinstance(m, ast.FunctionDef) and m.name == "VALIDATE_INPUTS" for m in n.body))
+        fn = next(m for m in cls.body if isinstance(m, ast.FunctionDef) and m.name == "VALIDATE_INPUTS")
+        ns = {"_LOG": LOG, "ANYFLOW2_ACCEL_MODE": "AnyFlow 2.0", "PIH3_RECIPES": {}, "PIH3_RECIPE_ALIASES": {}, "PIH3_VERSIONS": ["1.0 DWD"],
+              "PIH3_VERSION_DEFAULT": "1.0 DWD", "pih3_steps_for": lambda v: (2, 4), "HANDOFF_ACCEL_MODE": "Pika → Flash hand-off",
+              "CFG_HANDOFF_ACCEL_MODE": "CFG → Pika hand-off", "FLASH_ACCEL_MODE": "HyperFlow Flash (GGUF)", "PIH3_ACCEL_MODE": "pi-H3 (FL2VA adapter)",
+              "PASS2_ENGINES": ["LoRA refine"], "PASS2_ENGINE_PIH3": "pi-H3 refine (DWD, no VAE decode)",
+              "HYPERFLOW_ACCEL_MODE": "HyperFlow 8-step", "SEMANTIC_BRIDGE_RETIRED": {},
+              "folder_paths": types.SimpleNamespace(get_filename_list=lambda kind: ["h3\\pika.safetensors", LORA]),
+              "classmethod": classmethod}
+        acc = ast.parse(NODE_SRC)
+        for n in _module_names(acc, ("ACCEL_MODES",), ("is_legacy_accel_mode", "normalize_accel_mode", "is_hyperflow_accel_mode")):
+            exec(compile(ast.Module(body=[n], type_ignores=[]), "master_node.py", "exec"), ns)
+        fn.decorator_list = []
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "master_node.py", "exec"), ns)
+        return lambda **kw: ns["VALIDATE_INPUTS"](None, **kw)
+
+    def test_accepts_anyflow2_with_a_lora(self):
+        v = self.validate()
+        self.assertIs(v(accel_mode="AnyFlow 2.0", turbo_lora=LORA), True)
+
+    def test_rejects_anyflow2_without_a_lora(self):
+        v = self.validate()
+        self.assertIn("AnyFlow 2.0 needs a turbo_lora", v(accel_mode="AnyFlow 2.0", turbo_lora="none"))
+        self.assertIsInstance(v(accel_mode="AnyFlow 2.0", turbo_lora=""), str)      # "" is caught by the generic loras check first
+
+    def test_other_modes_unaffected_and_unknown_mode_rejected(self):
+        v = self.validate()
+        self.assertIs(v(accel_mode="Turbo LoRA", turbo_lora="none"), True)
+        self.assertIsInstance(v(accel_mode="AnyFlow 3.0", turbo_lora=LORA), str)
+
+    def test_execute_requires_lora_and_nodes(self):
+        self.assertIn("if accel_mode == ANYFLOW2_ACCEL_MODE:", NODE_SRC)
+        self.assertIn("anyflow2_missing_nodes()", NODE_SRC)
+        self.assertIn("ANYFLOW2_INSTALL_HINT", NODE_SRC)
+
+
+class PrepareModel(unittest.TestCase):
+    def engine(self, rec, lora=LORA, steps="4", mappings=None):
+        ns = _engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS=rec.mappings if mappings is None else mappings)})
+        ns["MiniMaxH3SigmaShift"] = types.SimpleNamespace(execute=lambda model, shift_video, shift_audio: (
+            rec.calls.append(("shift", shift_video, shift_audio)) or (FakeModel(model.tag + "+shift"),)))
+        Engine = _methods(ns, "initialize_model", "_prepare_anyflow2_model", "_apply_sigma_shift")
+        e = Engine()
+        e.prepared_model = None
+        e.cfg_mode = e.cfg_handoff_mode = False
+        e.turbo_mode = e.anyflow2_mode = True
+        e.flash_mode = e.pih3_mode = False
+        e.turbo_lora, e.turbo_lora_strength, e.turbo_steps = lora, 1.0, steps
+        e.shift_video, e.shift_audio = 12.0, 3.0
+        e.sampler_name, e.scheduler_name = "euler", "simple"
+        e.raw_model = FakeModel("raw")
+        e._finish_model = lambda model, **kw: (rec.calls.append(("finish", model.tag, kw)) or FakeModel(model.tag + "+sparse"))
+        return e
+
+    def test_ref2va_prepare_order_shift_loader_sigmas_then_sparse_attention(self):
+        rec = Recorder()
+        e = self.engine(rec)
+        model, sigmas = e.initialize_model()
+        self.assertEqual(rec.calls, [
+            ("shift", 12.0, 3.0),
+            ("load", "raw+shift", LORA, 1.0),
+            ("sigmas", 4, "ref2va"),
+            ("finish", "raw+shift+af", {"tst": True}),
+        ])
+        self.assertEqual(model.tag, "raw+shift+af+sparse", "the model that gets Sol-Attn is the AnyFlow-patched one")
+        self.assertEqual(len(sigmas), 5)
+        self.assertEqual(e.accel_model.tag, "raw+shift+af")
+
+    def test_t2va_checkpoint_selects_t2va_sigmas(self):
+        rec = Recorder()
+        self.engine(rec, lora=T2VA).initialize_model()
+        self.assertIn(("sigmas", 4, "t2va"), rec.calls)
+
+    def test_audio_shift_is_3_even_if_the_engine_shift_differs(self):
+        rec = Recorder()
+        e = self.engine(rec)
+        e.shift_audio = 6.0                                   # an UltraFrame-version engine value must not leak into AnyFlow pass 1
+        e.initialize_model()
+        self.assertEqual(rec.calls[0], ("shift", 12.0, 3.0))
+
+    def test_missing_nodes_give_an_install_hint(self):
+        rec = Recorder()
+        e = self.engine(rec, mappings={"AnyFlow2Sigmas": rec.mappings["AnyFlow2Sigmas"]})
+        with self.assertRaises(RuntimeError) as cm:
+            e._prepare_anyflow2_model(FakeModel())
+        self.assertIn("AnyFlow2LoraLoader", str(cm.exception))
+        self.assertIn("git clone -b anyflow2-comfyui https://github.com/NVlabs/AnyFlow", str(cm.exception))
+
+    def test_no_lora_is_an_error(self):
+        rec = Recorder()
+        e = self.engine(rec, lora=None)
+        with self.assertRaises(ValueError):
+            e._prepare_anyflow2_model(FakeModel())
+
+    def test_dispatch_precedes_the_plain_turbo_branch(self):
+        self.assertLess(ENGINE_SRC.index("elif self.anyflow2_mode:\n            accelerated, sigmas_p1"),
+                        ENGINE_SRC.index("elif self.turbo_mode:\n            accelerated, sigmas_p1"))
+
+
+class UltraFrameRefineIsolation(unittest.TestCase):
+    """AnyFlow 2.0 pass 1 + UltraFrame refine: the refine model loads from pih3_base_file at audio shift 6.0 and never sees the AnyFlow head."""
+
+    UF = "UltraFrame DWD (Ref2VA)"
+
+    def test_refine_model_is_built_from_the_uf_base_not_the_anyflow_model(self):
+        rec = Recorder()
+        ns = _engine_ns()
+        pih3_ns = {"pih3_shift_audio_for": lambda v: 6.0 if v == self.UF else 3.0}
+        ns.update(pih3_ns)
+        ns.update({"_pih3_pack": lambda: types.SimpleNamespace(LakonLabAdapterLoader=object, get_dwd_pixels=lambda *a: None),
+                   "cache_pih3_model": lambda key, loader: (("patched", key), True), "load_pih3_model": lambda *a, **k: None,
+                   "_PIH3_BASE_CACHE": {}, "pih3_missing_pack_error": lambda: RuntimeError("no pack"),
+                   "pih3_adapter_file": lambda s, v: "adapter.safetensors"})
+        Engine = _methods(ns, "initialize_pih3_refine_model")
+        e = Engine()
+        e.pih3_refine_model = None
+        e.anyflow2_mode = True
+        e.initialize_model = lambda: None
+        e.pih3_base_file, e.pih3_refine_steps, e.pih3_version, e.pih3_refine_tail = "uf_base.safetensors", 4, self.UF, 1
+        e.shift_audio, e.pih3_adapter_key, e.pih3_adapter_opts = 3.0, "", None
+        shifts = []
+        e._apply_sigma_shift = lambda model, shift_audio=None: (shifts.append(shift_audio), model)[1]
+        e._finish_model = lambda model, pih3=False: ("finished", model, pih3)
+        out = e.initialize_pih3_refine_model()
+        self.assertEqual(shifts, [6.0], "UltraFrame refine runs at its trained audio shift, not AnyFlow's 3.0")
+        self.assertEqual(out[0], "finished")
+        self.assertTrue(out[2], "finished as a pi-H3 model")
+        self.assertFalse(any(c[0] == "load" for c in rec.calls), "AnyFlow2LoraLoader is never applied to the refine model")
+        self.assertNotIn("anyflow2", str(out[1]).lower())
+
+    def test_chain_stabilizer_follows_the_refine_for_anyflow_pass1(self):
+        # d94ba9e: (pih3_mode or pih3_refine) gates the UltraFrame stabilizer, so an AnyFlow pass 1 + UltraFrame refine gets it
+        self.assertIn("(self.pih3_mode or self.pih3_refine) and _stab.get(\"enabled\") is None and _stab_on", ENGINE_SRC)
+        self.assertIn("(self.pih3_mode or self.pih3_refine) and pih3_is_ultraframe", ENGINE_SRC)
+
+    def test_diversity_lora_is_ignored_outside_plain_turbo(self):
+        ns = _engine_ns({"TURBO_ACCEL_MODE": "Turbo LoRA", "clamp_diversity_steps": lambda s, n: s})
+        Engine = _methods(ns, "configure_diversity")
+        e = Engine()
+        e.accel_mode, e.turbo_lora, e.turbo_steps = "AnyFlow 2.0", LORA, "4"
+        e.configure_diversity("h3\\rediverse.safetensors", 1.0, 1)
+        self.assertIsNone(e.diversity_lora)
+
+
+if __name__ == "__main__":
+    unittest.main()

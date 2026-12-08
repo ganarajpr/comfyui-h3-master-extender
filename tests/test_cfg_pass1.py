@@ -43,7 +43,7 @@ class Modes(unittest.TestCase):
                     and any(getattr(t, "id", "") == "ACCEL_MODES" for t in n.targets))
         self.assertEqual(ast.literal_eval(node.value),
                          ["Turbo LoRA", "HyperFlow Flash (GGUF)", "Pika \u2192 Flash hand-off", CFG_MODE, HANDOFF_MODE,
-                          "HyperFlow 8-step", "HyperFlow 8-step \u00b7 dual sampling", "pi-H3 (FL2VA adapter)"])
+                          "HyperFlow 8-step", "HyperFlow 8-step \u00b7 dual sampling", "pi-H3 (FL2VA adapter)", "AnyFlow 2.0"])
         self.assertEqual(NS["CFG_ACCEL_MODE"], CFG_MODE)
         self.assertEqual(NS["CFG_HANDOFF_ACCEL_MODE"], HANDOFF_MODE)
 
@@ -159,7 +159,7 @@ class EngineWiring(unittest.TestCase):
 
     def test_pure_cfg_mode_has_no_turbo_lora_and_keeps_the_pass2_schedule(self):
         self.assertIn("if self.cfg_mode:\n            accelerated, sigmas_p1 = self._prepare_cfg_base(shifted_model)", ENGINE_TEXT)
-        self.assertIn("or self.cfg_mode or self.cfg_handoff_mode)", ENGINE_TEXT)
+        self.assertIn("or self.cfg_mode or self.cfg_handoff_mode or self.anyflow2_mode)", ENGINE_TEXT)
 
     def test_no_arrow_in_log_messages(self):
         for m in re.finditer(r'_LOG\.\w+\(\s*"([^"]*)"', ENGINE_TEXT + NODE_TEXT):

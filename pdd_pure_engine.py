@@ -163,6 +163,24 @@ HANDOFF_STEP_OPTIONS = [
 ]
 HANDOFF_STEP_DEFAULT = 3
 HANDOFF_STEP_DEFAULT_LABEL = HANDOFF_STEP_OPTIONS[2]
+ANYFLOW2_ACCEL_MODE = "AnyFlow 2.0"
+ANYFLOW2_LORA = "h3\\AnyFlow2-H3-Ref2VA-33B-4step.pt"
+ANYFLOW2_SHIFT_AUDIO = 3.0     # AnyFlow 2.0 always runs at shift_video 12 / shift_audio 3 (UltraFrame pass 2 keeps its own 6.0)
+ANYFLOW2_NODES = ("AnyFlow2LoraLoader", "AnyFlow2Sigmas")
+ANYFLOW2_INSTALL_HINT = ("AnyFlow 2.0 needs the AnyFlow ComfyUI nodes (AnyFlow2LoraLoader, AnyFlow2Sigmas) in custom_nodes: "
+                         "git clone -b anyflow2-comfyui https://github.com/NVlabs/AnyFlow, then restart ComfyUI.")
+
+
+def anyflow2_missing_nodes():
+    """Names of the AnyFlow 2.0 nodes that are not registered (empty = installed)."""
+    return [n for n in ANYFLOW2_NODES if n not in nodes.NODE_CLASS_MAPPINGS]
+
+
+def anyflow2_mode_for(turbo_lora):
+    """AnyFlow2Sigmas mode: 't2va' for a t2va checkpoint, otherwise 'ref2va'."""
+    return "t2va" if "t2va" in str(turbo_lora or "").lower() else "ref2va"
+
+
 CFG_ACCEL_MODE = "Base + CFG (undistilled)"
 CFG_HANDOFF_ACCEL_MODE = "CFG \u2192 Pika hand-off"
 CFG_STEPS_DEFAULT = 24
@@ -3005,8 +3023,9 @@ class MasterEngine:
         # Hand-off pass 1 is Pika (Turbo LoRA) up to the hand-off step, so everything keyed on turbo (sampler, pass-2 tail) applies.
         # The undistilled modes count as turbo for everything after pass 1: pass 2 keeps its turbo-keyed schedule
         # (pdd_nfe steps, round(steps x denoise) tail) and the user's sampler.
+        self.anyflow2_mode = self.accel_mode == ANYFLOW2_ACCEL_MODE
         self.turbo_mode = (self.accel_mode.lower().startswith("turbo") or self.handoff_mode
-                           or self.cfg_mode or self.cfg_handoff_mode)
+                           or self.cfg_mode or self.cfg_handoff_mode or self.anyflow2_mode)
         self.flash_mode = self.accel_mode == FLASH_ACCEL_MODE
         self.hyperflow_mode = self.accel_mode == HYPERFLOW_ACCEL_MODE
         self.flash_file = str(hyperflow_flash_file or FLASH_DEFAULT_FILE)
@@ -3122,6 +3141,8 @@ class MasterEngine:
         elif self.cfg_handoff_mode:
             accel_desc = (f"CFG {self.pass1_cfg:g} for {self.cfg_handoff_steps}/{self.cfg_steps} steps, then Turbo LoRA "
                           f"{self.turbo_lora or 'none'} ({self.turbo_steps} steps)")
+        elif self.anyflow2_mode:
+            accel_desc = f"AnyFlow 2.0: {self.turbo_lora or 'none'} ({self.turbo_steps} steps)"
         elif self.turbo_mode:
             accel_desc = f"Turbo LoRA: {self.turbo_lora or 'none'} ({self.turbo_steps} steps)"
         elif self.flash_mode:
@@ -3133,12 +3154,14 @@ class MasterEngine:
         _LOG.info(f"Initializing Master Engine: Shift ({self.shift_video}, {self.shift_audio}), {accel_desc}")
 
         # 1. Apply SigmaShift
-        shifted_model = self._apply_sigma_shift(self.raw_model)
+        shifted_model = self._apply_sigma_shift(self.raw_model, shift_audio=ANYFLOW2_SHIFT_AUDIO if self.anyflow2_mode else None)
         self.shifted_model = shifted_model
 
         # 2. Acceleration: a plain turbo / lightning LoRA, or HyperFlow (legacy 8-step, Flash)
         if self.cfg_mode:
             accelerated, sigmas_p1 = self._prepare_cfg_base(shifted_model)
+        elif self.anyflow2_mode:
+            accelerated, sigmas_p1 = self._prepare_anyflow2_model(shifted_model)
         elif self.turbo_mode:
             accelerated, sigmas_p1 = self._prepare_turbo_model(shifted_model)
         elif self.flash_mode:
@@ -4209,6 +4232,27 @@ class MasterEngine:
         if sigmas is None:
             raise RuntimeError("BasicScheduler returned no sigmas")
         return sigmas
+
+    def _prepare_anyflow2_model(self, model):
+        """AnyFlow 2.0 (NVlabs/AnyFlow, branch anyflow2-comfyui): AnyFlow2LoraLoader applies the trunk patches and installs the BasisHead
+        (transformer_options["anyflow2_head"] + the DIFFUSION_MODEL wrapper); AnyFlow2Sigmas builds the few-step schedule. `_finish_model`
+        (Sol-Attn / SLA, TST) is applied by the caller on top, exactly as for every other pass-1 model."""
+        missing = anyflow2_missing_nodes()
+        if missing:
+            raise RuntimeError(f"{ANYFLOW2_INSTALL_HINT} (missing: {', '.join(missing)})")
+        if self.turbo_lora is None:
+            raise ValueError("AnyFlow 2.0 needs a turbo_lora (the AnyFlow2 checkpoint), not none")
+        steps = int(self.turbo_steps)
+        mode = anyflow2_mode_for(self.turbo_lora)
+        res = nodes.NODE_CLASS_MAPPINGS["AnyFlow2LoraLoader"]().load(model, self.turbo_lora, self.turbo_lora_strength)
+        model = _safe_get_output(res, 0, "model")
+        res = nodes.NODE_CLASS_MAPPINGS["AnyFlow2Sigmas"]().sigmas(steps, mode)
+        sigmas = _safe_get_output(res, 0, "sigmas")
+        if sigmas is None:
+            raise RuntimeError("AnyFlow2Sigmas returned no sigmas")
+        _LOG.info("AnyFlow 2.0: %s @ %.2f, %d steps, mode %s, %s / %s", self.turbo_lora, self.turbo_lora_strength, steps, mode,
+                  self.sampler_name, self.scheduler_name)
+        return model, sigmas
 
     def _prepare_turbo_model(self, model):
         """Load the turbo LoRA (any step-distilled LoRA) and build the pass-1 schedule."""

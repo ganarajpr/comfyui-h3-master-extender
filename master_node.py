@@ -79,6 +79,10 @@ from .pdd_pure_engine import (
     pih3_missing_pack_error,
     pih3_pack_module,
     HYPERFLOW_ACCEL_MODE,
+    ANYFLOW2_ACCEL_MODE,
+    ANYFLOW2_LORA,
+    ANYFLOW2_INSTALL_HINT,
+    anyflow2_missing_nodes,
     with_dual_p1_settings,
     with_pass1_steps_p1_settings,
     HANDOFF_ACCEL_MODE,
@@ -369,10 +373,10 @@ PASS2_LORA_DEFAULT = "h3\\minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safet
 HYPERFLOW_DEFAULT_FILE = "custom_node_hyperflow_8step_v1.0_comfyui_pruned.safetensors"
 PIKA_LORA = "h3\\pika_h3_flex_ref2va_comfy_bf16.safetensors"
 
-# Options are restored by name, so new ones are only ever appended (pi-H3 last). The two HyperFlow 8-step options sit before it:
+# Options are restored by name, so new ones are only ever appended (AnyFlow 2.0 last). The two HyperFlow 8-step options sit before it:
 # the engine was retired as a choice on 2026-11-17 but stays for workflows saved before, which re-render as saved.
 ACCEL_MODES = ["Turbo LoRA", "HyperFlow Flash (GGUF)", "Pika \u2192 Flash hand-off", "Base + CFG (undistilled)", "CFG \u2192 Pika hand-off",
-               "HyperFlow 8-step", "HyperFlow 8-step \u00b7 dual sampling", "pi-H3 (FL2VA adapter)"]
+               "HyperFlow 8-step", "HyperFlow 8-step \u00b7 dual sampling", "pi-H3 (FL2VA adapter)", "AnyFlow 2.0"]   # "AnyFlow 2.0" == ANYFLOW2_ACCEL_MODE (literal: tests exec this line alone)
 DUAL_SAMPLING_ACCEL_MODE = ACCEL_MODES[6]
 
 
@@ -676,6 +680,8 @@ class MiniMaxH3MasterExtender:
             return "accel_mode: Pika \u2192 Flash hand-off needs a turbo_lora (the Pika LoRA), not none"
         if normalize_accel_mode(accel_mode) == CFG_HANDOFF_ACCEL_MODE and turbo_lora in ("", "none"):
             return "accel_mode: CFG \u2192 Pika hand-off needs a turbo_lora (the Pika LoRA), not none"
+        if accel_mode == ANYFLOW2_ACCEL_MODE and turbo_lora in ("", "none"):
+            return "accel_mode: AnyFlow 2.0 needs a turbo_lora (the AnyFlow2 checkpoint, e.g. h3\\AnyFlow2-H3-Ref2VA-33B-4step.pt), not none"
         if normalize_accel_mode(accel_mode) in (FLASH_ACCEL_MODE, HANDOFF_ACCEL_MODE):
             if hyperflow_flash_file and hyperflow_flash_file not in _flash_files():
                 return f"hyperflow_flash_file: '{hyperflow_flash_file}' not in {_flash_files()}"
@@ -796,6 +802,12 @@ class MiniMaxH3MasterExtender:
                 _LOG.warning("HyperFlow Flash: %s", flash_note)
             if dual_mode or kwargs.get("dual_sampling") or kwargs.get("pass1_steps"):
                 _LOG.warning("HyperFlow Flash: dual sampling and pass1_steps are HyperFlow 8-step features and are ignored")
+        if accel_mode == ANYFLOW2_ACCEL_MODE:
+            if turbo_lora in (None, "", "none"):
+                raise ValueError("AnyFlow 2.0 needs a turbo_lora (the AnyFlow2 checkpoint, e.g. %s); it is none" % ANYFLOW2_LORA)
+            missing = anyflow2_missing_nodes()
+            if missing:
+                raise RuntimeError(f"{ANYFLOW2_INSTALL_HINT} (missing: {', '.join(missing)})")
         pih3_base, pih3_steps = PIH3_BASE_DEFAULT, 2
         pih3_version = check_pih3_version(kwargs.get("pih3_version") or PIH3_VERSION_DEFAULT)
         # A wired pih3_adapter_json socket wins; otherwise the built-in recipe picked in the pih3_recipe dropdown.

@@ -5,7 +5,7 @@ import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 // The dropdown is exactly five presets, all primary: the four benchmarked UltraFrame configurations and Standard (Pika + DMAD).
-const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "standard"];
+const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_single", "standard"];
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), IDS, "exact dropdown order");
 assert(MASTER_PRESETS.every(p => p.group === "primary"), "all primary");
 const REMOVED = ["standard_sol", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost",
@@ -18,10 +18,12 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     uf_allrounder_2p2: "UltraFrame · All-Rounder (2+2) · ~74 s",
     uf_fast_3p1: "UltraFrame · Fast (3+1) · ~62 s",
     pika_uf_refine: "Pika + UltraFrame Refine (6+1) · ~68 s",
+    anyflow2_uf_refine: "AnyFlow 2.0 + UltraFrame Refine (4+1)",
+    anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
 for (const p of MASTER_PRESETS) {
-    assert(/~\d+ s$/.test(p.label), `${p.id}: label ends with a ~N s estimate`);
+    if (!p.id.startsWith("anyflow2_")) assert(/~\d+ s$/.test(p.label), `${p.id}: label ends with a ~N s estimate`);   // AnyFlow 2.0 timings not measured yet
     assert(p.hint && !p.hint.includes("\n"), `${p.id}: one-line hint`);
 }
 
@@ -90,8 +92,8 @@ const UF_V2 = "UltraFrame · v3 clean chain + polish (recommended)";
 const UF_V2_REAL = "UltraFrame · v3 clean chain + RealismSlider (photoreal)";
 const byId = (id) => MASTER_PRESETS.find(p => p.id === id);
 const ufsAll = MASTER_PRESETS.filter(p => p.values.pih3_version === UF);
-assert.deepEqual(ufsAll.map(p => p.id), [...IDS.slice(0, 4), "pika_uf_refine"]);
-const ufs = ufsAll.filter(p => p.id !== "pika_uf_refine");          // the pure UltraFrame presets: pi-H3 pass 1 + pi-H3 refine
+assert.deepEqual(ufsAll.map(p => p.id), [...IDS.slice(0, 4), "pika_uf_refine", "anyflow2_uf_refine"]);
+const ufs = ufsAll.filter(p => !["pika_uf_refine", "anyflow2_uf_refine"].includes(p.id));          // the pure UltraFrame presets: pi-H3 pass 1 + pi-H3 refine
 assert.deepEqual(ufs.map(p => p.id), IDS.slice(0, 4));
 for (const p of ufs) {
     const v = p.values;
@@ -136,6 +138,52 @@ assert(/^Pika H3 flex ref2va LoRA \(6 steps/.test(hybrid.hint) && !hybrid.hint.i
         }
     }
     assert.deepEqual(presetValuesToApply(byId("uf_fast_3p1"), hybrid), hybrid.values, "UltraFrame -> hybrid sets its own values (no resets)");
+}
+
+// AnyFlow 2.0 + UltraFrame Refine: AnyFlow 2.0 (4 steps) pass 1 mirrors pika_uf_refine with the engine swapped
+const ANYFLOW2 = "h3\\AnyFlow2-H3-Ref2VA-33B-4step.pt";
+const af = byId("anyflow2_uf_refine");
+assert.deepEqual(af.values, {
+    ...hybrid.values, accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, pdd_nfe: "4",
+}, "anyflow2_uf_refine = pika_uf_refine with AnyFlow 2.0 / 4 steps");
+assert.equal(af.values.pass1_resolution, "608x352 (16:9)");
+assert.equal(af.values.pass2_resolution, "1280x720");
+assert.equal(af.values.pih3_refine_tail, 1);
+assert(!("pih3_steps" in af.values) && !("shift_audio" in af.values));
+for (const u of [...ufs, hybrid]) {
+    for (const [from, to] of [[af, u], [u, af]]) {
+        const node = { ...from.values, ...presetValuesToApply(from, to) };
+        assert.equal(matchPreset((n) => node[n])?.id, to.id, `${from.id} -> ${to.id}`);
+    }
+}
+assert.deepEqual(presetValuesToApply(af, byId("standard")), { ...UF_EXIT_RESETS, ...byId("standard").values });
+
+// AnyFlow 2.0 single pass: 720p, no pass 2, Sol-Attn, decoded through the video VAE
+const single = byId("anyflow2_single");
+assert.deepEqual(single.values, {
+    ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: "stock (adapter as shipped)",
+    accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, turbo_lora_strength: 1, pdd_nfe: "4", turbo_sampler: "euler", turbo_scheduler: "simple",
+    pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine",
+    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
+}, "single values");
+assert(single.values.pass2_resolution === inputs.pass2_resolution.options.find(o => o.startsWith("off")), "the node's exact off option");
+// every other preset sets pass2_resolution, so leaving single-pass never leaves pass 2 off
+for (const p of MASTER_PRESETS) if (p.id !== "anyflow2_single") assert(p.values.pass2_resolution && !p.values.pass2_resolution.startsWith("off"), `${p.id}: pass2_resolution on`);
+for (const p of MASTER_PRESETS) {
+    if (p.id === single.id) continue;
+    // single -> other and other -> single land exactly on the target (incl. UltraFrame -> single resets the UltraFrame-only widgets)
+    for (const [from, to] of [[single, p], [p, single]]) {
+        const node = { ...from.values, ...presetValuesToApply(from, to) };
+        assert.equal(matchPreset((n) => node[n])?.id, to.id, `${from.id} -> ${to.id}`);
+    }
+}
+{
+    const out = presetValuesToApply(byId("uf_fast_3p1"), single);
+    assert.deepEqual(out, { ...UF_EXIT_RESETS, ...single.values }, "UltraFrame -> single applies the UltraFrame exit resets");
+    assert.equal(out.pass2_engine, "LoRA refine");
+    // single -> Standard (both non-UltraFrame): the sol-attn tuning widgets are put back too
+    const std = presetValuesToApply(single, byId("standard"));
+    assert.equal(std.sparse_tau, 1.3); assert.equal(std.sparse_dense_blocks, "auto"); assert.equal(std.sparse_start_percent, -1); assert.equal(std.sparse_sink, "auto");
 }
 
 // Standard keeps its exact values
