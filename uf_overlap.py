@@ -201,14 +201,53 @@ def _trim_after_last_cut(frames, cut_mad=INTRA_CUT_MAD):
     return frames
 
 
+def _overlap_sensor_grade(pixels, prev_tail, overlap, info):
+    """Calibrate the generator's own boost from the conditioned overlap (pixels[4:overlap-guard] vs the same instants of the previous tail)
+    and cancel it across the WHOLE clip with the smooth YCbCr grade. Used on scene cuts and chain-memory joins, where the body is a different
+    shot from the tail and only the overlap is comparable. Always marks the join as a visual cut (`lut_skipped`)."""
+    info["lut_skipped"] = True
+    why = info.get("reason")
+
+    def fail(msg):
+        info["reason"] = f"{why}; {msg}" if why else msg
+        return info
+
+    guard = OVL_TAIL_GUARD if overlap - SKIP_FRAMES >= 6 else 0
+    stop = overlap - guard
+    if int(prev_tail.shape[0]) < overlap:
+        return fail("overlap sensor: tail shorter than the overlap")
+    src_ovl = pixels[SKIP_FRAMES:stop]
+    ref_ovl = prev_tail[-overlap + SKIP_FRAMES:(-guard if guard else None)]
+    if int(src_ovl.shape[0]) < 4 or tuple(src_ovl.shape) != tuple(ref_ovl.shape):
+        return fail("overlap sensor: overlap too short")
+    ovl_mad = float((src_ovl[:, ::8, ::8].float() - ref_ovl[:, ::8, ::8].float()).abs().mean().item())
+    info["ovl_mad"] = ovl_mad
+    if ovl_mad > OVL_MATCH_MAX_MAD:
+        return fail(f"overlap sensor: overlap does not match the tail (mad={ovl_mad:.3f})")
+    src_stats, ref_stats = compute_body_grade_stats(src_ovl), compute_body_grade_stats(ref_ovl)
+    if src_stats is None or ref_stats is None:
+        return fail("overlap sensor: no stats")
+    ref_lv = lap_variance(ref_ovl)
+    params = _apply_ycbcr_grade_inplace(pixels, src_stats, ref_stats, src_ovl, overlap=0, chroma_str=1.0, luma_str=0.85, ramp_frames=0)
+    info.update(applied=True, hf_a=0.0, mode="overlap_sensor_ycbcr", ref_lap_v=ref_lv,
+                post_lap_v=lap_variance(pixels[SKIP_FRAMES:stop]), **params)
+    return info
+
+
 def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, hf_radius=DEFAULT_HF_RADIUS,
-                                 hf_max=DEFAULT_HF_MAX):
+                                 hf_max=DEFAULT_HF_MAX, force_overlap_sensor=False):
     """Match `pixels` ((T, H, W, 3) in [0, 1], edited IN PLACE, all frames) to the previous clip's registered tail. The fit window
     is the first clean generated frames pixels[overlap + 2 : overlap + 18] vs prev_tail[-16:] (pixels[4:overlap] vs
     prev_tail[-(overlap - 4):] only for clips shorter than overlap + 8); the result is applied to ALL frames. Returns an info dict; `applied` is False (pixels
-    untouched) when the inputs do not allow a fit (overlap < 8, short tail, mismatched size, non-finite data)."""
+    untouched) when the inputs do not allow a fit (overlap < 8, short tail, mismatched size, non-finite data).
+
+    hf_max > 0: the legacy CDF LUT + HF attenuation path (a cut is simply skipped). hf_max <= 0 (default): a smooth YCbCr grade with
+    unity-gain cancellation on a continuous join (mode "smooth_ycbcr"); on a scene cut, an intra-window cut, a big lighting jump or with
+    `force_overlap_sensor` (chain-memory joins) the grade is calibrated from the conditioned OVERLAP instead (mode "overlap_sensor_ycbcr",
+    still reported as `lut_skipped` so the caller treats the join as a cut). `cut_reason` names why the body fit was not used."""
     info = {"applied": False, "hf_a": 0.0, "reason": None}
     overlap = int(overlap)
+    smooth = float(hf_max) <= 0.0
     if pixels is None or prev_tail is None or pixels.ndim != 4 or prev_tail.ndim != 4:
         info["reason"] = "no pixels / tail"
         return info
@@ -222,6 +261,9 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
     if tuple(prev_tail.shape[1:3]) != tuple(pixels.shape[1:3]):
         info["reason"] = "size mismatch"
         return info
+    if smooth and force_overlap_sensor:
+        info["cut_reason"] = "forced overlap sensor"
+        return _overlap_sensor_grade(pixels, prev_tail, overlap, info)
     if T >= overlap + CLEAN_MIN_BODY:
         # Fit on the first CLEAN generated frames: the conditioned overlap (frames 0..overlap-1) comes out brighter and sharper than
         # the generated body, so fitting on it would darken / flatten everything after it, clip after clip.
@@ -244,39 +286,56 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
     if not (torch.isfinite(src).all() and torch.isfinite(ref).all()):
         info["reason"] = "non-finite"
         return info
+
+    def cut(reason):
+        """A cut: the legacy path skips the clip; the smooth path calibrates from the overlap instead."""
+        info["reason"] = reason
+        info["cut_reason"] = reason
+        info["lut_skipped"] = True
+        return _overlap_sensor_grade(pixels, prev_tail, overlap, info) if smooth else info
+
     if info.get("window") == "body":
         # Scene-cut guards: a hard cut to another shot at the join, a cut INSIDE the fit window, a late cut in the reference tail, or a
         # big lighting jump is not drift. Matching it would drag the new shot's histogram onto the old one (or poison the LUT with two
-        # shots), so the clip keeps its native grade.
+        # shots), so the body is never fitted across it.
         last = prev_tail[-1, ::8, ::8].float()
         seam_mad = max(float((last - pixels[overlap, ::8, ::8].float()).abs().mean().item()),
                        float((last - src[0, ::8, ::8].float()).abs().mean().item()))
         info["seam_mad"] = seam_mad
         if seam_mad > CUT_SEAM_MAD:
-            info["reason"] = f"scene cut (mad={seam_mad:.3f})"
-            info["lut_skipped"] = True
-            return info
+            return cut(f"scene cut (mad={seam_mad:.3f})")
         ref = _trim_after_last_cut(ref)
         src = _trim_before_first_cut(src)
         if int(src.shape[0]) < 3 or int(ref.shape[0]) < 3:
-            info["reason"] = "scene cut (intra-window cut)"
-            info["lut_skipped"] = True
-            return info
+            return cut("scene cut (intra-window cut)")
         luma_diff = abs(float(_luma(src).mean().item()) - float(_luma(ref).mean().item()))
         info["luma_diff"] = luma_diff
         if luma_diff > CUT_LUMA_DIFF:
-            info["reason"] = f"scene cut (mad={seam_mad:.3f}, dluma={luma_diff:.3f})"
-            info["lut_skipped"] = True
-            return info
-    if float(hf_max) <= 0.0:
-        # Default (v3 clean chain): a SMOOTH YCbCr grade, no blur. Three independent non-linear 256-bin RGB curves (fit_cdf_lut) can warp
-        # skin tones into patchy blotches when the reference is a very different face; a gamma + contrast + chroma affine cannot.
+            return cut(f"scene cut (mad={seam_mad:.3f}, dluma={luma_diff:.3f})")
+    if smooth:
+        # Default (v3 clean chain): a SMOOTH YCbCr grade, no blur, FULL unity-gain cancellation (the generator re-injects its boost every
+        # hop, so anything left over compounds along the chain). Three independent non-linear 256-bin RGB curves (fit_cdf_lut) can warp
+        # skin tones into patchy blotches; a gamma + contrast + chroma affine cannot.
         src_stats, ref_stats = compute_body_grade_stats(src), compute_body_grade_stats(ref)
         if src_stats is None or ref_stats is None:
             info["reason"] = "no stats"
             return info
-        params = _apply_ycbcr_grade_inplace(pixels, src_stats, ref_stats, src, overlap=0, chroma_str=0.85, luma_str=0.85, ramp_frames=0)
-        info.update(applied=True, hf_a=0.0, mode="smooth_ycbcr", **params)
+        if int(prev_tail.shape[0]) >= overlap and overlap - SKIP_FRAMES >= 6:
+            # diagnostics only (read before the pixels change): does the conditioned overlap show the same grade offset as the body?
+            guard = OVL_TAIL_GUARD
+            o_src = pixels[SKIP_FRAMES:overlap - guard]
+            o_ref = prev_tail[-overlap + SKIP_FRAMES:-guard]
+            if int(o_src.shape[0]) >= 4 and tuple(o_src.shape) == tuple(o_ref.shape):
+                o_stats = compute_body_grade_stats(o_src)
+                info["ovl_mad"] = float((o_src[:, ::8, ::8].float() - o_ref[:, ::8, ::8].float()).abs().mean().item())
+                if o_stats is not None:
+                    info["ovl_ym"], info["ovl_ys"] = o_stats["ym"], o_stats["ys"]
+        info["body_ym"], info["body_ys"] = src_stats["ym"], src_stats["ys"]
+        ref_lv = lap_variance(ref)
+        params = _apply_ycbcr_grade_inplace(pixels, src_stats, ref_stats, src, overlap=0, chroma_str=1.0, luma_str=1.0, ramp_frames=0)
+        info.update(applied=True, hf_a=0.0, mode="smooth_ycbcr", lut_skipped=False, ref_lap_v=ref_lv, **params)
+        if info.get("window") == "body":
+            info["post_lap_v"] = lap_variance(pixels[overlap + CLEAN_GUARD:min(T, overlap + CLEAN_FIT_FRAMES + CLEAN_GUARD)])
         return info
     sh, rh = _histograms(src), _histograms(ref)
     luts = np.stack([fit_cdf_lut(sh[c], rh[c]) for c in range(3)])
@@ -293,6 +352,19 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
     apply_hf_attenuation_inplace(pixels, a, hf_radius)
     info.update(applied=True, hf_a=a)
     return info
+
+
+def soften_feedback_ref(img, radius=0.6, alpha=0.25):
+    """A softened COPY of a continuity picture ((T, H, W, 3) or (H, W, 3), float in [0, 1]) for use as a feedback reference:
+    (1 - alpha) * x + alpha * gaussian_blur(x, radius). DWD-sharpened frames fed back as reference pictures amplify high-frequency carving
+    clip after clip; a gentle softening breaks the loop. The input is never modified; shape, dtype and device are preserved."""
+    if img is None or float(alpha) <= 0.0:
+        return img
+    x = img.unsqueeze(0) if img.ndim == 3 else img
+    xf = x.float()
+    out = ((1.0 - float(alpha)) * xf + float(alpha) * gaussian_blur_frames(xf.to(_device()), radius).to(xf.device)).clamp_(0.0, 1.0)
+    out = out.to(dtype=img.dtype, device=img.device)
+    return out.squeeze(0) if img.ndim == 3 else out
 
 
 BODY_GRADE_MAX_LUMA_DIFF = 0.15   # |mean luma(clip) - mean luma(previous clip)| at or above this = a real lighting / location change: left alone
@@ -337,10 +409,17 @@ def _clampf(x, lo, hi):
     return max(lo, min(hi, float(x)))
 
 
-GRADE_CHROMA_GAIN_LO, GRADE_CHROMA_GAIN_HI = 0.82, 1.12    # chroma gain: pulls oversaturated drift down 18 %, never blasts a close-up by more than 12 %
-GRADE_CHROMA_SHIFT_MAX = 0.04                              # chroma offset (Cb / Cr units): corrects white-balance drift, never pushes skin brown
-GRADE_GAMMA_LO, GRADE_GAMMA_HI = 0.90, 1.12
-GRADE_CONTRAST_LO, GRADE_CONTRAST_HI = 0.88, 1.12
+# Wide enough that ONE hop of the generator's own boost (CleanB49 / PRISM + DWD_Ultraframe inject about +14 % contrast, +25-30 % Cb std,
+# +14 % Cr std and a warm shift on every clip) is cancelled completely instead of saturating a clamp and leaking the remainder into the chain.
+GRADE_CHROMA_GAIN_LO, GRADE_CHROMA_GAIN_HI = 0.65, 1.35
+GRADE_CHROMA_SHIFT_MAX = 0.08                              # chroma offset (Cb / Cr units)
+GRADE_GAMMA_LO, GRADE_GAMMA_HI = 0.78, 1.28
+GRADE_CONTRAST_LO, GRADE_CONTRAST_HI = 0.75, 1.28
+
+# Overlap sensor: the first `overlap` frames of a clip are CONDITIONED on the previous clip's tail, so they show the generator's boost on
+# content that must equal the tail: a calibration of the clip's own gain that holds across scene cuts (the body there is a different shot).
+OVL_MATCH_MAX_MAD = 0.18   # stride-8 MAD between the clip's overlap and the previous tail above this = the conditioning did not hold: no calibration
+OVL_TAIL_GUARD = 2         # skip the last overlap frames before the cut: the transition bleeds into them
 
 
 def _apply_ycbcr_grade_inplace(pixels, src, ref, probe, overlap=0, chroma_str=0.80, luma_str=0.45, ramp_frames=0, chunk=8):

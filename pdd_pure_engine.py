@@ -3053,7 +3053,6 @@ class MasterEngine:
         self._uf_prev_tail = None          # previous clip's registered (stabilized) DWD tail
         self._uf_floor_lap_v = None        # 0.92 x clip 1's tail lapV: the sharpness floor of the whole chain
         self._uf_overlap = 22
-        self._uf_prev_body_grade = None    # luma / chroma stats of the PREVIOUS stabilized clip's body (pairwise: never clip 1's)
         self._uf_ctx_tail = None           # chain-memory context truncation: the DWD frames that actually conditioned this clip
         self._uf_ctx_truncated = False     # ... and that its physical join to the previous clip is therefore a visual cut
         self._last_dwd_frames = None
@@ -3577,10 +3576,6 @@ class MasterEngine:
         if ok and (getattr(self, "chain_overlap_stab", None) or {}).get("lut_hf", True) and getattr(self, "chain_overlap_stab", None) is not None:
             # the next clip's stabilizer reference: what was just registered (the stabilized pixels)
             self._uf_prev_tail = pixels[-max(int(self._uf_overlap), 8) - 2:].detach().float().cpu().clone()
-            # ... and the body grade of THIS clip: the next clip is matched to its immediate predecessor only (no clip-1 anchor)
-            ovl = int(self._uf_overlap)
-            body = pixels[ovl:] if clip_index > 0 and pixels.shape[0] > ovl + 4 else pixels
-            self._uf_prev_body_grade = uf_overlap.compute_body_grade_stats(body)
         # audio-post shrinks these same frames (a reference, not a copy); consumed and cleared by _sample_pih3_audio_post
         self._last_dwd_frames = pixels if ok and getattr(self, "pih3_audio_post", None) else None
         return ok
@@ -3619,12 +3614,22 @@ class MasterEngine:
                 _LOG.info("Clip %d: overlap stabilizer skipped (no reference tail)", clip_index + 1)
             else:
                 info = uf_overlap.stabilize_dwd_overlap_frames(pixels, ref_tail, overlap, self._uf_floor_lap_v,
-                                                               cfg["hf_radius"], cfg["hf_max"])
+                                                               cfg["hf_radius"], cfg["hf_max"], force_overlap_sensor=ctx_truncated)
                 lut_skipped = bool(info.get("lut_skipped"))
                 applied = bool(info.get("applied"))
-                if applied and float(cfg.get("hf_max", 0.0)) <= 0.0:
-                    _LOG.info("Clip %d: overlap stabilizer: smooth YCbCr seam match (no HF blur, gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f)",
-                              clip_index + 1, info.get("gamma", 1.0), info.get("c_gain", 1.0), info.get("cb_gain", 1.0), info.get("cr_gain", 1.0))
+                mode = info.get("mode")
+                g = lambda k: info.get(k, 1.0)
+                nan = float("nan")
+                if applied and mode == "overlap_sensor_ycbcr":
+                    # A cut or a chain-memory join: the generator's own gain is calibrated from the conditioned overlap and cancelled.
+                    _LOG.info("Clip %d: overlap stabilizer: cut overlap-sensor calibration (ovl_mad=%.3f, gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f, lapV %.1f->%.1f)",
+                              clip_index + 1, info.get("ovl_mad", nan), g("gamma"), g("c_gain"), g("cb_gain"), g("cr_gain"),
+                              info.get("ref_lap_v", nan), info.get("post_lap_v", nan))
+                elif applied and mode == "smooth_ycbcr":
+                    _LOG.info("Clip %d: overlap stabilizer: smooth YCbCr seam match (gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f, ovl_mad=%.3f, "
+                              "ovl/body Y=%.2f/%.2f std=%.2f/%.2f, lapV %.1f/%.1f)", clip_index + 1, g("gamma"), g("c_gain"), g("cb_gain"), g("cr_gain"),
+                              info.get("ovl_mad", nan), info.get("ovl_ym", nan), info.get("body_ym", nan), info.get("ovl_ys", nan),
+                              info.get("body_ys", nan), info.get("ref_lap_v", nan), info.get("post_lap_v", nan))
                 elif applied:
                     _LOG.info("Clip %d: overlap stabilizer: LUT + HF attenuation %.3f (lapV src %.1f ref %.1f target %.1f)", clip_index + 1,
                               info["hf_a"], info["src_lap_v"], info["ref_lap_v"], info["target_lap_v"])
@@ -3632,32 +3637,13 @@ class MasterEngine:
                     _LOG.info("Clip %d: overlap stabilizer skipped (%s)", clip_index + 1, info["reason"])
         except Exception as exc:     # a stabilizer failure must never cost the clip
             _LOG.warning("Clip %d: overlap stabilizer failed (%s); the clip's pixels are used as they are", clip_index + 1, exc)
-        prev_grade = getattr(self, "_uf_prev_body_grade", None)
-        if lut_skipped:
-            # A cut: no seam LUT, no boundary offset, no legacy correction. When the lighting is the same (a new camera angle in the same
-            # room) the body's chroma / contrast is still pulled toward the previous clip's, so a warm drift cannot ratchet across cuts.
-            if prev_grade is not None:
-                ginfo = uf_overlap.match_body_grade_inplace(pixels, prev_grade, overlap=overlap, chroma_str=0.65, luma_str=0.35, ramp_frames=0)
-                if ginfo["applied"]:
-                    _LOG.info("Clip %d: overlap stabilizer: same-lighting cut chroma/contrast match (gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f)",
-                              clip_index + 1, ginfo["gamma"], ginfo["c_gain"], ginfo["cb_gain"], ginfo["cr_gain"])
-                else:
-                    _LOG.info("Clip %d: overlap stabilizer: cut grade match skipped (%s)", clip_index + 1, ginfo["reason"])
-            return cut
-        if applied:
-            # Continuous join: the seam LUT only fit the first frames, so keep the rest of the body from drifting warmer / harder into the
-            # next clip. The ramp starts at 0 at frame `overlap`, leaving the LUT-matched join exactly as it is.
-            if prev_grade is not None:
-                ginfo = uf_overlap.match_body_grade_inplace(pixels, prev_grade, overlap=overlap, chroma_str=0.45, luma_str=0.25, ramp_frames=24)
-                if ginfo["applied"]:
-                    _LOG.info("Clip %d: overlap stabilizer: body chroma/contrast stabilization (ramped 24f, gamma=%.3f, cb_g=%.2f, cr_g=%.2f)",
-                              clip_index + 1, ginfo["gamma"], ginfo["cb_gain"], ginfo["cr_gain"])
+            applied = False
+        if lut_skipped or ctx_truncated:
             if ctx_truncated:
                 _LOG.info("Clip %d: chain memory context join is a visual cut: no boundary crossfade, no legacy seam correction", clip_index + 1)
-                return cut
+            return cut          # a cut (or a chain-memory join): no boundary offset and no legacy seam correction across it
+        if applied:
             return {"xfade_frames": int(cfg["xfade_frames"]), "skip_seam_correct": True}
-        if ctx_truncated:
-            _LOG.info("Clip %d: chain memory context join is a visual cut: no boundary crossfade, no legacy seam correction", clip_index + 1)
         return cut
 
     def _pih3_clean_context(self, previous_draft, clip_index, context_frames=None):
@@ -5109,6 +5095,14 @@ class MasterEngine:
         # Chain memory: the previous clip's last frame that shows the people, one free picture slot, labelled in the prompt.
         # Every later encode below uses this prompt (the CFG negative keeps its own text).
         continuity_keys = set()      # ref_images slots injected by continuity (memory picture, last-frame guide): never codec-pruned
+        # DWD-sharpened frames fed back as reference pictures amplify high-frequency carving clip after clip (chain_memory + identity continuity):
+        # under the UltraFrame stabilizer the continuity COPIES (never the caller's tensors or user pictures) are softened a little.
+        if (self.pih3_mode and pih3_is_ultraframe(self.pih3_version) and getattr(self, "chain_overlap_stab", None) is not None
+                and self.chain_overlap_stab.get("lut_hf", True)):
+            if memory_frame is not None:
+                memory_frame = uf_overlap.soften_feedback_ref(memory_frame, radius=0.6, alpha=0.25)
+            if last_frame_guide is not None:
+                last_frame_guide = uf_overlap.soften_feedback_ref(last_frame_guide, radius=0.6, alpha=0.25)
         if memory_frame is not None:
             if len(ref_images) >= 9:
                 _LOG.warning("Clip %d: chain memory skipped, all nine picture slots are in use", clip_index + 1)
