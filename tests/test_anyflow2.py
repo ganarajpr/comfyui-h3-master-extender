@@ -200,6 +200,76 @@ class PrepareModel(unittest.TestCase):
                         ENGINE_SRC.index("elif self.turbo_mode:\n            accelerated, sigmas_p1"))
 
 
+class Pass2Sigmas(unittest.TestCase):
+    """AnyFlow 2.0 pass 2 (LoRA refine, no pass-2 LoRA) slices the tail of AnyFlow's own pass-1 grid."""
+
+    GRID = [1.0, 0.9667, 0.9057, 0.7059, 0.0]
+
+    def engine(self, lora=None, refine=False):
+        ns = _engine_ns({"pih3_missing_pack_error": lambda: RuntimeError("no pack"),
+                         "dual_pass2_sigmas": lambda *a: None, "dual_split_index": lambda *a: 0,
+                         "hyperflow_tail_sigmas": lambda *a: "hyperflow", "pih3_tail_sigmas": lambda s, n: [0.5, 0.0],
+                         "pih3_sigmas": lambda *a: "grid"})
+        ns["nodes"] = types.SimpleNamespace(NODE_CLASS_MAPPINGS={"pi-Flow Scheduler": object})
+        Engine = _methods(ns, "_pass2_sigmas", "_pass2_lora_active")
+        e = Engine()
+        e.anyflow2_mode, e.turbo_mode, e.dual_active = True, True, False
+        e.flash_mode = e.hyperflow_mode = e.pih3_mode = False
+        e.pih3_refine, e.pih3_refine_steps, e.pih3_refine_tail, e.pih3_version = refine, 4, 1, "UltraFrame DWD (Ref2VA)"
+        e.turbo_steps, e.pass1_sigmas = "4", list(self.GRID)
+        e.pass2_lora, e.pass2_steps, e.pass2_lora_mode = lora, 4, "replace"
+        e.delegated = []
+        e._pass2_basic_sigmas = lambda model, tail, denoise: e.delegated.append((tail, denoise)) or "basic"
+        return e
+
+    def test_quarter_denoise_is_the_last_step(self):
+        e = self.engine()
+        self.assertEqual(e._pass2_sigmas(None, 0.25), [0.7059, 0.0])
+        self.assertEqual(e.delegated, [])
+
+    def test_half_denoise_is_the_last_two_steps(self):
+        self.assertEqual(self.engine()._pass2_sigmas(None, 0.50), [0.9057, 0.7059, 0.0])
+
+    def test_clamped_to_the_grid(self):
+        e = self.engine()
+        self.assertEqual(e._pass2_sigmas(None, 5.0), self.GRID)
+        self.assertEqual(e._pass2_sigmas(None, 0.01), [0.7059, 0.0])
+
+    def test_pass2_lora_still_delegates_to_basic_sigmas(self):
+        e = self.engine(lora="h3\\dmad.safetensors")
+        self.assertEqual(e._pass2_sigmas(None, 0.25), "basic")
+        self.assertEqual(e.delegated, [(1, 0.25)])
+
+    def test_ultraframe_refine_still_uses_its_own_grid(self):
+        e = self.engine(refine=True)
+        self.assertEqual(e._pass2_sigmas(None, 0.25), [0.5, 0.0])      # the stubbed pi-H3 tail, not the AnyFlow slice
+        self.assertEqual(e.delegated, [])
+
+    def test_pass2_model_is_the_prepared_anyflow_model_without_a_second_load(self):
+        ns = _engine_ns()
+        Engine = _methods(ns, "initialize_pass2_model", "_pass2_lora_active")
+        e = Engine()
+        prepared = FakeModel("prepared+af+sparse")
+        e.pih3_refine, e.pass2_lora, e.pass2_sla_model = False, None, None
+        e.initialize_model = lambda: (prepared, [1.0, 0.0])
+        e._pass2_sla_override = lambda: None
+        e._tst_active = lambda: False
+        e._finish_model = lambda *a, **k: self.fail("no second finish / load for AnyFlow pass 2")
+        self.assertIs(e.initialize_pass2_model(), prepared)
+
+    def test_pass2_with_tst_refinishes_the_accel_model_which_keeps_the_head(self):
+        ns = _engine_ns()
+        Engine = _methods(ns, "initialize_pass2_model", "_pass2_lora_active")
+        e = Engine()
+        e.pih3_refine, e.pass2_lora, e.pass2_sla_model = False, None, None
+        e.accel_model = FakeModel("raw+shift+af")
+        e.initialize_model = lambda: (FakeModel("p1"), [1.0, 0.0])
+        e._pass2_sla_override = lambda: None
+        e._tst_active = lambda: True
+        e._finish_model = lambda model, sparsity=None: FakeModel(model.tag + "+sparse")
+        self.assertEqual(e.initialize_pass2_model().tag, "raw+shift+af+sparse")
+
+
 class UltraFrameRefineIsolation(unittest.TestCase):
     """AnyFlow 2.0 pass 1 + UltraFrame refine: the refine model loads from pih3_base_file at audio shift 6.0 and never sees the AnyFlow head."""
 

@@ -4434,6 +4434,14 @@ class MasterEngine:
                       dual_split_index(self.pass1_sigmas, self.dual_split_step), len(tail) - 1,
                       [round(float(x), 4) for x in tail])
             return tail
+        if getattr(self, "anyflow2_mode", False) and not self._pass2_lora_active():
+            # AnyFlow 2.0 refines on its own trained grid (same model, head and Sol-Attn as pass 1; no second load)
+            steps = int(self.turbo_steps)
+            n = max(1, min(len(self.pass1_sigmas) - 1, int(round(steps * float(pass2_denoise)))))
+            tail = self.pass1_sigmas[-(n + 1):]
+            _LOG.info("AnyFlow 2.0: pass 2 uses the last %d step(s) of AnyFlow's own grid: %s",
+                      n, [round(float(x), 4) for x in tail])
+            return tail
         if self.flash_mode and not self._pass2_lora_active():
             _LOG.warning("HyperFlow Flash without a pass-2 LoRA: pass 2 runs the tail of the Flash grid on the plain "
                          "base model, which has no few-step distillation. Pick a pass-2 LoRA (DMAD).")
