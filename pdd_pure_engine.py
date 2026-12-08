@@ -171,6 +171,55 @@ ANYFLOW2_INSTALL_HINT = ("AnyFlow 2.0 needs the AnyFlow ComfyUI nodes (AnyFlow2L
                          "git clone -b anyflow2-comfyui https://github.com/NVlabs/AnyFlow, then restart ComfyUI.")
 
 
+def _ensure_anyflow2_positional_options_fix():
+    """Upstream NVlabs/AnyFlow (anyflow2-comfyui) `anyflow2/patch.py` wrapper reads only kwargs["transformer_options"], but ComfyUI's
+    MiniMaxH3Model.forward passes transformer_options POSITIONALLY (args[3]) to WrapperExecutor.execute. ACTIVE_STATE then stays None
+    and FinalLayer silently falls back to the unpatched proj_out: BasisHead never runs. Probe the registered wrapper; if it ignores a
+    positional options dict, install a fixed one on both `patch` and `nodes` modules. Returns True when a fix was installed."""
+    try:
+        loader_cls = nodes.NODE_CLASS_MAPPINGS.get("AnyFlow2LoraLoader")
+        nodes_mod = sys.modules.get(getattr(loader_cls, "__module__", ""))
+        orig_wrapper = getattr(nodes_mod, "patch_wrapper", None)
+        patch_mod = sys.modules.get(getattr(orig_wrapper, "__module__", ""))
+        state_var = getattr(patch_mod, "ACTIVE_STATE", None)
+        if orig_wrapper is None or patch_mod is None or state_var is None:
+            return False
+    except Exception:
+        return False
+    sentinel = object()
+    try:
+        seen = orig_wrapper(lambda *a, **k: state_var.get(), "x", 0, None, {"anyflow2_head": sentinel})
+        if isinstance(seen, tuple) and seen and seen[0] is sentinel:
+            return False                       # already fixed (upstream or local patch.py)
+    except Exception:
+        pass                                   # unexpected signature / behaviour: fall through to the safe replacement
+
+    def wrapper(executor, *args, **kwargs):
+        options = kwargs.get("transformer_options")
+        if options is None:
+            if len(args) > 3 and isinstance(args[3], dict):
+                options = args[3]
+            else:
+                options = next((a for a in args if isinstance(a, dict) and "anyflow2_head" in a), {})
+        head = options.get("anyflow2_head")
+        state = None if head is None else (
+            head,
+            float(options.get("minimax_h3_sigma_shift_video", getattr(patch_mod, "SHIFT_VIDEO", 12.0))),
+            float(options.get("minimax_h3_sigma_shift_audio", getattr(patch_mod, "SHIFT_AUDIO", 3.0))))
+        token = patch_mod.ACTIVE_STATE.set(state)
+        try:
+            return executor(*args, **kwargs)
+        finally:
+            patch_mod.ACTIVE_STATE.reset(token)
+
+    wrapper.__module__ = patch_mod.__name__
+    patch_mod.wrapper = wrapper
+    nodes_mod.patch_wrapper = wrapper
+    _LOG.warning("AnyFlow 2.0: upstream anyflow2.patch.wrapper ignores positional transformer_options (BasisHead would never run); "
+                 "installed a fixed wrapper on %s and %s", patch_mod.__name__, nodes_mod.__name__)
+    return True
+
+
 def anyflow2_missing_nodes():
     """Names of the AnyFlow 2.0 nodes that are not registered (empty = installed)."""
     return [n for n in ANYFLOW2_NODES if n not in nodes.NODE_CLASS_MAPPINGS]
@@ -4244,6 +4293,7 @@ class MasterEngine:
             raise ValueError("AnyFlow 2.0 needs a turbo_lora (the AnyFlow2 checkpoint), not none")
         steps = int(self.turbo_steps)
         mode = anyflow2_mode_for(self.turbo_lora)
+        _ensure_anyflow2_positional_options_fix()
         res = nodes.NODE_CLASS_MAPPINGS["AnyFlow2LoraLoader"]().load(model, self.turbo_lora, self.turbo_lora_strength)
         model = _safe_get_output(res, 0, "model")
         res = nodes.NODE_CLASS_MAPPINGS["AnyFlow2Sigmas"]().sigmas(steps, mode)

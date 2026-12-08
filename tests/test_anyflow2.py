@@ -2,7 +2,9 @@
 
 The modules use package-relative imports, so (like the other tests) the pieces under test are pulled out of the source with `ast`."""
 import ast
+import contextvars
 import logging
+import sys
 import types
 import unittest
 from pathlib import Path
@@ -23,10 +25,10 @@ def _module_names(tree, consts=(), funcs=()):
 
 def _engine_ns(extra_ns=None):
     tree = ast.parse(ENGINE_SRC)
-    ns = {"_LOG": LOG, "nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS={}), "PASS2_ENGINE_PIH3": "pi-H3 refine (DWD, no VAE decode)"}
+    ns = {"sys": sys, "_LOG": LOG, "nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS={}), "PASS2_ENGINE_PIH3": "pi-H3 refine (DWD, no VAE decode)"}
     ns.update(extra_ns or {})
     body = _module_names(tree, ("ANYFLOW2_ACCEL_MODE", "ANYFLOW2_LORA", "ANYFLOW2_SHIFT_AUDIO", "ANYFLOW2_NODES", "ANYFLOW2_INSTALL_HINT"),
-                         ("anyflow2_missing_nodes", "anyflow2_mode_for", "_safe_get_output"))
+                         ("anyflow2_missing_nodes", "anyflow2_mode_for", "_safe_get_output", "_ensure_anyflow2_positional_options_fix"))
     exec(compile(ast.Module(body=body, type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
     return ns
 
@@ -268,6 +270,153 @@ class Pass2Sigmas(unittest.TestCase):
         e._tst_active = lambda: True
         e._finish_model = lambda model, sparsity=None: FakeModel(model.tag + "+sparse")
         self.assertEqual(e.initialize_pass2_model().tag, "raw+shift+af+sparse")
+
+
+class FakeAnyFlowPackage:
+    """Registers fake `anyflow2.patch` / `anyflow2.nodes` modules in sys.modules, as the real branch lays them out."""
+
+    def __init__(self, fixed=False, with_state=True):
+        self.names = ("fake_anyflow2_patch", "fake_anyflow2_nodes")
+        self.patch = types.ModuleType(self.names[0])
+        self.nodes = types.ModuleType(self.names[1])
+        if with_state:
+            self.patch.ACTIVE_STATE = contextvars.ContextVar("ACTIVE_STATE", default=None)
+        self.patch.SHIFT_VIDEO, self.patch.SHIFT_AUDIO = 12.0, 3.0
+        mod = self.patch
+
+        def buggy(executor, *args, **kwargs):
+            options = kwargs.get("transformer_options") or {}
+            head = options.get("anyflow2_head")
+            token = mod.ACTIVE_STATE.set(None if head is None else (head, 12.0, 3.0))
+            try:
+                return executor(*args, **kwargs)
+            finally:
+                mod.ACTIVE_STATE.reset(token)
+
+        def good(executor, *args, **kwargs):
+            options = kwargs.get("transformer_options") or (args[3] if len(args) > 3 else {})
+            head = options.get("anyflow2_head")
+            token = mod.ACTIVE_STATE.set(None if head is None else (head, 12.0, 3.0))
+            try:
+                return executor(*args, **kwargs)
+            finally:
+                mod.ACTIVE_STATE.reset(token)
+
+        fn = good if fixed else buggy
+        fn.__module__ = self.names[0]
+        self.original = fn
+        self.patch.wrapper = fn
+        self.nodes.patch_wrapper = fn
+        pkg = self
+
+        class Loader:
+            def load(self, model, lora, strength):
+                pkg.registered = pkg.nodes.patch_wrapper          # what model.add_wrapper(DIFFUSION_MODEL, patch_wrapper) would register
+                return (FakeModel(model.tag + "+af"),)
+
+        Loader.__module__ = self.names[1]
+        self.Loader = Loader
+        self.registered = None
+
+    def __enter__(self):
+        sys.modules[self.names[0]], sys.modules[self.names[1]] = self.patch, self.nodes
+        return self
+
+    def __exit__(self, *exc):
+        for n in self.names:
+            sys.modules.pop(n, None)
+
+
+class PositionalOptionsFix(unittest.TestCase):
+    def fix(self, pkg):
+        ns = _engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS={"AnyFlow2LoraLoader": pkg.Loader})})
+        return ns, ns["_ensure_anyflow2_positional_options_fix"]()
+
+    def test_buggy_wrapper_is_detected_and_replaced_on_both_modules(self):
+        with FakeAnyFlowPackage() as pkg:
+            self.assertIsNone(pkg.original(lambda *a, **k: pkg.patch.ACTIVE_STATE.get(), "x", 0, None, {"anyflow2_head": "h"}),
+                              "precondition: the upstream wrapper really ignores positional options")
+            with self.assertLogs("test_anyflow2", level="WARNING") as logs:
+                ns, installed = self.fix(pkg)
+            self.assertTrue(installed)
+            self.assertIn("installed a fixed wrapper", logs.output[0])
+            self.assertIsNot(pkg.patch.wrapper, pkg.original)
+            self.assertIs(pkg.nodes.patch_wrapper, pkg.patch.wrapper)
+
+    def test_positional_options_set_state_with_default_and_overridden_shifts(self):
+        with FakeAnyFlowPackage() as pkg:
+            self.fix(pkg)
+            seen = lambda *a, **k: pkg.patch.ACTIVE_STATE.get()
+            head = object()
+            self.assertEqual(pkg.nodes.patch_wrapper(seen, "x", 0, None, {"anyflow2_head": head}), (head, 12.0, 3.0))
+            self.assertEqual(pkg.nodes.patch_wrapper(seen, "x", 0, None, {"anyflow2_head": head, "minimax_h3_sigma_shift_video": 10,
+                                                                          "minimax_h3_sigma_shift_audio": 6}), (head, 10.0, 6.0))
+            # dict not in slot 3: found by searching the positional args
+            self.assertEqual(pkg.nodes.patch_wrapper(seen, {"anyflow2_head": head}), (head, 12.0, 3.0))
+
+    def test_keyword_options_still_work_and_missing_head_is_none(self):
+        with FakeAnyFlowPackage() as pkg:
+            self.fix(pkg)
+            seen = lambda *a, **k: pkg.patch.ACTIVE_STATE.get()
+            head = object()
+            self.assertEqual(pkg.nodes.patch_wrapper(seen, "x", transformer_options={"anyflow2_head": head}), (head, 12.0, 3.0))
+            self.assertIsNone(pkg.nodes.patch_wrapper(seen, "x", 0, None, {"other": 1}))
+            self.assertIsNone(pkg.nodes.patch_wrapper(seen, "x", 0, None, None))
+            self.assertIsNone(pkg.nodes.patch_wrapper(seen))
+
+    def test_state_is_reset_even_if_the_executor_raises(self):
+        with FakeAnyFlowPackage() as pkg:
+            self.fix(pkg)
+
+            def boom(*a, **k):
+                self.assertIsNotNone(pkg.patch.ACTIVE_STATE.get())
+                raise RuntimeError("boom")
+            with self.assertRaises(RuntimeError):
+                pkg.nodes.patch_wrapper(boom, "x", 0, None, {"anyflow2_head": object()})
+            self.assertIsNone(pkg.patch.ACTIVE_STATE.get())
+
+    def test_already_fixed_wrapper_is_left_alone(self):
+        with FakeAnyFlowPackage(fixed=True) as pkg:
+            ns, installed = self.fix(pkg)
+            self.assertFalse(installed)
+            self.assertIs(pkg.patch.wrapper, pkg.original)
+            self.assertIs(pkg.nodes.patch_wrapper, pkg.original)
+
+    def test_second_call_is_a_no_op(self):
+        with FakeAnyFlowPackage() as pkg:
+            ns, first = self.fix(pkg)
+            fixed = pkg.nodes.patch_wrapper
+            self.assertTrue(first)
+            self.assertFalse(ns["_ensure_anyflow2_positional_options_fix"]())
+            self.assertIs(pkg.nodes.patch_wrapper, fixed)
+
+    def test_missing_pieces_return_safely(self):
+        for kwargs in ({"with_state": False},):
+            with FakeAnyFlowPackage(**kwargs) as pkg:
+                self.assertFalse(self.fix(pkg)[1])
+        with FakeAnyFlowPackage() as pkg:                        # loader module without patch_wrapper (a mocked loader)
+            del pkg.nodes.patch_wrapper
+            self.assertFalse(self.fix(pkg)[1])
+        self.assertFalse(_engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS={})})["_ensure_anyflow2_positional_options_fix"]())
+        rec = Recorder()                                         # the plain test stubs (module without patch_wrapper)
+        self.assertFalse(_engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS=rec.mappings)})["_ensure_anyflow2_positional_options_fix"]())
+
+    def test_prepare_installs_the_fix_before_the_loader_registers_the_wrapper(self):
+        with FakeAnyFlowPackage() as pkg:
+            rec = Recorder()
+            maps = dict(rec.mappings, AnyFlow2LoraLoader=pkg.Loader)
+            e = PrepareModel().engine(rec, mappings=maps)
+            e.initialize_model()
+            self.assertIsNotNone(pkg.registered)
+            self.assertIsNot(pkg.registered, pkg.original, "the loader registered the fixed wrapper, not upstream's")
+            self.assertIs(pkg.registered, pkg.patch.wrapper)
+            head = object()
+            self.assertEqual(pkg.registered(lambda *a, **k: pkg.patch.ACTIVE_STATE.get(), "x", 0, None, {"anyflow2_head": head}),
+                             (head, 12.0, 3.0))
+
+    def test_prepare_calls_the_fix_right_before_the_load(self):
+        self.assertLess(ENGINE_SRC.index("        _ensure_anyflow2_positional_options_fix()\n        res = nodes.NODE_CLASS_MAPPINGS[\"AnyFlow2LoraLoader\"]"),
+                        ENGINE_SRC.index('"AnyFlow2Sigmas"]().sigmas('))
 
 
 class UltraFrameRefineIsolation(unittest.TestCase):
