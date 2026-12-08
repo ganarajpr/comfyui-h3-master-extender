@@ -601,11 +601,25 @@ class Pih3SharedModelStaysHot(unittest.TestCase):
     def test_preset_recipe_and_two_pass_shape(self):
         preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
         block = preset[preset.index('id: "pih3_fast_4p1"'):preset.index('id: "standard"')]
-        for needle in ("pih3_steps: 4,", "pih3_refine_steps: 4,", "pih3_refine_tail: 1,", 'pih3_version: "1.5 DWD"', "pass2_engine: REFINE",
-                       "upscaler_model: UF_LMS", 'pass2_resolution: "1280x720"'):
+        for needle in ("pih3_steps: 4,", "pass1_steps: 3,", "pih3_refine_steps: 4,", "pih3_refine_tail: 1,", 'pih3_version: "1.5 DWD"',
+                       "pass2_engine: REFINE", 'upscaler_model: "minimax_h3_bf16_CONSERVATIVE_v5.safetensors"', 'pass2_resolution: "1280x720"',
+                       'pass1_resolution: "864x480 (16:9)"', 'pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors"',
+                       'pih3_recipe: "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)"', 'chain_memory: "picture + context"', "cons5"):
             self.assertIn(needle, block)
+        self.assertIn("PASS1_STEPS_RESET = { pass1_steps: 0 }", preset)
+        self.assertIn("previous.values.pass1_steps > 0 && !(\"pass1_steps\" in target.values)", preset)
         recipes = (ROOT / "pih3_recipes.py").read_text(encoding="utf-8")
-        self.assertIn('"1.5 DWD 4-step clean audio + balanced look + prompt boost (opt_v2_prompt)":', recipes)
+        self.assertIn('"1.5 DWD 4-step clean audio + chainable (opt_v1_chain)":', recipes)
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))
+        self.assertIn("864x480 (16:9)", fixture["pass1_resolution"]["options"])
+        self.assertIn("minimax_h3_bf16_CONSERVATIVE_v5.safetensors", fixture["upscaler_model"]["options"])
+
+    def test_the_preset_is_a_valid_3_plus_1_for_the_engine(self):
+        # pass1_steps 3 of pih3_steps 4 with refine steps 4 / tail 1: accepted, no mismatch warning, same hot model
+        e = Pih3Pass1EarlyStop.engine(steps=4, refine_steps=4, tail=1)
+        e.configure_pass1_steps(3)
+        self.assertEqual(e.pass1_steps, 3)
+        self.assertTrue(self.engine(4, 4, True)._pih3_pass1_is_the_refine_model())
 
 
 def _render_clip_if(substrings):

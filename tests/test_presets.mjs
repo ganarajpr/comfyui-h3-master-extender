@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET, REFINE_EXIT_RESETS } from "../web/presets.js";
+import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET, REFINE_EXIT_RESETS, PASS1_STEPS_RESET } from "../web/presets.js";
 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
@@ -22,7 +22,7 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     anyflow2_4p1: "AnyFlow 2.0 · 4+1 Refine · ~62 s",
     anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
     pih3_opt_v1_clean: "pi-H3 1.5 · 720p Chainable (hyb25 · opt_v1_chain) · ~105 s",
-    pih3_fast_4p1: "pi-H3 1.5 · Fast 4+1 (opt_v2_prompt) · ~62 s",
+    pih3_fast_4p1: "pi-H3 1.5 · Fast 480p 3+1 Chainable (hyb25 · cons5) · ~75 s",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
 for (const p of MASTER_PRESETS) {
@@ -273,23 +273,26 @@ assert.equal(presetValuesToApply(byId("anyflow2_uf_refine"), opt).pass2_audio, "
 
 // pi-H3 1.5 Fast 4+1 (opt_v2_prompt): 4 steps at 352p, LMS upscale, 1-step DWD refine on the same model, no VAE decode
 const fast = byId("pih3_fast_4p1");
-const RECIPE2 = "1.5 DWD 4-step clean audio + balanced look + prompt boost (opt_v2_prompt)";
+const RECIPE2 = "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)";
+const CONS5 = "minimax_h3_bf16_CONSERVATIVE_v5.safetensors";
 assert.equal(fast.group, "primary");
 assert.deepEqual(fast.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
-    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
-    pih3_steps: 4, pih3_refine_steps: 4, pih3_refine_tail: 1, pih3_recipe: RECIPE2,
-    pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: "h3_upscaler_lms_v0.1.safetensors",
+    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+    pih3_steps: 4, pass1_steps: 3, pih3_refine_steps: 4, pih3_refine_tail: 1, pih3_recipe: RECIPE2, chain_memory: "picture + context",
+    pass1_resolution: "864x480 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: CONS5,
     sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1.3, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
 }, "pih3_fast_4p1 values");
-assert(fast.hint.includes("[0.667 -> 0]") && fast.hint.includes("~62 s") && !fast.hint.includes("\n"));
+assert(fast.hint.includes("[0.667 -> 0]") && fast.hint.includes("864x480") && fast.hint.includes("CONSERVATIVE_v5") && fast.hint.includes("kunoichi ~74 s") && fast.hint.includes("~83 s/clip") && !fast.hint.includes("\n"));
 {
     const py = fs.readFileSync(new URL("../pih3_recipes.py", import.meta.url), "utf8");
     assert(py.includes(`"${RECIPE2}":`), "recipe key exists in pih3_recipes.py");
     assert(inputs.pih3_recipe.options.includes(RECIPE2), "recipe is a node option");
 }
 assert.notEqual(fast.values.pih3_version, UF, "not UltraFrame");
-assert.notEqual(fast.values.pih3_recipe, opt.values.pih3_recipe);
+assert.equal(fast.values.pih3_recipe, opt.values.pih3_recipe, "both pi-H3 1.5 presets share opt_v1_chain and the hyb25 base");
+assert.equal(fast.values.pih3_base_file, opt.values.pih3_base_file);
+assert.notEqual(fast.values.pass2_engine, opt.values.pass2_engine, "they differ in the pass-2 engine, so matchPreset tells them apart");
 for (const p of MASTER_PRESETS) {
     if (p.id === fast.id) continue;
     for (const [from, to] of [[fast, p], [p, fast]]) {
@@ -306,9 +309,22 @@ for (const p of MASTER_PRESETS) {
     }
 }
 assert.deepEqual(REFINE_EXIT_RESETS, { pih3_refine_steps: 2, pih3_refine_tail: 1 });
-assert.deepEqual(presetValuesToApply(fast, byId("standard")), { ...REFINE_EXIT_RESETS, ...SOL_ATTN, ...byId("standard").values });
+assert(inputs.pass1_resolution.options.includes("864x480 (16:9)") && inputs.upscaler_model.options.includes(CONS5), "fixture lists the 480p size and CONSERVATIVE_v5");
+assert.deepEqual(PASS1_STEPS_RESET, { pass1_steps: 0 });
+for (const id of ["anyflow2_4p1", "anyflow2_uf_refine", "anyflow2_single", "pika_uf_refine", "uf_fast_3p1", "uf_best_2p2_dense10", "standard"]) {
+    // leaving 3+1 for any preset that does not set pass1_steps puts it back to 0 (and the end state is exactly the target)
+    const out = presetValuesToApply(fast, byId(id));
+    assert.equal(out.pass1_steps, 0, `3+1 -> ${id}: pass1_steps reset`);
+    const node = { ...fast.values, ...out };
+    assert.equal(node.pass1_steps, 0);
+    assert.equal(matchPreset((n) => node[n])?.id, id, `3+1 -> ${id}`);
+}
+assert.equal(presetValuesToApply(fast, opt).pass1_steps, 0, "3+1 -> 720p chainable: the target sets pass1_steps 0 itself");
+assert.equal(presetValuesToApply(byId("standard"), fast).pass1_steps, 3, "-> 3+1 sets pass1_steps 3");
+assert(!("pass1_steps" in presetValuesToApply(byId("standard"), byId("uf_fast_3p1"))), "no stray reset when the previous preset never set it");
+assert.deepEqual(presetValuesToApply(fast, byId("standard")), { ...PASS1_STEPS_RESET, ...REFINE_EXIT_RESETS, ...SOL_ATTN, ...byId("standard").values });
 assert.deepEqual(presetValuesToApply(fast, opt), { ...REFINE_EXIT_RESETS, ...opt.values }, "refine -> single-pass pi-H3 puts the refine widgets back");
-assert.deepEqual(presetValuesToApply(fast, byId("uf_fast_3p1")), byId("uf_fast_3p1").values, "refine -> refine: no resets");
+assert.deepEqual(presetValuesToApply(fast, byId("uf_fast_3p1")), { ...PASS1_STEPS_RESET, ...byId("uf_fast_3p1").values }, "refine -> refine: only pass1_steps goes back to 0");
 assert.deepEqual(presetValuesToApply(byId("uf_fast_3p1"), fast), { ...UF_EXIT_RESETS, ...fast.values }, "UltraFrame -> fast applies the UltraFrame exit resets");
 
 // Standard keeps its exact values

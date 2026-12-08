@@ -181,21 +181,23 @@ export const MASTER_PRESETS = [
     {
         id: "pih3_fast_4p1",
         group: "primary",
-        label: "pi-H3 1.5 \u00b7 Fast 4+1 (opt_v2_prompt) \u00b7 ~62 s",
-        hint: "pi-H3 1.5 DWD 4-step on FL2VA: 4 steps at 608x352, LMS 3D latent upscale, then 1-step DWD refine ([0.667 -> 0]) at 1280x720 on the same hot model (no VAE decode, no reload) with Sol-Attn and all proven optimizations (token-gated clean audio, step-4 anti-ringing, Pika-matched skin/colour RGB fold, and zero-cost prompt boost). Swap pih3_base_file to H3_NSFW_PiH3_CleanB49_int8 for NSFW. ~62 s per 15 s 720p clip.",
+        label: "pi-H3 1.5 \u00b7 Fast 480p 3+1 Chainable (hyb25 \u00b7 cons5) \u00b7 ~75 s",
+        hint: "pi-H3 1.5 DWD 3+1 early-stop on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49): 3 steps at 864x480 (pass1_steps 3), CONSERVATIVE_v5 3D latent upscale, then 1-step DWD refine ([0.667 -> 0]) at 1280x720 on the same hot model with opt_v1_chain (chain_overlap_stab + softened feedback refs + clean Pass-1 DWD context) and chain_memory picture + context. Fast chainable preset for both fights (kunoichi ~74 s, demon_h3fight) and multi-clip skin chains (~83 s/clip). Swap pih3_base_file to H3_NSFW_PiH3_CleanB49_int8 for NSFW.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
             accel_mode: "pi-H3 (FL2VA adapter)",
             pih3_version: "1.5 DWD",
-            pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
             pih3_steps: 4,
+            pass1_steps: 3,
             pih3_refine_steps: 4,
             pih3_refine_tail: 1,
-            pih3_recipe: "1.5 DWD 4-step clean audio + balanced look + prompt boost (opt_v2_prompt)",
-            pass1_resolution: "608x352 (16:9)",
+            pih3_recipe: "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)",
+            chain_memory: "picture + context",
+            pass1_resolution: "864x480 (16:9)",
             pass2_resolution: "1280x720",
             pass2_engine: REFINE,
-            upscaler_model: UF_LMS,
+            upscaler_model: "minimax_h3_bf16_CONSERVATIVE_v5.safetensors",
             sla_enabled: true,
             sparse_method: "sol-attn",
             sparse_tau: 1.3,
@@ -254,12 +256,16 @@ export const PASS2_AUDIO_RESET = { pass2_audio: "pass 2 (refined)" };
 // What leaving a pi-H3 refine preset that is NOT UltraFrame (pih3_fast_4p1) for a non-refine preset puts back (UltraFrame has UF_EXIT_RESETS).
 export const REFINE_EXIT_RESETS = { pih3_refine_steps: 2, pih3_refine_tail: 1 };
 
+// pass1_steps (the pi-H3 / AnyFlow early stop, set by pih3_fast_4p1) must not stay on after leaving it for a preset that does not set it.
+export const PASS1_STEPS_RESET = { pass1_steps: 0 };
+
 export function presetValuesToApply(previous, target) {
     const leavingUf = previous && previous.values.pih3_version === UF && target.values.pih3_version !== UF;
     const leavingSol = previous && previous.values.sparse_method === "sol-attn" && target.values.sparse_method !== "sol-attn";
     const leavingP1Audio = previous && previous.values.pass2_audio === "pass 1" && target.values.pass2_audio === undefined;
     const leavingRefine = !leavingUf && previous && previous.values.pass2_engine === REFINE && target.values.pass2_engine !== REFINE;
-    return { ...(leavingRefine ? REFINE_EXIT_RESETS : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
+    const leavingP1Steps = previous && previous.values.pass1_steps > 0 && !("pass1_steps" in target.values);
+    return { ...(leavingP1Steps ? PASS1_STEPS_RESET : {}), ...(leavingRefine ? REFINE_EXIT_RESETS : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
 }
 
 const same = (a, b) => (typeof b === "number" ? Number(a) === b : typeof b === "boolean" ? a === b : String(a) === String(b));
