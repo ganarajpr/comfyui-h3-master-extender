@@ -232,6 +232,17 @@ class Pass2Sigmas(unittest.TestCase):
     def test_half_denoise_is_the_last_two_steps(self):
         self.assertEqual(self.engine()._pass2_sigmas(None, 0.50), [0.9057, 0.7059, 0.0])
 
+    def test_anyflow2_4p2_preset_denoise_slices_the_last_two_steps(self):
+        """The anyflow2_4p2 preset (pass2_denoise 0.5, 4 steps) refines on [0.9057 -> 0.7059 -> 0]."""
+        preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
+        block = preset[preset.index('id: "anyflow2_4p2"'):preset.index('id: "anyflow2_single"')]
+        self.assertIn("pass2_denoise: 0.5,", block)
+        self.assertIn('pdd_nfe: "4"', block)
+        e = self.engine()
+        e.pass2_lora = None
+        self.assertEqual(e._pass2_sigmas(None, 0.5), [0.9057, 0.7059, 0.0])
+        self.assertEqual(e.delegated, [])
+
     def test_clamped_to_the_grid(self):
         e = self.engine()
         self.assertEqual(e._pass2_sigmas(None, 5.0), self.GRID)

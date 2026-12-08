@@ -5,7 +5,7 @@ import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 // The dropdown is exactly five presets, all primary: the four benchmarked UltraFrame configurations and Standard (Pika + DMAD).
-const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_single", "standard"];
+const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p2", "anyflow2_single", "standard"];
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), IDS, "exact dropdown order");
 assert(MASTER_PRESETS.every(p => p.group === "primary"), "all primary");
 const REMOVED = ["standard_sol", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost",
@@ -19,7 +19,7 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     uf_fast_3p1: "UltraFrame · Fast (3+1) · ~62 s",
     pika_uf_refine: "Pika + UltraFrame Refine (6+1) · ~68 s",
     anyflow2_uf_refine: "AnyFlow 2.0 + UltraFrame Refine (4+1)",
-    anyflow2_4p1: "AnyFlow 2.0 · 4+1 Refine",
+    anyflow2_4p2: "AnyFlow 2.0 · 4+2 Refine · ~78 s",
     anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
@@ -174,37 +174,37 @@ for (const u of [...ufs, hybrid]) {
 }
 assert.deepEqual(presetValuesToApply(af, byId("standard")), { ...PASS2_AUDIO_RESET, ...UF_EXIT_RESETS, ...byId("standard").values });
 
-// AnyFlow 2.0 4+1 Refine: AnyFlow pass 1 at 352p, LMS upscale, 1-step native AnyFlow refine (same model, no pass-2 LoRA), video VAE decode
-const af41 = byId("anyflow2_4p1");
-assert.deepEqual(af41.values, {
+// AnyFlow 2.0 4+2 Refine: AnyFlow pass 1 at 352p, LMS upscale, 2-step native AnyFlow refine (same model, no pass-2 LoRA), video VAE decode
+const af42 = byId("anyflow2_4p2");
+assert.deepEqual(af42.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: "stock (adapter as shipped)",
     accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, turbo_lora_strength: 1, pdd_nfe: "4", turbo_sampler: "euler", turbo_scheduler: "simple",
     pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", upscaler_model: "h3_upscaler_lms_v0.1.safetensors",
-    pass2_engine: "LoRA refine", pass2_lora: "none", pass2_denoise: 0.25, pass2_steps: 4,
+    pass2_engine: "LoRA refine", pass2_lora: "none", pass2_denoise: 0.5, pass2_steps: 4,
     sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
-}, "anyflow2_4p1 values");
-assert(af41.hint.includes("0.7059") && !af41.hint.includes("\n"));
+}, "anyflow2_4p2 values");
+assert(af42.hint.includes("0.9057 -> 0.7059 -> 0") && af42.hint.includes("~78 s") && !af42.hint.includes("\n"));
 for (const p of MASTER_PRESETS) {
-    if (p.id === af41.id) continue;
+    if (p.id === af42.id) continue;
     // round trip in both directions lands exactly on the target
-    for (const [from, to] of [[af41, p], [p, af41]]) {
+    for (const [from, to] of [[af42, p], [p, af42]]) {
         const node = { ...from.values, ...presetValuesToApply(from, to) };
         assert.equal(matchPreset((n) => node[n])?.id, to.id, `${from.id} -> ${to.id}`);
     }
 }
 {
-    // anyflow2_uf_refine -> 4+1: pass2_audio goes back to pass 2 (refined), UltraFrame exit resets applied
-    const out = presetValuesToApply(af, af41);
-    assert.deepEqual(out, { ...PASS2_AUDIO_RESET, ...UF_EXIT_RESETS, ...af41.values });
+    // anyflow2_uf_refine -> 4+2: pass2_audio goes back to pass 2 (refined), UltraFrame exit resets applied
+    const out = presetValuesToApply(af, af42);
+    assert.deepEqual(out, { ...PASS2_AUDIO_RESET, ...UF_EXIT_RESETS, ...af42.values });
     const node = { ...af.values, ...out };
     assert.equal(node.pass2_audio, "pass 2 (refined)");
     assert.equal(node.pass2_engine, "LoRA refine");
     assert.equal(node.pih3_version, "1.0 DWD");
-    // 4+1 -> UltraFrame / Standard: UltraFrame sets its own values, sol-attn -> Standard puts the tuning widgets back
-    assert.deepEqual(presetValuesToApply(af41, byId("uf_fast_3p1")), byId("uf_fast_3p1").values);
-    const std = presetValuesToApply(af41, byId("standard"));
+    // 4+2 -> UltraFrame / Standard: UltraFrame sets its own values, sol-attn -> Standard puts the tuning widgets back
+    assert.deepEqual(presetValuesToApply(af42, byId("uf_fast_3p1")), byId("uf_fast_3p1").values);
+    const std = presetValuesToApply(af42, byId("standard"));
     assert.equal(std.sparse_tau, 1.3); assert.equal(std.sparse_dense_blocks, "auto"); assert.equal(std.sparse_start_percent, -1); assert.equal(std.sparse_sink, "auto");
-    assert(!("pass2_audio" in presetValuesToApply(af41, af)) || presetValuesToApply(af41, af).pass2_audio === "pass 1");
+    assert(!("pass2_audio" in presetValuesToApply(af42, af)) || presetValuesToApply(af42, af).pass2_audio === "pass 1");
 }
 
 // AnyFlow 2.0 single pass: 720p, no pass 2, Sol-Attn, decoded through the video VAE
