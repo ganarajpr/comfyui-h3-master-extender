@@ -430,6 +430,71 @@ class PositionalOptionsFix(unittest.TestCase):
                         ENGINE_SRC.index('"AnyFlow2Sigmas"]().sigmas('))
 
 
+class AnyFlow2Pass1EarlyStop(unittest.TestCase):
+    GRID = [1.0, 0.9689, 0.9057, 0.7059, 0.0]
+
+    @staticmethod
+    def engine(anyflow=False, hyperflow=False, turbo=True, dual=False):
+        Engine = _methods(_engine_ns(), "configure_pass1_steps")
+        e = Engine()
+        e.anyflow2_mode, e.hyperflow_mode, e.turbo_mode, e.dual_active = anyflow, hyperflow, turbo, dual
+        e.accel_mode = "AnyFlow 2.0" if anyflow else "Turbo LoRA"
+        e.pass1_steps = 0
+        return e
+
+    def test_anyflow2_accepts_and_zero_disables(self):
+        e = self.engine(anyflow=True)
+        e.configure_pass1_steps(2)
+        self.assertEqual(e.pass1_steps, 2)
+        e.configure_pass1_steps(0)
+        self.assertEqual(e.pass1_steps, 0)
+
+    def test_hyperflow_still_accepted(self):
+        e = self.engine(hyperflow=True, turbo=False)
+        e.configure_pass1_steps(3)
+        self.assertEqual(e.pass1_steps, 3)
+
+    def test_plain_turbo_is_still_ignored_with_a_warning(self):
+        e = self.engine()
+        with self.assertLogs("test_anyflow2", level="WARNING") as logs:
+            e.configure_pass1_steps(2)
+        self.assertEqual(e.pass1_steps, 0)
+        self.assertIn("HyperFlow 8-step or AnyFlow 2.0", logs.output[0])
+
+    def test_dual_sampling_still_wins(self):
+        e = self.engine(anyflow=True, dual=True)
+        e.configure_pass1_steps(2)
+        self.assertEqual(e.pass1_steps, 0)
+
+    def helpers(self):
+        tree = ast.parse(ENGINE_SRC)
+        ns = {}
+        body = _module_names(tree, (), ("pass1_steps_sigmas", "with_pass1_steps_p1_settings"))
+        exec(compile(ast.Module(body=body, type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
+        return ns
+
+    def test_two_step_cut_ends_where_the_pass2_tail_begins(self):
+        ns = self.helpers()
+        cut = ns["pass1_steps_sigmas"](self.GRID, 2)
+        self.assertEqual(cut, [1.0, 0.9689, 0.9057])
+        tail = Pass2Sigmas().engine()._pass2_sigmas(None, 0.5)
+        self.assertEqual(tail, [0.9057, 0.7059, 0.0])
+        self.assertEqual(cut[-1], tail[0])
+
+    def test_cache_settings_record_pass1_steps_only_when_on(self):
+        ns = self.helpers()
+        base = {"accel_mode": "AnyFlow 2.0"}
+        self.assertEqual(ns["with_pass1_steps_p1_settings"](base, 2), {"accel_mode": "AnyFlow 2.0", "pass1_steps": 2})
+        self.assertEqual(ns["with_pass1_steps_p1_settings"](base, 0), base)
+        self.assertNotIn("pass1_steps", base, "input not mutated")
+
+    def test_render_clip_wiring(self):
+        self.assertIn('"AnyFlow 2.0" if self.anyflow2_mode else "HyperFlow"', ENGINE_SRC)
+        self.assertIn("seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0)) else seed", ENGINE_SRC)
+        self.assertIn("it needs HyperFlow 8-step or AnyFlow 2.0", ENGINE_SRC)
+        self.assertIn("AnyFlow 2.0 only", NODE_SRC)
+
+
 class UltraFrameRefineIsolation(unittest.TestCase):
     """AnyFlow 2.0 pass 1 + UltraFrame refine: the refine model loads from pih3_base_file at audio shift 6.0 and never sees the AnyFlow head."""
 

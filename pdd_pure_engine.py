@@ -4027,14 +4027,14 @@ class MasterEngine:
         self.handover_steps = steps
 
     def configure_pass1_steps(self, steps=0):
-        """Opt-in: stop HyperFlow's pass 1 after `steps` of its 8 steps and hand the model's clean x0 estimate to the
-        normal upscale + pass-2 refine. 0 (the default) changes nothing. Call after configure_dual_sampling."""
+        """Opt-in: stop HyperFlow's pass 1 after `steps` of its 8 steps (or AnyFlow 2.0's 4) and hand the model's clean x0 estimate to
+        the normal upscale + pass-2 refine. 0 (the default) changes nothing. Call after configure_dual_sampling."""
         self.pass1_steps = 0
         steps = int(steps or 0)
         if steps <= 0:
             return
-        if not self.hyperflow_mode:
-            _LOG.warning("pass1_steps=%d ignored: it needs HyperFlow 8-step, %s mode runs the full pass 1", steps,
+        if not (self.hyperflow_mode or getattr(self, "anyflow2_mode", False)):
+            _LOG.warning("pass1_steps=%d ignored: it needs HyperFlow 8-step or AnyFlow 2.0, %s mode runs the full pass 1", steps,
                          self.accel_mode)
             return
         if self.dual_active:
@@ -5440,8 +5440,9 @@ class MasterEngine:
                     and self.pass1_steps < len(sigmas_p1) - 1):
                 k = self.pass1_steps
                 early_stop = True
-                _LOG.info("Clip %d: Pass 1 early stop: %d of %d HyperFlow steps (sigma %.4f), x0 estimate -> upscale -> normal refine",
-                          clip_index + 1, k, len(sigmas_p1) - 1, float(sigmas_p1[k]))
+                _LOG.info("Clip %d: Pass 1 early stop: %d of %d %s steps (sigma %.4f), x0 estimate -> upscale -> normal refine",
+                          clip_index + 1, k, len(sigmas_p1) - 1, "AnyFlow 2.0" if self.anyflow2_mode else "HyperFlow",
+                          float(sigmas_p1[k]))
                 sigmas_p1 = pass1_steps_sigmas(sigmas_p1, k)
             elif early_stop:
                 sigmas_p1 = dual_pass1_sigmas(sigmas_p1, self.dual_split_step)
@@ -5602,7 +5603,7 @@ class MasterEngine:
                 positive=pos_p2,
                 latent_image=rejoined_latent,
                 sigmas=sigmas_p2,
-                seed=seed + 1000 if uf_two_pass else seed,   # UltraFrame stage 2 re-noises with its own seed
+                seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0)) else seed,   # UltraFrame / AnyFlow 2+2 stage 2 re-noises with its own seed
                 add_noise=not handover,
             )
         _LOG.info("Clip %d: pass 2 sampling %.1f s", clip_index + 1, time.time() - pass2_started)

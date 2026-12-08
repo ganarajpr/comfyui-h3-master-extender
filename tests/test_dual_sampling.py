@@ -200,7 +200,7 @@ class Pass1Steps(unittest.TestCase):
 
     def test_sample_site_returns_denoised_and_logs(self):
         text = ENGINE.read_text(encoding="utf-8")
-        self.assertIn("Pass 1 early stop: %d of %d HyperFlow steps (sigma %.4f), x0 estimate -> upscale -> normal refine", text)
+        self.assertIn("Pass 1 early stop: %d of %d %s steps (sigma %.4f), x0 estimate -> upscale -> normal refine", text)
         self.assertIn("return_denoised=early_stop", text)
 
 
