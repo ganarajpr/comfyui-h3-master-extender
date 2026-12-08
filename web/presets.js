@@ -112,10 +112,10 @@ export const MASTER_PRESETS = [
         },
     },
     {
-        id: "anyflow2_4p2",
+        id: "anyflow2_4p1",
         group: "primary",
-        label: "AnyFlow 2.0 \u00b7 4+2 Refine \u00b7 ~78 s",
-        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps at 608x352, LMS 3D latent upscale, then a 2-step AnyFlow 2.0 native refine ([0.9057 -> 0.7059 -> 0]) at 1280x720 with Sol-Attn: the same model (no second load), decoded through the video VAE. 2 refine steps cut the high-frequency grain a 1-step refine leaves and match single-pass 720p edges. ~78 s per 15 s 720p clip. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
+        label: "AnyFlow 2.0 \u00b7 4+1 Refine \u00b7 ~62 s",
+        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps at 608x352, LMS 3D latent upscale, then a 1-step AnyFlow 2.0 native refine ([0.7059 -> 0]) at 1280x720 with Sol-Attn: the same model (no second load), decoded through the video VAE. ~62 s per 15 s 720p clip. Set pass2_denoise to 0.5 for a 2-step 4+2 refine. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
             accel_mode: "AnyFlow 2.0",
@@ -129,7 +129,7 @@ export const MASTER_PRESETS = [
             upscaler_model: UF_LMS,
             pass2_engine: "LoRA refine",
             pass2_lora: "none",
-            pass2_denoise: 0.5,
+            pass2_denoise: 0.25,
             pass2_steps: 4,
             ...UF_SPARSE,
         },
