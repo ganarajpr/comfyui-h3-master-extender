@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET } from "../web/presets.js";
+import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET, REFINE_EXIT_RESETS } from "../web/presets.js";
 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 // The dropdown is exactly five presets, all primary: the four benchmarked UltraFrame configurations and Standard (Pika + DMAD).
-const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_single", "pih3_opt_v1_clean", "standard"];
+const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_single", "pih3_opt_v1_clean", "pih3_fast_4p1", "standard"];
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), IDS, "exact dropdown order");
 assert(MASTER_PRESETS.every(p => p.group === "primary"), "all primary");
 const REMOVED = ["standard_sol", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost",
@@ -22,6 +22,7 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     anyflow2_4p1: "AnyFlow 2.0 · 4+1 Refine · ~62 s",
     anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
     pih3_opt_v1_clean: "pi-H3 1.5 · Action / Fights (opt_v1_clean) · ~95 s",
+    pih3_fast_4p1: "pi-H3 1.5 · Fast 4+1 (opt_v2_prompt) · ~62 s",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
 for (const p of MASTER_PRESETS) {
@@ -269,6 +270,46 @@ for (const p of MASTER_PRESETS) {
 assert.deepEqual(presetValuesToApply(opt, byId("standard")), { ...SOL_ATTN, ...byId("standard").values }, "-> Standard puts the sol-attn tuning widgets back");
 assert.deepEqual(presetValuesToApply(byId("uf_fast_3p1"), opt), { ...UF_EXIT_RESETS, ...opt.values }, "UltraFrame -> opt_v1_clean applies the UltraFrame exit resets");
 assert.equal(presetValuesToApply(byId("anyflow2_uf_refine"), opt).pass2_audio, "pass 2 (refined)", "leaving AnyFlow + UltraFrame resets pass2_audio");
+
+// pi-H3 1.5 Fast 4+1 (opt_v2_prompt): 4 steps at 352p, LMS upscale, 1-step DWD refine on the same model, no VAE decode
+const fast = byId("pih3_fast_4p1");
+const RECIPE2 = "1.5 DWD 4-step clean audio + balanced look + prompt boost (opt_v2_prompt)";
+assert.equal(fast.group, "primary");
+assert.deepEqual(fast.values, {
+    ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
+    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    pih3_steps: 4, pih3_refine_steps: 4, pih3_refine_tail: 1, pih3_recipe: RECIPE2,
+    pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: "h3_upscaler_lms_v0.1.safetensors",
+    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1.3, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
+}, "pih3_fast_4p1 values");
+assert(fast.hint.includes("[0.667 -> 0]") && fast.hint.includes("~62 s") && !fast.hint.includes("\n"));
+{
+    const py = fs.readFileSync(new URL("../pih3_recipes.py", import.meta.url), "utf8");
+    assert(py.includes(`"${RECIPE2}":`), "recipe key exists in pih3_recipes.py");
+    assert(inputs.pih3_recipe.options.includes(RECIPE2), "recipe is a node option");
+}
+assert.notEqual(fast.values.pih3_version, UF, "not UltraFrame");
+assert.notEqual(fast.values.pih3_recipe, opt.values.pih3_recipe);
+for (const p of MASTER_PRESETS) {
+    if (p.id === fast.id) continue;
+    for (const [from, to] of [[fast, p], [p, fast]]) {
+        const node = { ...from.values, ...presetValuesToApply(from, to) };
+        assert.equal(matchPreset((n) => node[n])?.id, to.id, `${from.id} -> ${to.id}`);
+    }
+    assert.notEqual(matchPreset((n) => p.values[n])?.id, fast.id, `${p.id} does not read as pih3_fast_4p1`);
+    // after leaving it the refine widgets are never stuck on its values: either the target sets them or they are back at the defaults
+    const left = { ...fast.values, ...presetValuesToApply(fast, p) };
+    if (p.values.pass2_engine !== REFINE) {
+        assert.equal(left.pass2_engine, "LoRA refine", `${p.id}: engine`);
+        assert.equal(left.pih3_refine_steps, p.values.pih3_refine_steps ?? 2, `${p.id}: refine steps`);
+        assert.equal(left.pih3_refine_tail, p.values.pih3_refine_tail ?? 1, `${p.id}: refine tail`);
+    }
+}
+assert.deepEqual(REFINE_EXIT_RESETS, { pih3_refine_steps: 2, pih3_refine_tail: 1 });
+assert.deepEqual(presetValuesToApply(fast, byId("standard")), { ...REFINE_EXIT_RESETS, ...SOL_ATTN, ...byId("standard").values });
+assert.deepEqual(presetValuesToApply(fast, opt), { ...REFINE_EXIT_RESETS, ...opt.values }, "refine -> single-pass pi-H3 puts the refine widgets back");
+assert.deepEqual(presetValuesToApply(fast, byId("uf_fast_3p1")), byId("uf_fast_3p1").values, "refine -> refine: no resets");
+assert.deepEqual(presetValuesToApply(byId("uf_fast_3p1"), fast), { ...UF_EXIT_RESETS, ...fast.values }, "UltraFrame -> fast applies the UltraFrame exit resets");
 
 // Standard keeps its exact values
 const standard = byId("standard");

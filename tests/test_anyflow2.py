@@ -565,6 +565,47 @@ class AnyFlow2Pass1EarlyStop(unittest.TestCase):
         self.assertIn("AnyFlow 2.0 only", NODE_SRC)
 
 
+class Pih3SharedModelStaysHot(unittest.TestCase):
+    """pi-H3 1.5 DWD 4+1: pass 1 and the DWD refine use one cached (base, adapter, keep_dwd, key) model, so it is not unloaded between them."""
+
+    @staticmethod
+    def engine(steps, refine_steps, refine, version="1.5 DWD"):
+        adapters = {2: "a2.safetensors", 4: "a4.safetensors"}
+        ns = _engine_ns({"pih3_adapter_file": lambda s, v: adapters[int(s)]})
+        Engine = _methods(ns, "_pih3_pass1_is_the_refine_model")
+        e = Engine()
+        e.pih3_steps, e.pih3_refine_steps, e.pih3_refine, e.pih3_version = steps, refine_steps, refine, version
+        return e
+
+    def test_same_adapter_with_refine_keeps_the_model_hot(self):
+        self.assertTrue(self.engine(4, 4, True)._pih3_pass1_is_the_refine_model())
+
+    def test_different_adapter_or_no_refine_still_unloads(self):
+        self.assertFalse(self.engine(4, 2, True)._pih3_pass1_is_the_refine_model())
+        self.assertFalse(self.engine(4, 4, False)._pih3_pass1_is_the_refine_model())
+
+    def test_render_clip_skips_the_unload_for_it(self):
+        self.assertIn("if not uf_two_pass and not self._pih3_pass1_is_the_refine_model():\n", ENGINE_SRC)
+        i = ENGINE_SRC.index("if not uf_two_pass and not self._pih3_pass1_is_the_refine_model():")
+        self.assertIn("self._unload_pih3()", ENGINE_SRC[i:i + 400])
+
+    def test_cache_keys_match_between_pass1_and_refine(self):
+        # initialize_pih3_model: keep_dwd when the refine adapter equals pass 1's; both build (base, adapter, True, adapter_key)
+        self.assertIn("keep_dwd = bool(keep_head) or (self.pih3_refine and adapter == pih3_adapter_file(self.pih3_refine_steps, self.pih3_version))",
+                      ENGINE_SRC)
+        self.assertEqual(ENGINE_SRC.count('key = (self.pih3_base_file, adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))'), 1)
+        self.assertEqual(ENGINE_SRC.count('key = (self.pih3_base_file, adapter, True, getattr(self, "pih3_adapter_key", ""))'), 1)
+
+    def test_preset_recipe_and_two_pass_shape(self):
+        preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
+        block = preset[preset.index('id: "pih3_fast_4p1"'):preset.index('id: "standard"')]
+        for needle in ("pih3_steps: 4,", "pih3_refine_steps: 4,", "pih3_refine_tail: 1,", 'pih3_version: "1.5 DWD"', "pass2_engine: REFINE",
+                       "upscaler_model: UF_LMS", 'pass2_resolution: "1280x720"'):
+            self.assertIn(needle, block)
+        recipes = (ROOT / "pih3_recipes.py").read_text(encoding="utf-8")
+        self.assertIn('"1.5 DWD 4-step clean audio + balanced look + prompt boost (opt_v2_prompt)":', recipes)
+
+
 class UltraFrameRefineIsolation(unittest.TestCase):
     """AnyFlow 2.0 pass 1 + UltraFrame refine: the refine model loads from pih3_base_file at audio shift 6.0 and never sees the AnyFlow head."""
 

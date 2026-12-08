@@ -3860,6 +3860,12 @@ class MasterEngine:
         except Exception as exc:
             _LOG.warning("pi-H3: activation_probe could not write its map (%s)", exc)
 
+    def _pih3_pass1_is_the_refine_model(self):
+        """True when the pi-H3 refine's (base, adapter, keep_dwd, adapter-key) cache entry IS the pass-1 model (same adapter file on both
+        passes, e.g. 1.5 DWD 4+1): the model stays hot between the passes instead of being unloaded and reloaded."""
+        return bool(self.pih3_refine and pih3_adapter_file(self.pih3_steps, self.pih3_version)
+                    == pih3_adapter_file(self.pih3_refine_steps, self.pih3_version))
+
     def _unload_pih3(self):
         """Evict ONLY the pi-H3 model from the GPU, so it and the base model are never resident together."""
         self._unload_pass1_model(self.pih3_raw, "pi-H3")
@@ -5525,8 +5531,9 @@ class MasterEngine:
             elif self.pih3_mode and pass2_enabled:
                 if self.pih3_refine:
                     self._discard_dwd_stash()
-                if not uf_two_pass:
-                    # UltraFrame two-pass: pass 1 and pass 2 share one cached (base, adapter, adapter-key) model, which stays hot
+                if not uf_two_pass and not self._pih3_pass1_is_the_refine_model():
+                    # UltraFrame two-pass / any pi-H3 refine on the same adapter as pass 1: pass 1 and pass 2 share one cached
+                    # (base, adapter, keep_dwd, adapter-key) model, which stays hot
                     self._unload_pih3()
 
         if not pass2_enabled:
