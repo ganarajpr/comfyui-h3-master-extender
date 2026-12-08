@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS } from "../web/presets.js";
+import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET } from "../web/presets.js";
 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
@@ -144,8 +144,23 @@ assert(/^Pika H3 flex ref2va LoRA \(6 steps/.test(hybrid.hint) && !hybrid.hint.i
 const ANYFLOW2 = "h3\\AnyFlow2-H3-Ref2VA-33B-4step.pt";
 const af = byId("anyflow2_uf_refine");
 assert.deepEqual(af.values, {
-    ...hybrid.values, accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, pdd_nfe: "4",
-}, "anyflow2_uf_refine = pika_uf_refine with AnyFlow 2.0 / 4 steps");
+    ...hybrid.values, accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, pdd_nfe: "4", pass2_audio: "pass 1",
+}, "anyflow2_uf_refine = pika_uf_refine with AnyFlow 2.0 / 4 steps, keeping pass 1's audio");
+assert.equal(af.values.pass2_audio, "pass 1");
+assert(af.hint.includes("pass2_audio = pass 1"), "hint mentions the kept AnyFlow audio");
+assert.deepEqual(PASS2_AUDIO_RESET, { pass2_audio: "pass 2 (refined)" });
+assert.equal(inputs.pass2_audio.options.includes("pass 1") && inputs.pass2_audio.options.includes("pass 2 (refined)"), true);
+for (const p of MASTER_PRESETS) if (p.id !== "anyflow2_uf_refine") assert(!("pass2_audio" in p.values), `${p.id}: does not set pass2_audio`);
+for (const p of MASTER_PRESETS) {
+    if (p.id === af.id) continue;
+    assert.equal(presetValuesToApply(af, p).pass2_audio, "pass 2 (refined)", `af -> ${p.id} resets pass2_audio`);
+    assert.equal(presetValuesToApply(p, af).pass2_audio, "pass 1", `${p.id} -> af sets pass 1`);
+    // no stale "pass 1" after leaving: the node ends on "pass 2 (refined)"
+    const node = { ...af.values, ...presetValuesToApply(af, p) };
+    assert.equal(node.pass2_audio, "pass 2 (refined)");
+    // and the other presets never reset it when they were not on af
+    if (p.id !== "anyflow2_single") assert(!("pass2_audio" in presetValuesToApply(byId("standard"), p)) || p.id === af.id);
+}
 assert.equal(af.values.pass1_resolution, "608x352 (16:9)");
 assert.equal(af.values.pass2_resolution, "1280x720");
 assert.equal(af.values.pih3_refine_tail, 1);
@@ -156,7 +171,7 @@ for (const u of [...ufs, hybrid]) {
         assert.equal(matchPreset((n) => node[n])?.id, to.id, `${from.id} -> ${to.id}`);
     }
 }
-assert.deepEqual(presetValuesToApply(af, byId("standard")), { ...UF_EXIT_RESETS, ...byId("standard").values });
+assert.deepEqual(presetValuesToApply(af, byId("standard")), { ...PASS2_AUDIO_RESET, ...UF_EXIT_RESETS, ...byId("standard").values });
 
 // AnyFlow 2.0 single pass: 720p, no pass 2, Sol-Attn, decoded through the video VAE
 const single = byId("anyflow2_single");

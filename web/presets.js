@@ -89,9 +89,10 @@ export const MASTER_PRESETS = [
         id: "anyflow2_uf_refine",
         group: "primary",
         label: "AnyFlow 2.0 + UltraFrame Refine (4+1)",
-        hint: "AnyFlow 2.0 H3 Ref2VA (4 steps, euler, audio shift 3) at 608x352 for pass 1, 3D latent upscale, then 1-step UltraFrame DWD refine at 1280x720 (no VAE decode) with the v3 clean chain polish. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
+        hint: "AnyFlow 2.0 H3 Ref2VA (4 steps, euler, audio shift 3) at 608x352 for pass 1, 3D latent upscale, then 1-step UltraFrame DWD refine at 1280x720 (no VAE decode) with the v3 clean chain polish. Keeps Pass 1's AnyFlow 2.0 audio (pass2_audio = pass 1) so UltraFrame's audio shift 6 does not re-noise the voices. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
+            pass2_audio: "pass 1",
             accel_mode: "AnyFlow 2.0",
             turbo_lora: ANYFLOW2,
             turbo_lora_strength: 1,
@@ -173,10 +174,14 @@ export function presetSelectEntries(matched, presets = MASTER_PRESETS) {
 
 // The widget values to write when `target` is picked while `previous` (the preset the widgets matched, or null) was showing:
 // leaving an UltraFrame preset first puts back the widgets the target does not set itself, then the target's own values.
+// pass2_audio "pass 1" (set by anyflow2_uf_refine) must never stay on after leaving it for a preset that does not set pass2_audio itself.
+export const PASS2_AUDIO_RESET = { pass2_audio: "pass 2 (refined)" };
+
 export function presetValuesToApply(previous, target) {
     const leavingUf = previous && previous.values.pih3_version === UF && target.values.pih3_version !== UF;
     const leavingSol = previous && previous.values.sparse_method === "sol-attn" && target.values.sparse_method !== "sol-attn";
-    return { ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
+    const leavingP1Audio = previous && previous.values.pass2_audio === "pass 1" && target.values.pass2_audio === undefined;
+    return { ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
 }
 
 const same = (a, b) => (typeof b === "number" ? Number(a) === b : typeof b === "boolean" ? a === b : String(a) === String(b));
