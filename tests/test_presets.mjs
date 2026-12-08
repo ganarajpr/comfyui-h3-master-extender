@@ -5,7 +5,7 @@ import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 // The dropdown is exactly five presets, all primary: the four benchmarked UltraFrame configurations and Standard (Pika + DMAD).
-const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "standard"];
+const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "standard"];
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), IDS, "exact dropdown order");
 assert(MASTER_PRESETS.every(p => p.group === "primary"), "all primary");
 const REMOVED = ["standard_sol", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost",
@@ -17,6 +17,7 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     uf_best_photoreal_2p2_dense10: "UltraFrame · Best Photoreal (2+2 Dense10) · ~88 s",
     uf_allrounder_2p2: "UltraFrame · All-Rounder (2+2) · ~74 s",
     uf_fast_3p1: "UltraFrame · Fast (3+1) · ~62 s",
+    pika_uf_refine: "Pika + UltraFrame Refine (6+1) · ~68 s",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
 for (const p of MASTER_PRESETS) {
@@ -88,7 +89,9 @@ const REFINE = "pi-H3 refine (DWD, no VAE decode)";
 const UF_V2 = "UltraFrame · v3 clean chain + polish (recommended)";
 const UF_V2_REAL = "UltraFrame · v3 clean chain + RealismSlider (photoreal)";
 const byId = (id) => MASTER_PRESETS.find(p => p.id === id);
-const ufs = MASTER_PRESETS.filter(p => p.values.pih3_version === UF);
+const ufsAll = MASTER_PRESETS.filter(p => p.values.pih3_version === UF);
+assert.deepEqual(ufsAll.map(p => p.id), [...IDS.slice(0, 4), "pika_uf_refine"]);
+const ufs = ufsAll.filter(p => p.id !== "pika_uf_refine");          // the pure UltraFrame presets: pi-H3 pass 1 + pi-H3 refine
 assert.deepEqual(ufs.map(p => p.id), IDS.slice(0, 4));
 for (const p of ufs) {
     const v = p.values;
@@ -106,6 +109,34 @@ for (const [id, tail, sparse, recipe] of [["uf_best_2p2_dense10", 2, DENSE10, UF
 }
 assert.deepEqual({ ...byId("uf_best_photoreal_2p2_dense10").values, pih3_recipe: UF_V2 }, byId("uf_best_2p2_dense10").values, "photoreal = best + the RealismSlider recipe");
 assert.deepEqual({ ...byId("uf_fast_3p1").values, pih3_refine_tail: 2 }, byId("uf_allrounder_2p2").values, "fast = all-rounder with tail 1");
+
+// Pika + UltraFrame Refine: Pika (Turbo LoRA, 6 steps) pass 1, 3D latent upscale, 1-step UltraFrame DWD refine pass 2
+const hybrid = byId("pika_uf_refine");
+assert.equal(hybrid.group, "primary");
+assert.deepEqual(hybrid.values, {
+    ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
+    accel_mode: "Turbo LoRA", turbo_lora: "h3\\pika_h3_flex_ref2va_comfy_bf16.safetensors", turbo_lora_strength: 1, pdd_nfe: "6",
+    turbo_sampler: "euler", turbo_scheduler: "simple", pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720",
+    upscaler_model: "h3_upscaler_lms_v0.1.safetensors", pass2_engine: REFINE, pih3_version: UF, pih3_base_file: UF_BASE,
+    pih3_refine_steps: 4, pih3_refine_tail: 1, pih3_recipe: UF_V2,
+    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
+}, "hybrid values");
+assert(!("pih3_steps" in hybrid.values), "pass 1 is the Turbo LoRA: pih3_steps does not apply");
+assert(!("shift_audio" in hybrid.values));
+assert(/^Pika H3 flex ref2va LoRA \(6 steps/.test(hybrid.hint) && !hybrid.hint.includes("\n"));
+{
+    // leaving it for Standard (a non-UltraFrame preset) applies the UltraFrame exit resets under Standard's own values
+    const out = presetValuesToApply(hybrid, byId("standard"));
+    assert.deepEqual(out, { ...UF_EXIT_RESETS, ...byId("standard").values });
+    // between it and every pure UltraFrame preset, in both directions, each lands exactly on the target
+    for (const u of ufs) {
+        for (const [from, to] of [[hybrid, u], [u, hybrid]]) {
+            const node = { ...from.values, ...presetValuesToApply(from, to) };
+            assert.equal(matchPreset((n) => node[n])?.id, to.id, `${from.id} -> ${to.id}`);
+        }
+    }
+    assert.deepEqual(presetValuesToApply(byId("uf_fast_3p1"), hybrid), hybrid.values, "UltraFrame -> hybrid sets its own values (no resets)");
+}
 
 // Standard keeps its exact values
 const standard = byId("standard");

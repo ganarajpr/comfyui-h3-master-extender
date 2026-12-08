@@ -658,10 +658,10 @@ class UnityGain(unittest.TestCase):
         node = next(n for n in fn.body if isinstance(n, ast.If) and "pih3_is_ultraframe" in ast.unparse(n.test))
         return compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), "pdd_pure_engine.py", "exec")
 
-    def run_snippet(self, stab, version=UF, pih3=True):
+    def run_snippet(self, stab, version=UF, pih3=True, refine=False):
         mem, last = _frames(t=1, seed=3, tex_amp=0.5), _frames(t=1, seed=4, tex_amp=0.5)
         mem0, last0 = mem.clone(), last.clone()
-        ns = {"self": types.SimpleNamespace(pih3_mode=pih3, pih3_version=version, chain_overlap_stab=stab), "uf_overlap": ufo,
+        ns = {"self": types.SimpleNamespace(pih3_mode=pih3, pih3_refine=refine, pih3_version=version, chain_overlap_stab=stab), "uf_overlap": ufo,
               "pih3_is_ultraframe": NS["pih3_is_ultraframe"], "memory_frame": mem, "last_frame_guide": last}
         exec(self.render_clip_snippet(), ns)
         return mem, last, mem0, last0, ns
@@ -822,6 +822,113 @@ class ZeroAnchoredChroma(unittest.TestCase):
         self.assertGreater(info2["hf_a"], 0.0)
         self.assertLess(info2["post_lap_v"], info2["pre_hf_lap_v"])
         self.assertGreaterEqual(info2["post_lap_v"], info2["ref_lap_v"])
+
+
+class MixedPikaUltraFrameRefine(unittest.TestCase):
+    """Pika (Turbo LoRA) pass 1 + UltraFrame pi-H3 pass 2: the UltraFrame pieces must follow the REFINE, not only pass 1."""
+
+    @staticmethod
+    def init_block():
+        start = SRC.index('        _stab = self.pih3_adapter_opts.pop("chain_overlap_stab", None) or {}')
+        end = SRC.index("        self._uf_prev_tail = None", start)
+        import textwrap
+        return "def f(self):\n" + textwrap.indent(textwrap.dedent(SRC[start:end]), "    ") + "    return self.chain_overlap_stab\n"
+
+    def stab(self, mode, refine, version=UF, opts=None):
+        ns = {"pih3_is_ultraframe": NS["pih3_is_ultraframe"], "UF_DEFAULT_CHAIN_STAB": NS["UF_DEFAULT_CHAIN_STAB"], "uf_overlap": ufo}
+        exec(self.init_block(), ns)
+        me = types.SimpleNamespace(pih3_adapter_opts=dict(opts or {}), pih3_mode=mode, pih3_refine=refine, pih3_version=version)
+        return ns["f"](me), me
+
+    def test_turbo_pass1_with_an_ultraframe_refine_gets_the_default_stabilizer(self):
+        cfg, me = self.stab(mode=False, refine=True)                 # accel_mode "Turbo LoRA" + pass2_engine = pi-H3 refine + UltraFrame
+        self.assertEqual(cfg, NS["UF_DEFAULT_CHAIN_STAB"])
+        self.assertIsNot(cfg, NS["UF_DEFAULT_CHAIN_STAB"], "a copy")
+        self.assertNotIn("chain_overlap_stab", me.pih3_adapter_opts, "popped before the adapter cache key")
+        # the pure UltraFrame mode (pass 1 on pi-H3) is unchanged
+        self.assertEqual(self.stab(mode=True, refine=False)[0], NS["UF_DEFAULT_CHAIN_STAB"])
+        self.assertEqual(self.stab(mode=True, refine=True)[0], NS["UF_DEFAULT_CHAIN_STAB"])
+
+    def test_explicit_false_and_other_cases_stay_off(self):
+        self.assertIsNone(self.stab(mode=False, refine=True, opts={"chain_overlap_stab": {"enabled": False}})[0])
+        self.assertIsNone(self.stab(mode=False, refine=False)[0])                                  # neither pass is pi-H3
+        self.assertIsNone(self.stab(mode=False, refine=True, version="1.5 DWD")[0])                # not UltraFrame: off by default
+        self.assertIsNone(self.stab(mode=False, refine=True, version="1.0 DWD")[0])
+
+    def test_explicit_true_enables_the_legacy_lut_for_a_refine_only_engine(self):
+        cfg, _ = self.stab(mode=False, refine=True, opts={"chain_overlap_stab": {"enabled": True, "lut_hf": True, "hf_max": 0.35, "xfade_frames": 12}})
+        self.assertEqual((cfg["lut_hf"], cfg["hf_max"], cfg["xfade_frames"]), (True, 0.35, 12))
+
+    def test_feedback_ref_softening_follows_the_refine_too(self):
+        stab = dict(NS["UF_DEFAULT_CHAIN_STAB"])
+        helper = UnityGain()
+        mem, last, mem0, last0, ns = helper.run_snippet(stab, UF, pih3=False, refine=True)
+        self.assertTrue(torch.equal(mem, mem0) and torch.equal(last, last0), "the caller's tensors are untouched")
+        self.assertIsNot(ns["memory_frame"], mem)
+        self.assertIsNot(ns["last_frame_guide"], last)
+        self.assertLess(ufo.lap_variance(ns["memory_frame"]), ufo.lap_variance(mem))
+        self.assertLess(ufo.lap_variance(ns["last_frame_guide"]), ufo.lap_variance(last))
+        mem, last, _, _, ns = helper.run_snippet(stab, UF, pih3=False, refine=False)            # neither pass pi-H3: untouched
+        self.assertIs(ns["memory_frame"], mem)
+        self.assertIs(ns["last_frame_guide"], last)
+        mem, last, _, _, ns = helper.run_snippet(stab, "1.5 DWD", pih3=False, refine=True)
+        self.assertIs(ns["memory_frame"], mem)
+        mem, last, _, _, ns = helper.run_snippet(None, UF, pih3=False, refine=True)
+        self.assertIs(ns["memory_frame"], mem)
+        self.assertIn("(self.pih3_mode or self.pih3_refine) and pih3_is_ultraframe", SRC)
+
+    def refine_method(self):
+        tree = ast.parse(SRC)
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
+        fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "initialize_pih3_refine_model")
+        pack = types.SimpleNamespace(LakonLabAdapterLoader=object, get_dwd_pixels=lambda *a: None)
+        ns = dict(NS)
+        ns.update({"_pih3_pack": lambda: pack, "cache_pih3_model": lambda key, loader: (("patched", key), True),
+                   "load_pih3_model": lambda *a, **k: None, "_PIH3_BASE_CACHE": {}, "_LOG": logging.getLogger("t"),
+                   "pih3_missing_pack_error": lambda: RuntimeError("no pack")})
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+        return ns["initialize_pih3_refine_model"]
+
+    def engine(self, version, shift_audio):
+        calls = []
+        me = types.SimpleNamespace(pih3_refine_model=None, initialize_model=lambda: None, pih3_base_file="base.safetensors", pih3_refine_steps=4,
+                                   pih3_version=version, pih3_refine_tail=1, shift_audio=shift_audio, pih3_adapter_key="", pih3_adapter_opts=None)
+        me._apply_sigma_shift = lambda model, shift_audio=None: (calls.append(shift_audio), model)[1]
+        me._finish_model = lambda model, pih3=False: ("finished", model)
+        return me, calls
+
+    def test_ultraframe_refine_gets_its_trained_audio_shift_even_with_a_turbo_pass1(self):
+        fn = self.refine_method()
+        me, calls = self.engine(UF, shift_audio=3.0)                  # Turbo LoRA pass 1 runs at audio shift 3
+        out = fn(me)
+        self.assertEqual(calls, [6.0])
+        self.assertEqual(out[0], "finished")
+        self.assertIs(fn(me), out, "cached after the first call")
+        self.assertEqual(calls, [6.0])
+        for version in ("1.0 DWD", "1.5 DWD"):
+            me2, calls2 = self.engine(version, shift_audio=3.0)
+            fn(me2)
+            self.assertEqual(calls2, [3.0], version)                  # the other versions keep their 3.0
+
+    def test_apply_sigma_shift_override(self):
+        tree = ast.parse(SRC)
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
+        fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_apply_sigma_shift")
+        seen = []
+
+        class Shift:
+            @staticmethod
+            def execute(model, shift_video, shift_audio):
+                seen.append((shift_video, shift_audio))
+                return (model,)
+        ns = {"MiniMaxH3SigmaShift": Shift, "_LOG": logging.getLogger("t")}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+        me = types.SimpleNamespace(shift_video=12.0, shift_audio=3.0)
+        ns["_apply_sigma_shift"](me, "m")
+        ns["_apply_sigma_shift"](me, "m", shift_audio=6)
+        ns["_apply_sigma_shift"](me, "m", shift_audio=None)
+        self.assertEqual(seen, [(12.0, 3.0), (12.0, 6.0), (12.0, 3.0)])
+        self.assertIn("pih3_shift_audio_for(self.pih3_version)", SRC)
 
 
 class IntraWindowCuts(unittest.TestCase):

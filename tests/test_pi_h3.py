@@ -697,7 +697,7 @@ class Wiring(unittest.TestCase):
         # founder 2026-11-30: pi-H3 + Sol is the default for the pi-H3 options (piFlow workflows/pi-H3-DWD.json values)
         self.assertIn('PIH3_SPARSE = {"tau": 1.0, "start": 0.0, "dense_blocks": "0, 1", "sink": "exact_kv_and_rows"}', self.engine)
         self.assertIn("self.pih3_model = self._finish_model(shifted, tst=True, pih3=True)", self.engine)
-        self.assertIn("self.pih3_refine_model = self._finish_model(self._apply_sigma_shift(patcher), pih3=True)", self.engine)
+        self.assertIn("self.pih3_refine_model = self._finish_model(self._apply_sigma_shift(patcher, shift_audio=pih3_shift_audio_for(self.pih3_version)), pih3=True)", self.engine)
         self.assertIn('pih3 = bool(pih3) and method == "sol-attn"', self.engine)  # sla / vsa follow the panel
         self.assertIn('cfg = self._pih3_sparse_settings() if pih3 else self._sparse_settings()', self.engine)
         self.assertIn('PIH3_SPARSE["dense_blocks"] if blocks is None or str(blocks).strip().lower() == "auto"', self.engine)

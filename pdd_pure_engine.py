@@ -3040,12 +3040,12 @@ class MasterEngine:
         if _stab_on is None:
             _stab_on = pih3_is_ultraframe(self.pih3_version)
         self.chain_overlap_stab = None
-        if self.pih3_mode and _stab.get("enabled") is None and _stab_on:
+        if (self.pih3_mode or self.pih3_refine) and _stab.get("enabled") is None and _stab_on:
             # UltraFrame default (pure DWD_Ultraframe chains cleanly): LUT-only stabilizer (hf_max 0: no Gaussian blur) plus the 4-frame
             # boundary crossfade, which also makes the disk join force shift 0 and skip the legacy photometric fix so the 2 conditioned
             # overlap frames never strobe
             self.chain_overlap_stab = dict(UF_DEFAULT_CHAIN_STAB)
-        elif self.pih3_mode and _stab_on:
+        elif (self.pih3_mode or self.pih3_refine) and _stab_on:
             self.chain_overlap_stab = {"lut_hf": bool(_stab.get("lut_hf", True)),
                                        "hf_radius": _stab.get("hf_radius", uf_overlap.DEFAULT_HF_RADIUS),
                                        "hf_max": _stab.get("hf_max", uf_overlap.DEFAULT_HF_MAX),
@@ -3154,12 +3154,14 @@ class MasterEngine:
         self.pass1_sigmas = sigmas_p1
         return self.prepared_model, self.pass1_sigmas
 
-    def _apply_sigma_shift(self, model):
+    def _apply_sigma_shift(self, model, shift_audio=None):
+        """SigmaShift with this engine's shifts; `shift_audio` overrides the audio shift for one model (UltraFrame pass 2 needs its trained 6.0
+        even when pass 1 is a Turbo LoRA that runs at 3.0)."""
         try:
             res_shift = MiniMaxH3SigmaShift.execute(
                 model,
                 shift_video=self.shift_video,
-                shift_audio=self.shift_audio,
+                shift_audio=self.shift_audio if shift_audio is None else float(shift_audio),
             )
             return res_shift[0] if hasattr(res_shift, "__getitem__") else getattr(res_shift, "result", [model])[0]
         except Exception as e:
@@ -3311,7 +3313,7 @@ class MasterEngine:
                   self.pih3_refine_tail,
                   ", model already loaded" if hit else "")
         self.pih3_refine_raw = patcher
-        self.pih3_refine_model = self._finish_model(self._apply_sigma_shift(patcher), pih3=True)
+        self.pih3_refine_model = self._finish_model(self._apply_sigma_shift(patcher, shift_audio=pih3_shift_audio_for(self.pih3_version)), pih3=True)
         return self.pih3_refine_model
 
     # ------------------------------------------------------------------
@@ -5097,7 +5099,7 @@ class MasterEngine:
         continuity_keys = set()      # ref_images slots injected by continuity (memory picture, last-frame guide): never codec-pruned
         # DWD-sharpened frames fed back as reference pictures amplify high-frequency carving clip after clip (chain_memory + identity continuity):
         # under the UltraFrame stabilizer the continuity COPIES (never the caller's tensors or user pictures) are softened a little.
-        if (self.pih3_mode and pih3_is_ultraframe(self.pih3_version) and getattr(self, "chain_overlap_stab", None) is not None
+        if ((self.pih3_mode or self.pih3_refine) and pih3_is_ultraframe(self.pih3_version) and getattr(self, "chain_overlap_stab", None) is not None
                 and self.chain_overlap_stab.get("lut_hf", True)):
             if memory_frame is not None:
                 memory_frame = uf_overlap.soften_feedback_ref(memory_frame, radius=0.6, alpha=0.25)
