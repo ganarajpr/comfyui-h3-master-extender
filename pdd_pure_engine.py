@@ -3622,14 +3622,14 @@ class MasterEngine:
                 nan = float("nan")
                 if applied and mode == "overlap_sensor_ycbcr":
                     # A cut or a chain-memory join: the generator's own gain is calibrated from the conditioned overlap and cancelled.
-                    _LOG.info("Clip %d: overlap stabilizer: cut overlap-sensor calibration (ovl_mad=%.3f, gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f, lapV %.1f->%.1f)",
-                              clip_index + 1, info.get("ovl_mad", nan), g("gamma"), g("c_gain"), g("cb_gain"), g("cr_gain"),
+                    _LOG.info("Clip %d: overlap stabilizer: cut overlap-sensor calibration (ovl_mad=%.3f, gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f, hf_a=%.2f, lapV %.1f->%.1f)",
+                              clip_index + 1, info.get("ovl_mad", nan), g("gamma"), g("c_gain"), g("cb_gain"), g("cr_gain"), info.get("hf_a", 0.0),
                               info.get("ref_lap_v", nan), info.get("post_lap_v", nan))
                 elif applied and mode == "smooth_ycbcr":
                     _LOG.info("Clip %d: overlap stabilizer: smooth YCbCr seam match (gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f, ovl_mad=%.3f, "
-                              "ovl/body Y=%.2f/%.2f std=%.2f/%.2f, lapV %.1f/%.1f)", clip_index + 1, g("gamma"), g("c_gain"), g("cb_gain"), g("cr_gain"),
+                              "ovl/body Y=%.2f/%.2f std=%.2f/%.2f, hf_a=%.2f, lapV %.1f/%.1f)", clip_index + 1, g("gamma"), g("c_gain"), g("cb_gain"), g("cr_gain"),
                               info.get("ovl_mad", nan), info.get("ovl_ym", nan), info.get("body_ym", nan), info.get("ovl_ys", nan),
-                              info.get("body_ys", nan), info.get("ref_lap_v", nan), info.get("post_lap_v", nan))
+                              info.get("body_ys", nan), info.get("hf_a", 0.0), info.get("ref_lap_v", nan), info.get("post_lap_v", nan))
                 elif applied:
                     _LOG.info("Clip %d: overlap stabilizer: LUT + HF attenuation %.3f (lapV src %.1f ref %.1f target %.1f)", clip_index + 1,
                               info["hf_a"], info["src_lap_v"], info["ref_lap_v"], info["target_lap_v"])

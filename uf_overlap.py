@@ -228,9 +228,12 @@ def _overlap_sensor_grade(pixels, prev_tail, overlap, info):
     if src_stats is None or ref_stats is None:
         return fail("overlap sensor: no stats")
     ref_lv = lap_variance(ref_ovl)
-    params = _apply_ycbcr_grade_inplace(pixels, src_stats, ref_stats, src_ovl, overlap=0, chroma_str=1.0, luma_str=0.85, ramp_frames=0)
-    info.update(applied=True, hf_a=0.0, mode="overlap_sensor_ycbcr", ref_lap_v=ref_lv,
-                post_lap_v=lap_variance(pixels[SKIP_FRAMES:stop]), **params)
+    # The conditioned overlap is trimmed from the output: the kept clip is the new shot's body, where only BODY_PERSISTENCE of the measured
+    # boost persists, uniformly (the zero-anchored chroma gain cannot tint neutrals).
+    params = _apply_ycbcr_grade_inplace(pixels, src_stats, ref_stats, src_ovl, overlap=0, chroma_str=1.0, luma_str=1.0, ramp_frames=0,
+                                        body_persistence=BODY_PERSISTENCE, ease_start=0, ease_frames=0)
+    hf_a, pre_lv, post_lv = _apply_gated_hf_cap(pixels, pixels[SKIP_FRAMES:stop], ref_lv)
+    info.update(applied=True, hf_a=hf_a, mode="overlap_sensor_ycbcr", ref_lap_v=ref_lv, pre_hf_lap_v=pre_lv, post_lap_v=post_lv, **params)
     return info
 
 
@@ -332,10 +335,17 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
                     info["ovl_ym"], info["ovl_ys"] = o_stats["ym"], o_stats["ys"]
         info["body_ym"], info["body_ys"] = src_stats["ym"], src_stats["ys"]
         ref_lv = lap_variance(ref)
-        params = _apply_ycbcr_grade_inplace(pixels, src_stats, ref_stats, src, overlap=0, chroma_str=1.0, luma_str=1.0, ramp_frames=0)
+        body_win = info.get("window") == "body"
+        # Full unity cancellation where it was measured (the fit window), relaxing over SEAM_EASE_FRAMES to the BODY_PERSISTENCE share that
+        # still holds at the clip's end. Tiny clips (overlap window) keep the plain full correction.
+        params = _apply_ycbcr_grade_inplace(pixels, src_stats, ref_stats, src, overlap=0, chroma_str=1.0, luma_str=1.0, ramp_frames=0,
+                                            body_persistence=BODY_PERSISTENCE if body_win else 1.0,
+                                            ease_start=overlap + CLEAN_GUARD + CLEAN_FIT_FRAMES if body_win else 0,
+                                            ease_frames=SEAM_EASE_FRAMES if body_win else 0)
         info.update(applied=True, hf_a=0.0, mode="smooth_ycbcr", lut_skipped=False, ref_lap_v=ref_lv, **params)
-        if info.get("window") == "body":
-            info["post_lap_v"] = lap_variance(pixels[overlap + CLEAN_GUARD:min(T, overlap + CLEAN_FIT_FRAMES + CLEAN_GUARD)])
+        if body_win:
+            hf_a, pre_lv, post_lv = _apply_gated_hf_cap(pixels, pixels[overlap + CLEAN_GUARD:min(T, overlap + CLEAN_FIT_FRAMES + CLEAN_GUARD)], ref_lv)
+            info.update(hf_a=hf_a, pre_hf_lap_v=pre_lv, post_lap_v=post_lv)
         return info
     sh, rh = _histograms(src), _histograms(ref)
     luts = np.stack([fit_cdf_lut(sh[c], rh[c]) for c in range(3)])
@@ -389,7 +399,7 @@ def _ycbcr_to_rgb(y, cb, cr):
 def compute_body_grade_stats(frames, max_samples=16):
     """Luma and chroma statistics of a clip's body: up to `max_samples` evenly spaced frames of (T, H, W, 3) in [0, 1]. Chroma stats use
     the non-black pixels (y > 0.03; all pixels when fewer than 100 qualify) so deep shadows do not dilute them. Returns plain floats
-    {"ym", "ys", "cbm", "cbs", "crm", "crs"} or None for empty / non-finite / malformed input."""
+    {"ym", "ys", "cbm", "cbs", "crm", "crs", "cb_rms", "cr_rms"} or None for empty / non-finite / malformed input."""
     if frames is None or frames.ndim != 4 or frames.shape[-1] != 3 or int(frames.shape[0]) <= 0:
         return None
     sample = frames[_pick_indices(int(frames.shape[0]), int(max_samples))].to(_device()).float().clamp(0.0, 1.0)
@@ -402,7 +412,8 @@ def compute_body_grade_stats(frames, max_samples=16):
     cbv, crv = cb[mask], cr[mask]
     return {"ym": float(y.mean()), "ys": float(y.std(unbiased=False)),
             "cbm": float(cbv.mean()), "cbs": float(cbv.std(unbiased=False)),
-            "crm": float(crv.mean()), "crs": float(crv.std(unbiased=False))}
+            "crm": float(crv.mean()), "crs": float(crv.std(unbiased=False)),
+            "cb_rms": float((cbv * cbv).mean().sqrt()), "cr_rms": float((crv * crv).mean().sqrt())}
 
 
 def _clampf(x, lo, hi):
@@ -422,29 +433,65 @@ OVL_MATCH_MAX_MAD = 0.18   # stride-8 MAD between the clip's overlap and the pre
 OVL_TAIL_GUARD = 2         # skip the last overlap frames before the cut: the transition bleeds into them
 
 
-def _apply_ycbcr_grade_inplace(pixels, src, ref, probe, overlap=0, chroma_str=0.80, luma_str=0.45, ramp_frames=0, chunk=8):
+GRADE_CHROMA_RMS_MIN = 0.008   # a near-grayscale channel (RMS below this on either side) keeps gain 1.0: grayscale noise is never amplified
+BODY_PERSISTENCE = 0.72        # share (log-space) of the seam-measured correction that still holds at the clip's end: ~28 % of the jump measured
+                               # at the seam is a keyframe transient that decays over ~48 frames, ~72 % persists (measured on 3 checkpoints)
+SEAM_EASE_FRAMES = 48
+
+# Gated, sub-pixel sharpness cap: nothing at all unless the first generated frames came out clearly sharper than the previous clip's tail.
+SMOOTH_HF_TRIGGER_RATIO = 1.15
+SMOOTH_HF_TARGET_RATIO = 1.05
+SMOOTH_HF_RADIUS = 0.70
+SMOOTH_HF_MAX = 0.25
+
+
+def _apply_ycbcr_grade_inplace(pixels, src, ref, probe, overlap=0, chroma_str=0.80, luma_str=0.45, ramp_frames=0, chunk=8,
+                               body_persistence=1.0, ease_start=0, ease_frames=0):
     """Shared core of the smooth, black / white anchored YCbCr grade (body matcher AND the LUT-free seam match). `src` / `ref` are
     compute_body_grade_stats dicts of what is being fixed and what it should look like; `probe` = the frames `src` came from (for the
-    post-gamma contrast statistics). Chroma gets a clamped gain / shift toward `ref`, luma a gamma and contrast pull, both tapered to zero at
-    pure black / white. ramp_frames > 0: weight 0 before `overlap`, easing to 1 over ramp_frames frames after it. Returns the parameters."""
-    cb_gain = _clampf(ref["cbs"] / max(src["cbs"], 1e-4), GRADE_CHROMA_GAIN_LO, GRADE_CHROMA_GAIN_HI)
-    cr_gain = _clampf(ref["crs"] / max(src["crs"], 1e-4), GRADE_CHROMA_GAIN_LO, GRADE_CHROMA_GAIN_HI)
-    cb_shift = _clampf(ref["cbm"] - src["cbm"] * cb_gain, -GRADE_CHROMA_SHIFT_MAX, GRADE_CHROMA_SHIFT_MAX)
-    cr_shift = _clampf(ref["crm"] - src["crm"] * cr_gain, -GRADE_CHROMA_SHIFT_MAX, GRADE_CHROMA_SHIFT_MAX)
+    post-gamma contrast statistics).
+
+    Chroma is a pure ZERO-ANCHORED multiplicative gain (ratio of the chroma RMS values, clamped; grayscale channels keep 1.0): cb = 0 stays
+    exactly 0, so neutral whites / greys / shadows are never tinted. `chroma_str` is applied in log space (gain ** chroma_str). Luma gets a
+    gamma and contrast pull. Everything is tapered to zero at pure black / white.
+    ramp_frames > 0: weight 0 before `overlap`, easing to 1 over ramp_frames frames after it.
+    body_persistence < 1: the correction of frame t is raised to a power p(t): 1 up to `ease_start`, easing (half cosine) to body_persistence
+    over `ease_frames` frames, then constant (ease_frames 0: constant body_persistence everywhere). The seam correction then relaxes toward
+    the share that persists to the end of the clip instead of over-correcting it. Returns the parameters."""
+    def rms(d, k):
+        if k in d:
+            return float(d[k])
+        m, sd = (d["cbm"], d["cbs"]) if k == "cb_rms" else (d["crm"], d["crs"])
+        return math.hypot(m, sd)
+
+    def gain(k):
+        sr, rr = rms(src, k), rms(ref, k)
+        if sr < GRADE_CHROMA_RMS_MIN or rr < GRADE_CHROMA_RMS_MIN:
+            return 1.0
+        return _clampf(rr / sr, GRADE_CHROMA_GAIN_LO, GRADE_CHROMA_GAIN_HI)
+
+    cb_gain = gain("cb_rms") ** float(chroma_str)
+    cr_gain = gain("cr_rms") ** float(chroma_str)
     ym_t = src["ym"] + luma_str * (ref["ym"] - src["ym"])
     ys_t = src["ys"] + luma_str * (ref["ys"] - src["ys"])
     gamma = _clampf(math.log(_clampf(ym_t, 0.05, 0.95)) / math.log(_clampf(src["ym"], 0.05, 0.95)), GRADE_GAMMA_LO, GRADE_GAMMA_HI)
     dev = _device()
     pr = probe[_pick_indices(int(probe.shape[0]), 16)].to(dev).float().clamp(0.0, 1.0)
     yp = _rgb_to_ycbcr(pr)[0]
-    y1p = torch.where(yp > 0, yp.clamp(1e-4, 1.0).pow(gamma), yp)
-    y1_mean, y1_std = float(y1p.mean()), float(y1p.std(unbiased=False))
+    del pr
+
+    def y1_stats(g):
+        y1p = torch.where(yp > 0, yp.clamp(1e-4, 1.0).pow(g), yp)
+        return float(y1p.mean()), float(y1p.std(unbiased=False))
+
+    y1_mean, y1_std = y1_stats(gamma)
     c_gain = _clampf(ys_t / max(y1_std, 1e-4), GRADE_CONTRAST_LO, GRADE_CONTRAST_HI)
-    del pr, yp, y1p
 
     T = int(pixels.shape[0])
     ramp = int(ramp_frames)
     overlap = int(overlap)
+    bp = float(body_persistence)
+    ease_start, ease_frames = int(ease_start), int(ease_frames)
 
     def weight(t):
         if ramp <= 0:
@@ -455,26 +502,64 @@ def _apply_ycbcr_grade_inplace(pixels, src, ref, probe, overlap=0, chroma_str=0.
             return 0.5 - 0.5 * math.cos(math.pi * (t - overlap) / ramp)
         return 1.0
 
+    def persistence(t):
+        if ease_frames <= 0 or bp >= 1.0:
+            return bp
+        if t <= ease_start:
+            return 1.0
+        if t < ease_start + ease_frames:
+            return 1.0 + (bp - 1.0) * (0.5 - 0.5 * math.cos(math.pi * (t - ease_start) / ease_frames))
+        return bp
+
+    mean_cache = {}
+
+    def y1_mean_for(g):
+        key = round(g, 5)
+        if key not in mean_cache:
+            mean_cache[key] = y1_mean if abs(g - gamma) < 1e-9 else y1_stats(g)[0]
+        return mean_cache[key]
+
     for s0 in range(0, T, int(chunk)):
         e0 = min(T, s0 + int(chunk))
-        ws = [weight(t) for t in range(s0, e0)]
+        ts = range(s0, e0)
+        ws = [weight(t) for t in ts]
         if not any(w > 0.0 for w in ws):
             continue
+        ps = [persistence(t) for t in ts]
         w = torch.tensor(ws, dtype=torch.float32, device=dev).view(-1, 1, 1)
+        gam_t = torch.tensor([gamma ** p for p in ps], dtype=torch.float32, device=dev).view(-1, 1, 1)
+        cg_t = torch.tensor([c_gain ** p for p in ps], dtype=torch.float32, device=dev).view(-1, 1, 1)
+        cbg_t = torch.tensor([cb_gain ** p for p in ps], dtype=torch.float32, device=dev).view(-1, 1, 1)
+        crg_t = torch.tensor([cr_gain ** p for p in ps], dtype=torch.float32, device=dev).view(-1, 1, 1)
+        ym_t_frames = torch.tensor([y1_mean_for(gamma ** p) for p in ps], dtype=torch.float32, device=dev).view(-1, 1, 1)
         x = pixels[s0:e0].to(dev).float().clamp(0.0, 1.0)
         y, cb, cr = _rgb_to_ycbcr(x)
-        y1 = torch.where(y > 0, y.clamp(1e-4, 1.0).pow(gamma), y)          # exact 0 stays exactly 0
+        y1 = torch.where(y > 0, y.clamp(1e-4, 1.0).pow(gam_t), y)          # exact 0 stays exactly 0
         taper = (y1 / 0.06).clamp(0.0, 1.0) * ((1.0 - y1) / 0.06).clamp(0.0, 1.0)
-        y_target = (y1 + (y1 - y1_mean) * (c_gain - 1.0) * taper).clamp(0.0, 1.0)
+        y_target = (y1 + (y1 - ym_t_frames) * (cg_t - 1.0) * taper).clamp(0.0, 1.0)
         y_out = (y + w * (y_target - y)).clamp(0.0, 1.0)
-        cb_out = cb + (w * chroma_str) * ((cb * cb_gain + cb_shift) - cb) * taper
-        cr_out = cr + (w * chroma_str) * ((cr * cr_gain + cr_shift) - cr) * taper
+        cb_out = cb + w * (cb * (cbg_t - 1.0)) * taper                     # multiplicative: cb == 0 stays exactly 0
+        cr_out = cr + w * (cr * (crg_t - 1.0)) * taper
         out = _ycbcr_to_rgb(y_out, cb_out, cr_out).clamp_(0.0, 1.0)
         for i, wi in enumerate(ws):
             if wi > 0.0:                      # frames with weight 0 are never written back (bit-identical, no colour-space round trip)
                 pixels[s0 + i] = out[i].to(device=pixels.device, dtype=pixels.dtype)
         del x, y, cb, cr, y1, taper, y_target, y_out, cb_out, cr_out, out
-    return {"gamma": gamma, "c_gain": c_gain, "cb_gain": cb_gain, "cr_gain": cr_gain, "cb_shift": cb_shift, "cr_shift": cr_shift}
+    return {"gamma": gamma, "c_gain": c_gain, "cb_gain": cb_gain, "cr_gain": cr_gain, "cb_shift": 0.0, "cr_shift": 0.0,
+            "body_persistence": bp}
+
+
+def _apply_gated_hf_cap(pixels, probe_slice, ref_lv):
+    """Sub-pixel sharpness cap, only when the probe frames (a view into `pixels`) are clearly sharper than the reference: lapV above
+    SMOOTH_HF_TRIGGER_RATIO x ref is pulled toward SMOOTH_HF_TARGET_RATIO x ref (never below ref) with a tight 0.70 px blur blend of at most
+    SMOOTH_HF_MAX, applied to ALL frames. Returns (hf_a, lapV before, lapV after)."""
+    post_lv = lap_variance(probe_slice)
+    if ref_lv > 1e-3 and post_lv > ref_lv * SMOOTH_HF_TRIGGER_RATIO:
+        hf_a = fit_hf_attenuation(probe_slice, ref_lv * SMOOTH_HF_TARGET_RATIO, hf_radius=SMOOTH_HF_RADIUS, hf_max=SMOOTH_HF_MAX)
+        if hf_a > 0.0:
+            apply_hf_attenuation_inplace(pixels, hf_a, hf_radius=SMOOTH_HF_RADIUS)
+            return float(hf_a), post_lv, lap_variance(probe_slice)
+    return 0.0, post_lv, post_lv
 
 
 def match_body_grade_inplace(pixels, ref_stats, overlap=0, chroma_str=0.80, luma_str=0.45, max_luma_diff=BODY_GRADE_MAX_LUMA_DIFF,

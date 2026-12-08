@@ -202,9 +202,9 @@ class AdapterJson(unittest.TestCase):
 class LutOnly(unittest.TestCase):
     """hf_max <= 0: the LUT runs, no sharpness measure and no blur at all."""
 
-    def test_hf_max_zero_runs_the_lut_without_blurring(self):
+    def test_smooth_mode_blurs_only_through_the_gated_cap(self):
         ref = _frames(t=40, seed=1, tex_amp=0.02)
-        pix = _drift(_frames(t=60, seed=1, tex_amp=0.02), tint=(1.15, 1.05, 0.9), contrast=1.0)
+        pix = _drift(_frames(t=60, seed=1, tex_amp=0.02), tint=(1.15, 1.05, 0.9), contrast=1.0, sharpen=0.0)    # no sharpness gap to the tail
         calls = []
         saved = (ufo.gaussian_blur_frames, ufo.fit_hf_attenuation, ufo.apply_hf_attenuation_inplace)
         for name in ("gaussian_blur_frames", "fit_hf_attenuation", "apply_hf_attenuation_inplace"):
@@ -214,11 +214,11 @@ class LutOnly(unittest.TestCase):
             info = ufo.stabilize_dwd_overlap_frames(out, ref, 22, floor_lap_v=123.0, hf_radius=2.0, hf_max=0.0)
         finally:
             (ufo.gaussian_blur_frames, ufo.fit_hf_attenuation, ufo.apply_hf_attenuation_inplace) = saved
-        self.assertEqual(calls, [], "no blur, no HF fit, no HF apply")
+        self.assertEqual(calls, [], "lapV not above 1.15x the tail's: no blur, no HF fit, no HF apply")
         self.assertTrue(info["applied"])
         self.assertEqual(info["hf_a"], 0.0)
         self.assertNotIn("src_lap_v", info)
-        self.assertFalse(torch.equal(out, pix), "the LUT still changed the pixels")
+        self.assertFalse(torch.equal(out, pix), "the grade still changed the pixels")
         # the cast moves back toward the reference
         before = (pix[24:40].mean((0, 1, 2)) - ref[-16:].mean((0, 1, 2))).abs().max()
         after = (out[24:40].mean((0, 1, 2)) - ref[-16:].mean((0, 1, 2))).abs().max()
@@ -233,7 +233,7 @@ class LutOnly(unittest.TestCase):
         self.assertEqual(a["mode"], "smooth_ycbcr")
         self.assertNotIn("lut", a, "no 256-bin per-channel CDF LUT in the default mode")
         self.assertTrue(a["applied"])
-        self.assertEqual(a["hf_a"], 0.0)
+        self.assertTrue(0.0 <= a["hf_a"] <= ufo.SMOOTH_HF_MAX)
         for k in ("gamma", "c_gain", "cb_gain", "cr_gain"):
             self.assertIn(k, a)
         # the legacy hf_max > 0 branch still fits the anchored, clamped CDF LUT
@@ -249,7 +249,8 @@ class LutOnly(unittest.TestCase):
     def test_engine_logs_lut_only_and_skips_the_floor(self):
         self.assertIn('float(cfg.get("hf_max", 0.0)) > 0.0', SRC)
         self.assertIn("smooth YCbCr seam match (gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f, ovl_mad=%.3f, ", SRC)
-        self.assertIn("cut overlap-sensor calibration (ovl_mad=%.3f, gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f, lapV %.1f->%.1f)", SRC)
+        self.assertIn("cut overlap-sensor calibration (ovl_mad=%.3f, gamma=%.3f, c_gain=%.2f, cb_g=%.2f, cr_g=%.2f, hf_a=%.2f, lapV %.1f->%.1f)", SRC)
+        self.assertIn("ovl/body Y=%.2f/%.2f std=%.2f/%.2f, hf_a=%.2f, lapV %.1f/%.1f)", SRC)
 
 
 class ScenecutSafeSeam(unittest.TestCase):
@@ -363,7 +364,7 @@ class BodyGrade(unittest.TestCase):
 
     def test_stats_shape_validation_and_black_exclusion(self):
         st = ufo.compute_body_grade_stats(_natural_clip())
-        self.assertEqual(set(st), {"ym", "ys", "cbm", "cbs", "crm", "crs"})
+        self.assertEqual(set(st), {"ym", "ys", "cbm", "cbs", "crm", "crs", "cb_rms", "cr_rms"})
         self.assertTrue(all(isinstance(v, float) for v in st.values()))
         self.assertIsNone(ufo.compute_body_grade_stats(None))
         self.assertIsNone(ufo.compute_body_grade_stats(torch.zeros(0, 4, 4, 3)))
@@ -391,7 +392,7 @@ class BodyGrade(unittest.TestCase):
         info = ufo.match_body_grade_inplace(pix, ref, overlap=0)
         self.assertTrue(info["applied"], info)
         after = ufo.compute_body_grade_stats(pix)
-        for k in ("cbm", "crm", "cbs", "crs"):
+        for k in ("cb_rms", "cr_rms"):                       # the zero-anchored gain matches the chroma RMS (no additive shift)
             self.assertLess(abs(after[k] - ref[k]), abs(before[k] - ref[k]), k)
         rb_after = self.rb(pix)
         self.assertLess(abs(rb_after - rb_ref), abs(rb_before - rb_ref))
@@ -402,7 +403,7 @@ class BodyGrade(unittest.TestCase):
         self.assertGreaterEqual(float(pix.min()), 0.0)
         self.assertLessEqual(float(pix.max()), 1.0)
         # the clamps hold: gains within 0.72..1.28, shifts within +-0.08, gamma 0.88..1.15, contrast gain 0.88..1.14
-        self.assertTrue(0.72 <= info["cb_gain"] <= 1.28 and 0.72 <= info["cr_gain"] <= 1.28)
+        self.assertTrue(0.65 <= info["cb_gain"] <= 1.35 and 0.65 <= info["cr_gain"] <= 1.35)
         self.assertTrue(abs(info["cb_shift"]) <= 0.08 and abs(info["cr_shift"]) <= 0.08)
         self.assertTrue(0.88 <= info["gamma"] <= 1.15 and 0.88 <= info["c_gain"] <= 1.14)
 
@@ -508,9 +509,10 @@ class UnityGain(unittest.TestCase):
         self.assertAlmostEqual(info["cb_gain"], 1 / 1.25, delta=0.05)                 # ~0.80: the injected boost is recovered
         self.assertAlmostEqual(info["cr_gain"], 1 / 1.25, delta=0.05)
         self.assertGreater(info["cb_gain"], ufo.GRADE_CHROMA_GAIN_LO)                 # not saturating the clamp
-        # the overlap is back at unity against the tail
+        # the kept clip is the new shot's BODY: BODY_PERSISTENCE (0.72) of the measured boost is cancelled uniformly (exact geometric share)
+        self.assertEqual(info["body_persistence"], ufo.BODY_PERSISTENCE)
         ref_ovl = tail[-self.OVERLAP + ufo.SKIP_FRAMES:-ufo.OVL_TAIL_GUARD]
-        self.assertAlmostEqual(_cbs(pix[ufo.SKIP_FRAMES:self.OVERLAP - ufo.OVL_TAIL_GUARD]) / _cbs(ref_ovl), 1.0, delta=0.06)
+        self.assertAlmostEqual(_cbs(pix[ufo.SKIP_FRAMES:self.OVERLAP - ufo.OVL_TAIL_GUARD]) / _cbs(ref_ovl), 1.25 ** (1 - ufo.BODY_PERSISTENCE), delta=0.02)
         # the bright cool scene is NOT dragged to the dark room's brightness
         ym_after = float(ufo._rgb_to_ycbcr(pix[self.OVERLAP:])[0].mean())
         self.assertGreater(ym_after, 0.9 * ym_before)
@@ -576,15 +578,19 @@ class UnityGain(unittest.TestCase):
             self.assertIn(k, info)
 
     def test_unity_gain_does_not_ratchet_over_many_hops(self):
-        """Sixteen hops of the same generator boost: the grade of every clip stays at the previous clip's (no drift, no clip-1 anchor)."""
-        scene = _scene(80, *self.WARM_DARK, seed=6)
+        """Sixteen hops of a generator whose boost relaxes to 72 % (log space) after the seam, like the measured checkpoints: the clip's END stays at
+        the previous clip's grade (no drift, no clip-1 anchor)."""
+        scene = _scene(140, *self.WARM_DARK, seed=6)
         tail = scene[:40].clone()
         ref_cbs = _cbs(tail)
         for hop in range(16):
-            pix = _generator_boost(scene[:60].clone(), 1.25, 1.15)
+            pix = scene.clone()
+            pix[:40] = _generator_boost(pix[:40], 1.25, 1.15)
+            pix[40:] = _generator_boost(pix[40:], 1.25 ** 0.72, 1.15 ** 0.72)
             info = ufo.stabilize_dwd_overlap_frames(pix, tail, self.OVERLAP, hf_max=0.0)
             self.assertEqual(info["mode"], "smooth_ycbcr", hop)
-            self.assertLess(abs(_cbs(pix[self.OVERLAP:]) / ref_cbs - 1.0), 0.06, hop)
+            self.assertLess(abs(_cbs(pix[-12:]) / ref_cbs - 1.0), 0.05, hop)                       # the end (past the 48-frame ease)
+            self.assertLess(abs(_cbs(pix[self.OVERLAP + 2:self.OVERLAP + 10]) / ref_cbs - 1.0), 0.05, hop)   # and the seam
             tail = pix[-24:].clone()
 
     def engine(self):
@@ -613,7 +619,7 @@ class UnityGain(unittest.TestCase):
         eng._collect({"video": "v"}, 1)                                # a hard cut: overlap-sensor calibration, still a cut for the join
         self.assertEqual(self.sunk[1], (None, True))
         self.assertAlmostEqual(_cbs(cut_pix[ufo.SKIP_FRAMES:self.OVERLAP - ufo.OVL_TAIL_GUARD]) / _cbs(a[-self.OVERLAP + ufo.SKIP_FRAMES:-ufo.OVL_TAIL_GUARD]),
-                               1.0, delta=0.06)
+                               1.25 ** (1 - ufo.BODY_PERSISTENCE), delta=0.02)
         scene = _scene(80, *self.COOL_BRIGHT, seed=2)
         nxt = _generator_boost(scene[:60].clone(), 1.25, 1.15)         # continuous with clip 2's registered tail, boosted again
         eng._uf_prev_tail = scene[:40].clone()
@@ -679,6 +685,143 @@ class UnityGain(unittest.TestCase):
         self.assertNotIn("ref_images", body[body.index("# DWD-sharpened frames"):i])
         self.assertEqual(body.count("soften_feedback_ref("), 2)               # only memory_frame and last_frame_guide
         self.assertLess(body.index("soften_feedback_ref(last_frame_guide"), body.index("        if memory_frame is not None:\n            if len(ref_images)"))
+
+
+class ZeroAnchoredChroma(unittest.TestCase):
+    OVERLAP = 22
+    WARM = ((0.45, 0.30, 0.20), (0.75, 0.55, 0.40))
+
+    def test_neutrals_stay_neutral_after_a_warm_calibration(self):
+        warm = _scene(30, *self.WARM, seed=1)
+        boosted = _generator_boost(warm, 1.25, 1.0)
+        src, ref = ufo.compute_body_grade_stats(boosted), ufo.compute_body_grade_stats(warm)
+        self.assertLess(src["cbm"], 0.0)                              # a warm seam: cb < 0, cr > 0
+        self.assertGreater(src["crm"], 0.0)
+        grey = torch.linspace(0.08, 0.92, 64).view(1, 1, 64, 1).expand(20, 48, 64, 3).clone()   # neutral frames: r == g == b
+        grey[:, :4, :4] = 0.0
+        grey[:, -4:, -4:] = 1.0
+        px = torch.cat([boosted, grey])
+        info = ufo._apply_ycbcr_grade_inplace(px, src, ref, boosted, chroma_str=1.0, luma_str=1.0)
+        self.assertEqual((info["cb_shift"], info["cr_shift"]), (0.0, 0.0))
+        self.assertLess(info["cb_gain"], 1.0)
+        out = px[30:]
+        _, cb, cr = ufo._rgb_to_ycbcr(out)
+        self.assertLess(float(cb.abs().max()), 1e-5, "no additive shift: neutral pixels keep cb = 0")
+        self.assertLess(float(cr.abs().max()), 1e-5)
+        self.assertLess(float((out[..., 0] - out[..., 2]).abs().max()), 1e-5)         # no cyan / blue cast on greys or whites
+        self.assertEqual(float(out[:, :4, :4].abs().max()), 0.0)
+        # and chroma that IS there is scaled multiplicatively: the warm frames' cb / cr shrink in proportion, signs preserved
+        _, cb_w, cr_w = ufo._rgb_to_ycbcr(px[:30])
+        _, cb_b, cr_b = ufo._rgb_to_ycbcr(boosted)
+        self.assertTrue(bool((cb_w * cb_b >= -1e-7).all()))
+        self.assertLess(float(cb_w.abs().mean()), float(cb_b.abs().mean()))
+
+    def test_no_shift_keys_survive_and_gains_are_log_space(self):
+        warm = _scene(30, *self.WARM, seed=1)
+        boosted = _generator_boost(warm, 1.25, 1.0)
+        src, ref = ufo.compute_body_grade_stats(boosted), ufo.compute_body_grade_stats(warm)
+        full = ufo._apply_ycbcr_grade_inplace(boosted.clone(), src, ref, boosted, chroma_str=1.0)
+        part = ufo._apply_ycbcr_grade_inplace(boosted.clone(), src, ref, boosted, chroma_str=0.72)
+        self.assertAlmostEqual(part["cb_gain"], full["cb_gain"] ** 0.72, places=6)
+        self.assertAlmostEqual(full["cb_gain"], ref["cb_rms"] / src["cb_rms"], places=6)
+        self.assertEqual(part["body_persistence"], 1.0)
+
+    def test_near_grayscale_keeps_gain_one(self):
+        gray = torch.linspace(0.1, 0.9, 64).view(1, 1, 64, 1).expand(20, 48, 64, 3).clone()
+        gray[..., 0] += 0.004                                          # a whisper of tint: cb_rms far below GRADE_CHROMA_RMS_MIN
+        src = ufo.compute_body_grade_stats(gray)
+        self.assertLess(src["cb_rms"], ufo.GRADE_CHROMA_RMS_MIN)
+        ref = ufo.compute_body_grade_stats(_natural_clip(t=20, seed=1))
+        info = ufo._apply_ycbcr_grade_inplace(gray.clone(), src, ref, gray, chroma_str=1.0)
+        self.assertEqual(info["cb_gain"], 1.0)
+        info2 = ufo._apply_ycbcr_grade_inplace(gray.clone(), ref, src, gray, chroma_str=1.0)        # the reference is the gray one
+        self.assertEqual((info2["cb_gain"], info2["cr_gain"]), (1.0, 1.0))
+        self.assertEqual(ufo.GRADE_CHROMA_RMS_MIN, 0.008)
+
+    def test_seam_to_body_persistence_easing(self):
+        scene = _scene(170, *self.WARM, seed=3)
+        tail = scene[:40].clone()
+        ref_rms = ufo.compute_body_grade_stats(tail)["cb_rms"]
+        pix = scene.clone()
+        pix[:40] = _generator_boost(pix[:40], 1.20, 1.0)               # the seam transient: 1.20x
+        pix[40:] = _generator_boost(pix[40:], 1.14, 1.0)               # what persists to the end: 1.14x (= 1.20 ** 0.72)
+        orig = pix.clone()
+
+        def ratio(frames, i):
+            return ufo.compute_body_grade_stats(frames[i:i + 1])["cb_rms"] / ref_rms
+        info = ufo.stabilize_dwd_overlap_frames(pix, tail, self.OVERLAP, hf_max=0.0)
+        self.assertEqual(info["mode"], "smooth_ycbcr")
+        self.assertEqual(info["body_persistence"], ufo.BODY_PERSISTENCE)
+        self.assertAlmostEqual(ratio(pix, self.OVERLAP + 4), 1.00, delta=0.03)       # the seam matches the previous clip at 1.00x
+        self.assertAlmostEqual(ratio(pix, self.OVERLAP + 120), 1.00, delta=0.03)     # and so does the end (not 0.94x)
+        # control: the same correction applied at full strength everywhere would over-correct the end by ~6 %
+        ctrl = orig.clone()
+        src, refst = ufo.compute_body_grade_stats(orig[24:40]), ufo.compute_body_grade_stats(tail[-16:])
+        ufo._apply_ycbcr_grade_inplace(ctrl, src, refst, orig[24:40], chroma_str=1.0, luma_str=1.0, body_persistence=1.0)
+        self.assertLess(ratio(ctrl, self.OVERLAP + 120), 0.96)
+        self.assertEqual((ufo.BODY_PERSISTENCE, ufo.SEAM_EASE_FRAMES), (0.72, 48))
+        # the easing is monotone from the end of the fit window to the end of the ramp
+        r = [ratio(pix, t) for t in (40, 52, 64, 76, 88)]
+        self.assertTrue(all(abs(b - a) < 0.05 for a, b in zip(r, r[1:])), r)
+
+    def test_persistence_exponent_is_exact_and_constant_without_ease(self):
+        scene = _scene(40, *self.WARM, seed=1)
+        boosted = _generator_boost(scene, 1.25, 1.0)
+        src, ref = ufo.compute_body_grade_stats(boosted), ufo.compute_body_grade_stats(scene)
+        a, b = boosted.clone(), boosted.clone()
+        ufo._apply_ycbcr_grade_inplace(a, src, ref, boosted, chroma_str=1.0, luma_str=1.0, body_persistence=1.0)
+        info = ufo._apply_ycbcr_grade_inplace(b, src, ref, boosted, chroma_str=1.0, luma_str=1.0, body_persistence=0.72, ease_frames=0)
+        ra, rb = ufo.compute_body_grade_stats(a)["cb_rms"], ufo.compute_body_grade_stats(b)["cb_rms"]
+        rs, r0 = ufo.compute_body_grade_stats(scene)["cb_rms"], src["cb_rms"]
+        self.assertAlmostEqual(ra / rs, 1.0, delta=0.02)
+        self.assertAlmostEqual(rb / r0, (rs / r0) ** 0.72, delta=0.02)             # exactly the geometric 0.72 share
+        self.assertEqual(info["body_persistence"], 0.72)
+
+    def test_gated_hf_cap_does_nothing_unless_clearly_sharper(self):
+        base = _frames(t=60, seed=1, tex_amp=0.25)
+        window = slice(24, 40)
+        for ratio in (1.0, 1.10, 1.15):
+            px = base.clone()
+            hf_a, pre, post = ufo._apply_gated_hf_cap(px, px[window], ufo.lap_variance(px[window]) / ratio)      # post / ref == ratio
+            self.assertEqual(hf_a, 0.0, ratio)
+            self.assertTrue(torch.equal(px, base), "zero blur")
+            self.assertEqual(pre, post)
+        self.assertEqual((ufo.SMOOTH_HF_TRIGGER_RATIO, ufo.SMOOTH_HF_TARGET_RATIO, ufo.SMOOTH_HF_RADIUS, ufo.SMOOTH_HF_MAX), (1.15, 1.05, 0.70, 0.25))
+        self.assertEqual(ufo._apply_gated_hf_cap(base.clone(), base[window], 0.0)[0], 0.0)           # no reference sharpness: nothing to match
+
+    def test_gated_hf_cap_pulls_excess_sharpening_down_but_never_below_the_reference(self):
+        base = _frames(t=60, seed=1, tex_amp=0.25)
+        window = slice(24, 40)
+        post = ufo.lap_variance(base[window])
+        for ratio, tol in ((1.30, 0.04), (1.80, 0.16)):
+            px = base.clone()
+            ref_lv = post / ratio
+            hf_a, pre, after = ufo._apply_gated_hf_cap(px, px[window], ref_lv)
+            self.assertGreater(hf_a, 0.0, ratio)
+            self.assertLessEqual(hf_a, ufo.SMOOTH_HF_MAX + 1e-9)
+            self.assertAlmostEqual(pre / ref_lv, ratio, places=4)
+            self.assertLess(after, pre)
+            self.assertGreaterEqual(after, ref_lv, "never below the reference")
+            self.assertLessEqual(after / ref_lv, 1.05 + tol, (ratio, after / ref_lv))
+            self.assertAlmostEqual(ufo.lap_variance(px[window]), after, places=3)
+            self.assertFalse(torch.equal(px, base))                  # applied to the clip
+
+    def test_continuous_join_reports_the_gated_cap(self):
+        ref = _frames(t=40, seed=1, tex_amp=0.25)
+        flat = _frames(t=60, seed=1, tex_amp=0.25)
+        info = ufo.stabilize_dwd_overlap_frames(flat.clone(), ref, self.OVERLAP, hf_max=0.0)
+        self.assertEqual(info["mode"], "smooth_ycbcr")
+        self.assertEqual(info["hf_a"], 0.0)
+        for k in ("ref_lap_v", "pre_hf_lap_v", "post_lap_v"):
+            self.assertIn(k, info)
+        self.assertEqual(info["pre_hf_lap_v"], info["post_lap_v"])
+        sharp = _sharpen(flat, 0.4)
+        out = sharp.clone()
+        info2 = ufo.stabilize_dwd_overlap_frames(out, ref, self.OVERLAP, hf_max=0.0)
+        self.assertGreater(info2["pre_hf_lap_v"], info2["ref_lap_v"] * ufo.SMOOTH_HF_TRIGGER_RATIO)
+        self.assertGreater(info2["hf_a"], 0.0)
+        self.assertLess(info2["post_lap_v"], info2["pre_hf_lap_v"])
+        self.assertGreaterEqual(info2["post_lap_v"], info2["ref_lap_v"])
 
 
 class IntraWindowCuts(unittest.TestCase):
