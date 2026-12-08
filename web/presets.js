@@ -130,31 +130,6 @@ export const MASTER_PRESETS = [
             pass2_engine: "LoRA refine",
             pass2_lora: "none",
             pass2_denoise: 0.17,
-            pass1_steps: 0,
-            pass2_steps: 4,
-            ...UF_SPARSE,
-        },
-    },
-    {
-        id: "anyflow2_3p1",
-        group: "primary",
-        label: "AnyFlow 2.0 \u00b7 3+1 Fast \u00b7 ~55 s",
-        hint: "AnyFlow 2.0 H3 Ref2VA, 3 of 4 steps at 608x352 (pass1_steps 3, stopping at sigma 0.706), LMS 3D latent upscale, then a 1-step AnyFlow 2.0 native refine ([0.706 -> 0], pass2_denoise 0.25 matching the step-3 handoff sigma) at 1280x720 with Sol-Attn: same model (no second load), decoded through the video VAE. ~55 s per 15 s 720p clip (saves ~3-8 s/clip vs 4+1). Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
-        values: {
-            ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
-            accel_mode: "AnyFlow 2.0",
-            turbo_lora: ANYFLOW2,
-            turbo_lora_strength: 1,
-            pdd_nfe: "4",
-            turbo_sampler: "euler",
-            turbo_scheduler: "simple",
-            pass1_resolution: "608x352 (16:9)",
-            pass2_resolution: "1280x720",
-            upscaler_model: UF_LMS,
-            pass2_engine: "LoRA refine",
-            pass2_lora: "none",
-            pass2_denoise: 0.25,
-            pass1_steps: 3,
             pass2_steps: 4,
             ...UF_SPARSE,
         },
@@ -225,15 +200,11 @@ export function presetSelectEntries(matched, presets = MASTER_PRESETS) {
 // pass2_audio "pass 1" (set by anyflow2_uf_refine) must never stay on after leaving it for a preset that does not set pass2_audio itself.
 export const PASS2_AUDIO_RESET = { pass2_audio: "pass 2 (refined)" };
 
-// pass1_steps (AnyFlow 2.0 early stop, set by anyflow2_3p1) must not stay on after leaving it for a preset that does not set it.
-export const PASS1_STEPS_RESET = { pass1_steps: 0 };
-
 export function presetValuesToApply(previous, target) {
     const leavingUf = previous && previous.values.pih3_version === UF && target.values.pih3_version !== UF;
     const leavingSol = previous && previous.values.sparse_method === "sol-attn" && target.values.sparse_method !== "sol-attn";
     const leavingP1Audio = previous && previous.values.pass2_audio === "pass 1" && target.values.pass2_audio === undefined;
-    const leavingP1Steps = previous && previous.values.pass1_steps > 0 && !("pass1_steps" in target.values);
-    return { ...(leavingP1Steps ? PASS1_STEPS_RESET : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
+    return { ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
 }
 
 const same = (a, b) => (typeof b === "number" ? Number(a) === b : typeof b === "boolean" ? a === b : String(a) === String(b));

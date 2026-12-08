@@ -558,23 +558,6 @@ class AnyFlow2Pass1EarlyStop(unittest.TestCase):
         self.assertEqual(ns["with_pass1_steps_p1_settings"](base, 0), base)
         self.assertNotIn("pass1_steps", base, "input not mutated")
 
-    def test_anyflow2_3p1_preset_block(self):
-        preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
-        block = preset[preset.index('id: "anyflow2_3p1"'):preset.index('id: "anyflow2_single"')]
-        for needle in ("pass1_steps: 3,", "pass2_denoise: 0.25,", 'accel_mode: "AnyFlow 2.0"', "upscaler_model: UF_LMS", 'pdd_nfe: "4"'):
-            self.assertIn(needle, block)
-        self.assertIn("PASS1_STEPS_RESET = { pass1_steps: 0 }", preset)
-        # what the preset asks the engine for: pass 1 stops at 0.7059 (3 of 4), pass 2 is the continuous sub-tail
-        e = self.engine(anyflow=True)
-        e.configure_pass1_steps(3)
-        self.assertEqual(e.pass1_steps, 3)
-        ns = self.helpers()
-        self.assertEqual(ns["pass1_steps_sigmas"](self.GRID, 3), [1.0, 0.9689, 0.9057, 0.7059])
-        tail = Pass2Sigmas().engine()._pass2_sigmas(None, 0.25)
-        self.assertEqual(tail, [0.7059, 0.0], "pass 2 starts exactly at the sigma the 3-step pass 1 stopped at")
-        self.assertEqual(tail[0], ns["pass1_steps_sigmas"](self.GRID, 3)[-1])
-        self.assertIn("pass2_denoise: 0.17,", preset[preset.index('id: "anyflow2_4p1"'):preset.index('id: "anyflow2_3p1"')], "4+1 is untouched")
-
     def test_render_clip_wiring(self):
         self.assertIn('"AnyFlow 2.0" if self.anyflow2_mode else "HyperFlow"', ENGINE_SRC)
         self.assertIn("seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0)) else seed", ENGINE_SRC)

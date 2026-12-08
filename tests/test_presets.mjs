@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET, PASS1_STEPS_RESET } from "../web/presets.js";
+import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET } from "../web/presets.js";
 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 // The dropdown is exactly five presets, all primary: the four benchmarked UltraFrame configurations and Standard (Pika + DMAD).
-const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_3p1", "anyflow2_single", "standard"];
+const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_single", "standard"];
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), IDS, "exact dropdown order");
 assert(MASTER_PRESETS.every(p => p.group === "primary"), "all primary");
 const REMOVED = ["standard_sol", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost",
@@ -20,7 +20,6 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     pika_uf_refine: "Pika + UltraFrame Refine (6+1) · ~68 s",
     anyflow2_uf_refine: "AnyFlow 2.0 + UltraFrame Refine (4+1)",
     anyflow2_4p1: "AnyFlow 2.0 · 4+1 Refine · ~62 s",
-    anyflow2_3p1: "AnyFlow 2.0 · 3+1 Fast · ~55 s",
     anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
@@ -181,7 +180,7 @@ assert.deepEqual(af41.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: "stock (adapter as shipped)",
     accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, turbo_lora_strength: 1, pdd_nfe: "4", turbo_sampler: "euler", turbo_scheduler: "simple",
     pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", upscaler_model: "h3_upscaler_lms_v0.1.safetensors",
-    pass2_engine: "LoRA refine", pass2_lora: "none", pass2_denoise: 0.17, pass1_steps: 0, pass2_steps: 4,
+    pass2_engine: "LoRA refine", pass2_lora: "none", pass2_denoise: 0.17, pass2_steps: 4,
     sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
 }, "anyflow2_4p1 values");
 assert.equal(af41.values.upscaler_model, "h3_upscaler_lms_v0.1.safetensors", "the LMS upscaler is unchanged");
@@ -209,34 +208,6 @@ for (const p of MASTER_PRESETS) {
     assert.equal(std.sparse_tau, 1.3); assert.equal(std.sparse_dense_blocks, "auto"); assert.equal(std.sparse_start_percent, -1); assert.equal(std.sparse_sink, "auto");
     assert(!("pass2_audio" in presetValuesToApply(af41, af)) || presetValuesToApply(af41, af).pass2_audio === "pass 1");
 }
-
-// AnyFlow 2.0 3+1 Fast: anyflow2_4p1 plus pass1_steps 3 (pass 1 stops after 3 of 4 steps, sigma 0.7059)
-const af31 = byId("anyflow2_3p1");
-assert.equal(af31.group, "primary");
-assert.deepEqual(af31.values, { ...af41.values, pass1_steps: 3, pass2_denoise: 0.25 }, "3+1 = 4+1 with pass1_steps 3 and the exact 0.7059 -> 0 handoff");
-assert.equal(af41.values.pass2_denoise, 0.17, "4+1 stays at 0.17 (its pass 1 converges to 0)");
-assert.equal(af31.values.accel_mode, "AnyFlow 2.0");
-assert.equal(af31.values.pass2_denoise, 0.25);
-assert.equal(af31.values.upscaler_model, "h3_upscaler_lms_v0.1.safetensors");
-assert(af31.hint.includes("pass1_steps 3") && af31.hint.includes("[0.706 -> 0]") && af31.hint.includes("pass2_denoise 0.25") && af31.hint.includes("~55 s") && !af31.hint.includes("\n"));
-assert.deepEqual(PASS1_STEPS_RESET, { pass1_steps: 0 });
-assert.equal(inputs.pass1_steps.type, "INT");
-for (const p of MASTER_PRESETS) {
-    if (p.id === af31.id) continue;
-    // 3+1 -> anything and anything -> 3+1 lands exactly on the target; pass1_steps ends 0 unless the target sets it
-    for (const [from, to] of [[af31, p], [p, af31]]) {
-        const node = { ...from.values, ...presetValuesToApply(from, to) };
-        assert.equal(matchPreset((n) => node[n])?.id, to.id, `${from.id} -> ${to.id}`);
-    }
-    const left = { ...af31.values, ...presetValuesToApply(af31, p) };
-    assert.equal(left.pass1_steps, p.values.pass1_steps ?? 0, `3+1 -> ${p.id}: pass1_steps`);
-    assert.equal(presetValuesToApply(p, af31).pass1_steps, 3, `${p.id} -> 3+1 sets pass1_steps 3`);
-}
-assert.equal(presetValuesToApply(af31, af41).pass1_steps, 0, "3+1 -> 4+1");
-assert.equal(presetValuesToApply(af31, byId("uf_fast_3p1")).pass1_steps, 0, "3+1 -> UltraFrame");
-assert.equal(presetValuesToApply(af31, byId("standard")).pass1_steps, 0, "3+1 -> Standard");
-assert.equal(presetValuesToApply(af31, byId("anyflow2_single")).pass1_steps, 0, "3+1 -> single");
-assert(!("pass1_steps" in presetValuesToApply(byId("standard"), byId("uf_fast_3p1"))), "no stray reset when the previous preset never set it");
 
 // AnyFlow 2.0 single pass: 720p, no pass 2, Sol-Attn, decoded through the video VAE
 const single = byId("anyflow2_single");
