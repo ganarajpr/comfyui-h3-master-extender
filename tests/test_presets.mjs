@@ -5,7 +5,7 @@ import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 // The dropdown is exactly five presets, all primary: the four benchmarked UltraFrame configurations and Standard (Pika + DMAD).
-const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_single", "standard"];
+const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_single", "pih3_opt_v1_clean", "standard"];
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), IDS, "exact dropdown order");
 assert(MASTER_PRESETS.every(p => p.group === "primary"), "all primary");
 const REMOVED = ["standard_sol", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost",
@@ -21,6 +21,7 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     anyflow2_uf_refine: "AnyFlow 2.0 + UltraFrame Refine (4+1)",
     anyflow2_4p1: "AnyFlow 2.0 · 4+1 Refine · ~62 s",
     anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
+    pih3_opt_v1_clean: "pi-H3 1.5 · Action / Fights (opt_v1_clean) · ~95 s",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
 for (const p of MASTER_PRESETS) {
@@ -89,6 +90,7 @@ for (const p of MASTER_PRESETS) {
 const UF = "UltraFrame DWD (Ref2VA)";
 const UF_BASE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
 const REFINE = "pi-H3 refine (DWD, no VAE decode)";
+const SOL_ATTN = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto" };
 const UF_V2 = "UltraFrame · v3 clean chain + polish (recommended)";
 const UF_V2_REAL = "UltraFrame · v3 clean chain + RealismSlider (photoreal)";
 const byId = (id) => MASTER_PRESETS.find(p => p.id === id);
@@ -219,7 +221,7 @@ assert.deepEqual(single.values, {
 }, "single values");
 assert(single.values.pass2_resolution === inputs.pass2_resolution.options.find(o => o.startsWith("off")), "the node's exact off option");
 // every other preset sets pass2_resolution, so leaving single-pass never leaves pass 2 off
-for (const p of MASTER_PRESETS) if (p.id !== "anyflow2_single") assert(p.values.pass2_resolution && !p.values.pass2_resolution.startsWith("off"), `${p.id}: pass2_resolution on`);
+for (const p of MASTER_PRESETS) if (!["anyflow2_single", "pih3_opt_v1_clean"].includes(p.id)) assert(p.values.pass2_resolution && !p.values.pass2_resolution.startsWith("off"), `${p.id}: pass2_resolution on`);
 for (const p of MASTER_PRESETS) {
     if (p.id === single.id) continue;
     // single -> other and other -> single land exactly on the target (incl. UltraFrame -> single resets the UltraFrame-only widgets)
@@ -236,6 +238,37 @@ for (const p of MASTER_PRESETS) {
     const std = presetValuesToApply(single, byId("standard"));
     assert.equal(std.sparse_tau, 1.3); assert.equal(std.sparse_dense_blocks, "auto"); assert.equal(std.sparse_start_percent, -1); assert.equal(std.sparse_sink, "auto");
 }
+
+// pi-H3 1.5 Action / Fights (opt_v1_clean): single-pass 720p pi-H3 1.5 DWD 4-step with the clean trunk recipe
+const opt = byId("pih3_opt_v1_clean");
+const RECIPE = "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)";
+assert.equal(opt.group, "primary");
+assert.deepEqual(opt.values, {
+    ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
+    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors", pih3_steps: 4,
+    pih3_recipe: RECIPE, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine",
+    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1.3, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
+}, "opt_v1_clean values");
+assert(opt.hint.includes("opt_v1_clean") && opt.hint.includes("~95 s") && !opt.hint.includes("\n"));
+{
+    // the recipe name is a real key of pih3_recipes.py (and a live option of the node), spelled exactly
+    const py = fs.readFileSync(new URL("../pih3_recipes.py", import.meta.url), "utf8");
+    assert(py.includes(`"${RECIPE}":`), "recipe key exists in pih3_recipes.py");
+    assert(inputs.pih3_recipe.options.includes(RECIPE), "recipe is a node option");
+}
+assert.notEqual(opt.values.pih3_version, UF, "not an UltraFrame preset (no UltraFrame exit resets / stabilizer)");
+for (const p of MASTER_PRESETS) {
+    if (p.id === opt.id) continue;
+    // round trip in both directions lands exactly on the target, and matchPreset never confuses it with another preset
+    for (const [from, to] of [[opt, p], [p, opt]]) {
+        const node = { ...from.values, ...presetValuesToApply(from, to) };
+        assert.equal(matchPreset((n) => node[n])?.id, to.id, `${from.id} -> ${to.id}`);
+    }
+    assert.notEqual(matchPreset((n) => p.values[n])?.id, opt.id, `${p.id} does not read as opt_v1_clean`);
+}
+assert.deepEqual(presetValuesToApply(opt, byId("standard")), { ...SOL_ATTN, ...byId("standard").values }, "-> Standard puts the sol-attn tuning widgets back");
+assert.deepEqual(presetValuesToApply(byId("uf_fast_3p1"), opt), { ...UF_EXIT_RESETS, ...opt.values }, "UltraFrame -> opt_v1_clean applies the UltraFrame exit resets");
+assert.equal(presetValuesToApply(byId("anyflow2_uf_refine"), opt).pass2_audio, "pass 2 (refined)", "leaving AnyFlow + UltraFrame resets pass2_audio");
 
 // Standard keeps its exact values
 const standard = byId("standard");
