@@ -180,10 +180,12 @@ assert.deepEqual(af41.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: "stock (adapter as shipped)",
     accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, turbo_lora_strength: 1, pdd_nfe: "4", turbo_sampler: "euler", turbo_scheduler: "simple",
     pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", upscaler_model: "h3_upscaler_lms_v0.1.safetensors",
-    pass2_engine: "LoRA refine", pass2_lora: "none", pass2_denoise: 0.25, pass2_steps: 4,
+    pass2_engine: "LoRA refine", pass2_lora: "none", pass2_denoise: 0.17, pass2_steps: 4,
     sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
 }, "anyflow2_4p1 values");
-assert(af41.hint.includes("[0.7059 -> 0]") && af41.hint.includes("~62 s") && af41.hint.includes("pass2_denoise to 0.5") && !af41.hint.includes("\n"));
+assert.equal(af41.values.upscaler_model, "h3_upscaler_lms_v0.1.safetensors", "the LMS upscaler is unchanged");
+assert(af41.values.pass2_denoise < 0.25 && af41.values.pass2_denoise > 0, "pass2_denoise is below the one-step grid point 0.25 (continuous sub-tail)");
+assert(af41.hint.includes("[0.605 -> 0]") && af41.hint.includes("pass2_denoise 0.17") && af41.hint.includes("0.25") && af41.hint.includes("0.5 for 2-step 4+2") && af41.hint.includes("~62 s") && !af41.hint.includes("\n"));
 for (const p of MASTER_PRESETS) {
     if (p.id === af41.id) continue;
     // round trip in both directions lands exactly on the target

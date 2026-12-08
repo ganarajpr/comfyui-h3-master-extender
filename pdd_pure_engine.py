@@ -220,6 +220,27 @@ def _ensure_anyflow2_positional_options_fix():
     return True
 
 
+def anyflow2_pass2_sigmas(pass1_sigmas, steps, pass2_denoise, shift_video=12.0):
+    """AnyFlow 2.0 pass-2 schedule. pass2_denoise >= 1/steps keeps the exact trained-grid tail (the last round(steps x denoise) steps).
+    Below one grid step, AnyFlow's BasisHead is a continuous-time head, so the tail is one step [sigma -> 0] with sigma scaled
+    proportionally in the shared raw-time coordinate (sigma = s*raw / (1 + (s-1)*raw), s = shift_video): d = 0.25 -> 0.7059 (the grid
+    point), d = 0.17 -> ~0.6054, d = 0.12 -> ~0.5107. Dtype / device of `pass1_sigmas` are kept."""
+    steps = max(1, int(steps))
+    d = float(pass2_denoise)
+    one_step = 1.0 / steps
+    if d >= one_step - 1e-6 or d <= 0.0:
+        n = max(1, min(len(pass1_sigmas) - 1, int(round(steps * d))))
+        return pass1_sigmas[-(n + 1):]
+    s = float(shift_video)
+    sigma_1 = float(pass1_sigmas[-2])
+    raw_1 = sigma_1 / (s - (s - 1.0) * sigma_1)
+    raw = max(1e-4, min(raw_1, raw_1 * (d / one_step)))
+    sigma = (s * raw) / (1.0 + (s - 1.0) * raw)
+    if hasattr(pass1_sigmas, "dtype"):
+        return torch.tensor([sigma, 0.0], dtype=pass1_sigmas.dtype, device=pass1_sigmas.device)
+    return [sigma, 0.0]
+
+
 def anyflow2_missing_nodes():
     """Names of the AnyFlow 2.0 nodes that are not registered (empty = installed)."""
     return [n for n in ANYFLOW2_NODES if n not in nodes.NODE_CLASS_MAPPINGS]
@@ -4485,12 +4506,13 @@ class MasterEngine:
                       [round(float(x), 4) for x in tail])
             return tail
         if getattr(self, "anyflow2_mode", False) and not self._pass2_lora_active():
-            # AnyFlow 2.0 refines on its own trained grid (same model, head and Sol-Attn as pass 1; no second load)
+            # AnyFlow 2.0 refines on its own trained grid (same model, head and Sol-Attn as pass 1; no second load); below one grid
+            # step the continuous BasisHead takes a sub-tail [sigma -> 0]
             steps = int(self.turbo_steps)
-            n = max(1, min(len(self.pass1_sigmas) - 1, int(round(steps * float(pass2_denoise)))))
-            tail = self.pass1_sigmas[-(n + 1):]
-            _LOG.info("AnyFlow 2.0: pass 2 uses the last %d step(s) of AnyFlow's own grid: %s",
-                      n, [round(float(x), 4) for x in tail])
+            tail = anyflow2_pass2_sigmas(self.pass1_sigmas, steps, pass2_denoise, shift_video=self.shift_video)
+            _LOG.info("AnyFlow 2.0: pass 2 is %d step(s) (%s, pass2_denoise %.3f of a %d-step grid): %s", len(tail) - 1,
+                      "continuous sub-tail below one grid step" if float(pass2_denoise) < 1.0 / max(1, steps) - 1e-6 else "AnyFlow's own grid",
+                      float(pass2_denoise), steps, [round(float(x), 4) for x in tail])
             return tail
         if self.flash_mode and not self._pass2_lora_active():
             _LOG.warning("HyperFlow Flash without a pass-2 LoRA: pass 2 runs the tail of the Flash grid on the plain "

@@ -28,7 +28,7 @@ def _engine_ns(extra_ns=None):
     ns = {"sys": sys, "_LOG": LOG, "nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS={}), "PASS2_ENGINE_PIH3": "pi-H3 refine (DWD, no VAE decode)"}
     ns.update(extra_ns or {})
     body = _module_names(tree, ("ANYFLOW2_ACCEL_MODE", "ANYFLOW2_LORA", "ANYFLOW2_SHIFT_AUDIO", "ANYFLOW2_NODES", "ANYFLOW2_INSTALL_HINT"),
-                         ("anyflow2_missing_nodes", "anyflow2_mode_for", "_safe_get_output", "_ensure_anyflow2_positional_options_fix"))
+                         ("anyflow2_missing_nodes", "anyflow2_mode_for", "_safe_get_output", "_ensure_anyflow2_positional_options_fix", "anyflow2_pass2_sigmas"))
     exec(compile(ast.Module(body=body, type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
     return ns
 
@@ -218,7 +218,7 @@ class Pass2Sigmas(unittest.TestCase):
         e.anyflow2_mode, e.turbo_mode, e.dual_active = True, True, False
         e.flash_mode = e.hyperflow_mode = e.pih3_mode = False
         e.pih3_refine, e.pih3_refine_steps, e.pih3_refine_tail, e.pih3_version = refine, 4, 1, "UltraFrame DWD (Ref2VA)"
-        e.turbo_steps, e.pass1_sigmas = "4", list(self.GRID)
+        e.turbo_steps, e.pass1_sigmas, e.shift_video = "4", list(self.GRID), 12.0
         e.pass2_lora, e.pass2_steps, e.pass2_lora_mode = lora, 4, "replace"
         e.delegated = []
         e._pass2_basic_sigmas = lambda model, tail, denoise: e.delegated.append((tail, denoise)) or "basic"
@@ -232,31 +232,91 @@ class Pass2Sigmas(unittest.TestCase):
     def test_half_denoise_is_the_last_two_steps(self):
         self.assertEqual(self.engine()._pass2_sigmas(None, 0.50), [0.9057, 0.7059, 0.0])
 
+    def sigmas(self, d, grid=None, steps=4):
+        return _engine_ns()["anyflow2_pass2_sigmas"](list(grid or self.GRID), steps, d, shift_video=12.0)
+
+    def test_grid_slices_are_unchanged_at_and_above_one_step(self):
+        for d, want in ((0.25, [0.7059, 0.0]), (0.5, [0.9057, 0.7059, 0.0]), (0.75, [0.9667, 0.9057, 0.7059, 0.0]), (1.0, self.GRID)):
+            self.assertEqual(self.sigmas(d), want, d)
+
+    def test_continuity_at_the_one_step_boundary(self):
+        just_below = self.sigmas(0.2499)
+        self.assertEqual(len(just_below), 2)
+        self.assertAlmostEqual(just_below[0], 0.7059, delta=2e-3)
+        self.assertLess(just_below[0], 0.7059)
+        self.assertEqual(self.sigmas(0.25), [0.7059, 0.0])
+
+    def test_sweet_spot_values(self):
+        for d, want in ((0.17, 0.6054), (0.12, 0.5106)):
+            tail = self.sigmas(d)
+            self.assertEqual(len(tail), 2)
+            self.assertLess(abs(tail[0] - want), 1e-3, (d, tail))
+            self.assertEqual(tail[1], 0.0)
+
+    def test_strictly_monotonic_below_one_step(self):
+        firsts = [self.sigmas(d)[0] for d in (0.05, 0.10, 0.15, 0.17, 0.20, 0.25)]
+        self.assertEqual(firsts, sorted(set(firsts)), firsts)
+        self.assertTrue(all(0.0 < f <= 0.7059 for f in firsts))
+
+    def test_other_step_counts_use_their_own_one_step_boundary(self):
+        grid8 = [1.0, 0.99, 0.98, 0.96, 0.92, 0.83, 0.70, 0.47, 0.0]
+        self.assertEqual(self.sigmas(0.125, grid8, 8), [0.47, 0.0])          # exactly 1/8: the grid step
+        sub = self.sigmas(0.0625, grid8, 8)
+        self.assertLess(sub[0], 0.47)
+
+    def test_dtype_and_device_are_kept_for_tensors(self):
+        class FakeTensorLike(list):
+            dtype, device = "bf16", "cuda:0"
+        made = []
+        ns = _engine_ns()
+        ns["torch"] = types.SimpleNamespace(tensor=lambda v, dtype=None, device=None: made.append((v, dtype, device)) or "tensor")
+        out = ns["anyflow2_pass2_sigmas"](FakeTensorLike(self.GRID), 4, 0.17)
+        self.assertEqual(out, "tensor")
+        self.assertEqual((made[0][1], made[0][2]), ("bf16", "cuda:0"))
+        self.assertLess(abs(made[0][0][0] - 0.6054), 1e-3)
+
+    def test_engine_calls_the_helper_and_logs_the_continuous_sub_tail(self):
+        e = self.engine()
+        with self.assertLogs("test_anyflow2", level="INFO") as logs:
+            tail = e._pass2_sigmas(None, 0.17)
+        self.assertLess(abs(tail[0] - 0.6054), 1e-3)
+        self.assertIn("continuous sub-tail", logs.output[0])
+        with self.assertLogs("test_anyflow2", level="INFO") as logs:
+            self.assertEqual(e._pass2_sigmas(None, 0.25), [0.7059, 0.0])
+        self.assertIn("own grid", logs.output[0])
+
     @staticmethod
     def preset_block():
         preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
         return preset[preset.index('id: "anyflow2_4p1"'):preset.index('id: "anyflow2_single"')]
 
-    def test_anyflow2_4p1_preset_denoise_slices_the_last_step(self):
-        """The anyflow2_4p1 preset (pass2_denoise 0.25, 4 steps) refines on [0.7059 -> 0]."""
+    def test_anyflow2_4p1_preset_denoise_is_the_continuous_sweet_spot(self):
+        """The anyflow2_4p1 preset (pass2_denoise 0.17, 4 steps) refines on [~0.6054 -> 0]."""
         block = self.preset_block()
-        self.assertIn("pass2_denoise: 0.25,", block)
+        self.assertIn("pass2_denoise: 0.17,", block)
         self.assertIn('pdd_nfe: "4"', block)
+        self.assertIn("h3_upscaler_lms_v0.1.safetensors", ENGINE_SRC + (ROOT / "web" / "presets.js").read_text(encoding="utf-8"))
         e = self.engine()
         e.pass2_lora = None
-        self.assertEqual(e._pass2_sigmas(None, 0.25), [0.7059, 0.0])
+        tail = e._pass2_sigmas(None, 0.17)
+        self.assertLess(abs(tail[0] - 0.6054), 1e-3)
+        self.assertEqual(tail[1], 0.0)
         self.assertEqual(e.delegated, [])
+        self.assertEqual(e._pass2_sigmas(None, 0.25), [0.7059, 0.0])      # raising it restores the full grid step
 
     def test_bumping_the_preset_denoise_to_half_gives_the_two_step_refine(self):
         e = self.engine()
         e.pass2_lora = None
         self.assertEqual(e._pass2_sigmas(None, 0.5), [0.9057, 0.7059, 0.0])
-        self.assertIn("pass2_denoise to 0.5", self.preset_block())
+        self.assertIn("0.5 for 2-step 4+2", self.preset_block())
 
     def test_clamped_to_the_grid(self):
         e = self.engine()
         self.assertEqual(e._pass2_sigmas(None, 5.0), self.GRID)
-        self.assertEqual(e._pass2_sigmas(None, 0.01), [0.7059, 0.0])
+        sub = e._pass2_sigmas(None, 0.01)                           # below one grid step: a continuous sub-tail, not clamped to 0.7059
+        self.assertEqual(len(sub), 2)
+        self.assertLess(sub[0], 0.1)
+        self.assertEqual(sub[1], 0.0)
 
     def test_pass2_lora_still_delegates_to_basic_sigmas(self):
         e = self.engine(lora="h3\\dmad.safetensors")
