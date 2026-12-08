@@ -529,7 +529,7 @@ class AnyFlow2Pass1EarlyStop(unittest.TestCase):
         with self.assertLogs("test_anyflow2", level="WARNING") as logs:
             e.configure_pass1_steps(2)
         self.assertEqual(e.pass1_steps, 0)
-        self.assertIn("HyperFlow 8-step or AnyFlow 2.0", logs.output[0])
+        self.assertIn("HyperFlow 8-step, AnyFlow 2.0 or a two-pass pi-H3", logs.output[0])
 
     def test_dual_sampling_still_wins(self):
         e = self.engine(anyflow=True, dual=True)
@@ -561,8 +561,9 @@ class AnyFlow2Pass1EarlyStop(unittest.TestCase):
     def test_render_clip_wiring(self):
         self.assertIn('"AnyFlow 2.0" if self.anyflow2_mode else "HyperFlow"', ENGINE_SRC)
         self.assertIn("seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0) or (self.pih3_mode and self.pih3_refine)) else seed", ENGINE_SRC)
-        self.assertIn("it needs HyperFlow 8-step or AnyFlow 2.0", ENGINE_SRC)
-        self.assertIn("AnyFlow 2.0 only", NODE_SRC)
+        self.assertIn("it needs HyperFlow 8-step, AnyFlow 2.0 or a two-pass pi-H3", ENGINE_SRC)
+        self.assertIn("AnyFlow 2.0 and a two-pass pi-H3", NODE_SRC)
+        self.assertIn("k >= pih3_steps is an error", NODE_SRC)
 
 
 class Pih3SharedModelStaysHot(unittest.TestCase):
@@ -678,6 +679,90 @@ class Pih3TwoPassChaining(unittest.TestCase):
 
     def test_pass2_seed_is_decorrelated_for_every_pih3_refine(self):
         self.assertIn("(self.pih3_mode and self.pih3_refine)) else seed", ENGINE_SRC)
+
+
+class Pih3Pass1EarlyStop(unittest.TestCase):
+    """pass1_steps for a two-pass (non-UltraFrame) pi-H3: 4 steps, pass1_steps 3 -> a 3+1 early stop."""
+    GRID = [1.0, 0.9496, 0.8667, 0.667, 0.0]              # a 4-step pi-H3 1.5 grid: pass 2's one step is [0.667 -> 0]
+
+    @staticmethod
+    def engine(version="1.5 DWD", steps=4, refine_steps=4, tail=1, refine=True, pih3=True, dual=False, handover=0):
+        ns = _engine_ns({"pih3_is_ultraframe": lambda v: v == "UltraFrame DWD (Ref2VA)"})
+        Engine = _methods(ns, "configure_pass1_steps")
+        e = Engine()
+        e.pih3_mode, e.pih3_refine, e.pih3_version = pih3, refine, version
+        e.pih3_steps, e.pih3_refine_steps, e.pih3_refine_tail = steps, refine_steps, tail
+        e.hyperflow_mode = e.anyflow2_mode = False
+        e.dual_active, e.handover_steps, e.pass1_steps = dual, handover, 0
+        e.accel_mode = "pi-H3 (FL2VA adapter)"
+        return e
+
+    def test_three_plus_one_is_accepted_and_zero_is_the_unchanged_full_pass1(self):
+        e = self.engine()
+        e.configure_pass1_steps(3)
+        self.assertEqual(e.pass1_steps, 3)
+        e.configure_pass1_steps(0)
+        self.assertEqual(e.pass1_steps, 0)
+
+    def test_pass1_steps_at_or_above_pih3_steps_is_a_clear_error(self):
+        for k in (4, 5):
+            with self.assertRaises(ValueError) as cm:
+                self.engine().configure_pass1_steps(k)
+            self.assertIn("must be below pih3_steps (4)", str(cm.exception))
+            self.assertIn("3+1", str(cm.exception))
+        self.assertEqual(self.engine(steps=2, refine_steps=2).pass1_steps, 0)
+        e = self.engine(steps=2, refine_steps=2)
+        e.configure_pass1_steps(1)
+        self.assertEqual(e.pass1_steps, 1)
+
+    def test_ignored_where_it_does_not_apply(self):
+        for kw in ({"refine": False}, {"pih3": False}, {"version": "UltraFrame DWD (Ref2VA)"}, {"dual": True}, {"handover": 2}):
+            e = self.engine(**kw)
+            with self.assertLogs("test_anyflow2", level="WARNING"):
+                e.configure_pass1_steps(3)
+            self.assertEqual(e.pass1_steps, 0, kw)
+
+    def test_mismatched_refine_warns_but_runs(self):
+        e = self.engine(tail=2)
+        with self.assertLogs("test_anyflow2", level="WARNING") as logs:
+            e.configure_pass1_steps(3)
+        self.assertEqual(e.pass1_steps, 3)
+        self.assertIn("hand over cleanly", logs.output[0])
+
+    def test_three_step_cut_of_the_four_step_grid(self):
+        ns = AnyFlow2Pass1EarlyStop().helpers()
+        cut = ns["pass1_steps_sigmas"](self.GRID, 3)
+        self.assertEqual(cut, [1.0, 0.9496, 0.8667, 0.667])
+        self.assertEqual(len(cut) - 1, 3)
+        # pass 2's one-step tail starts exactly where it stopped
+        self.assertEqual(self.GRID[-2:], [cut[-1], 0.0])
+
+    def test_render_clip_applies_the_cut_with_return_denoised_and_the_pih3_log(self):
+        i = ENGINE_SRC.index("    def render_clip(")
+        body = ENGINE_SRC[i:]
+        self.assertIn("early_stop = True\n                if self.pih3_mode:\n                    _LOG.info(\"Clip %d: pi-H3 %d+%d early-stop: pass 1 runs grid[:%d] (%d steps) %s, x0 estimate -> upscale -> pass 2 finishes\"", body)
+        self.assertIn("return_denoised=early_stop", body)
+        self.assertIn("if early_stop and self.pih3_mode and not uf_two_pass and self.pass1_steps > 0 and pass2_enabled:", body)
+        # the generic early-stop block needs no pi-H3 exclusion, and sits after the pi-H3 model sets pass-1 sigmas
+        self.assertLess(body.index("model = self.initialize_pih3_model(keep_head=not pass2_enabled)\n                sigmas_p1 = self.pass1_sigmas"),
+                        body.index("self.pass1_steps > 0 and not self.dual_active and pass2_enabled"))
+
+    def test_shared_model_and_clean_context_paths_are_untouched(self):
+        self.assertIn("if not uf_two_pass and not self._pih3_pass1_is_the_refine_model():", ENGINE_SRC)
+        self.assertIn("(uf_two_pass or (self.pih3_mode and pass2_enabled and self.pih3_refine)) and not self.pih3_raw_context", ENGINE_SRC)
+        self.assertIn("(self.pih3_mode and self.pih3_refine)) else seed", ENGINE_SRC)
+
+    def test_cache_key_distinguishes_pass1_steps_in_pih3_mode(self):
+        ns = AnyFlow2Pass1EarlyStop().helpers()
+        base = {"accel_mode": "pi-H3 (FL2VA adapter)", "pih3": ["base.safetensors", 4]}
+        full, cut = ns["with_pass1_steps_p1_settings"](base, 0), ns["with_pass1_steps_p1_settings"](base, 3)
+        self.assertNotEqual(full, cut)
+        self.assertNotIn("pass1_steps", full)
+        self.assertEqual(cut["pass1_steps"], 3)
+        # master_node adds it after the pi-H3 block, for every accel mode
+        node = NODE_SRC
+        self.assertLess(node.index("if accel_mode == PIH3_ACCEL_MODE:\n            # Only in pi-H3 mode"),
+                        node.index("p1_settings = with_pass1_steps_p1_settings(p1_settings, engine.pass1_steps)"))
 
 
 class UltraFrameRefineIsolation(unittest.TestCase):

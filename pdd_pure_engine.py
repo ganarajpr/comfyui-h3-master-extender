@@ -4054,19 +4054,34 @@ class MasterEngine:
         self.handover_steps = steps
 
     def configure_pass1_steps(self, steps=0):
-        """Opt-in: stop HyperFlow's pass 1 after `steps` of its 8 steps (or AnyFlow 2.0's 4) and hand the model's clean x0 estimate to
+        """Opt-in: stop HyperFlow's pass 1 after `steps` of its 8 steps (AnyFlow 2.0's 4, or a non-UltraFrame two-pass pi-H3's pih3_steps) and hand the model's clean x0 estimate to
         the normal upscale + pass-2 refine. 0 (the default) changes nothing. Call after configure_dual_sampling."""
         self.pass1_steps = 0
         steps = int(steps or 0)
         if steps <= 0:
             return
-        if not (self.hyperflow_mode or getattr(self, "anyflow2_mode", False)):
-            _LOG.warning("pass1_steps=%d ignored: it needs HyperFlow 8-step or AnyFlow 2.0, %s mode runs the full pass 1", steps,
-                         self.accel_mode)
+        pih3_two_pass = bool(getattr(self, "pih3_mode", False) and getattr(self, "pih3_refine", False))
+        if not (self.hyperflow_mode or getattr(self, "anyflow2_mode", False) or pih3_two_pass):
+            _LOG.warning("pass1_steps=%d ignored: it needs HyperFlow 8-step, AnyFlow 2.0 or a two-pass pi-H3 (pi-H3 refine as pass 2), "
+                         "%s mode runs the full pass 1", steps, self.accel_mode)
             return
         if self.dual_active:
             _LOG.warning("pass1_steps=%d ignored: dual sampling sets the pass-1 length (dual_split_step)", steps)
             return
+        if pih3_two_pass:
+            if pih3_is_ultraframe(self.pih3_version):
+                _LOG.warning("pass1_steps=%d ignored: UltraFrame two-pass already stops pass 1 at pih3_steps - pih3_refine_tail", steps)
+                return
+            if getattr(self, "handover_steps", 0) > 0:
+                _LOG.warning("pass1_steps=%d ignored: the pass-1 hand-over already sets the pass-1 length", steps)
+                return
+            if steps >= int(self.pih3_steps):
+                raise ValueError(f"pass1_steps={steps} must be below pih3_steps ({int(self.pih3_steps)}) for a pi-H3 early stop "
+                                 f"(e.g. pass1_steps {int(self.pih3_steps) - 1} for a {int(self.pih3_steps) - 1}+1); use 0 for the full pass 1")
+            if int(self.pih3_steps) - steps != int(self.pih3_refine_tail) or int(self.pih3_steps) != int(self.pih3_refine_steps):
+                _LOG.warning("pi-H3 early stop: pass 1 stops after %d of %d steps but pass 2 runs the last %d of %d refine steps; "
+                             "they only hand over cleanly when pih3_steps == pih3_refine_steps and pass 2 is the remaining %d step(s)",
+                             steps, int(self.pih3_steps), int(self.pih3_refine_tail), int(self.pih3_refine_steps), int(self.pih3_steps) - steps)
         self.pass1_steps = steps
 
     def configure_audio_refine(self, steps=0, denoise=0.5, cache=True):
@@ -5471,9 +5486,13 @@ class MasterEngine:
                     and self.pass1_steps < len(sigmas_p1) - 1):
                 k = self.pass1_steps
                 early_stop = True
-                _LOG.info("Clip %d: Pass 1 early stop: %d of %d %s steps (sigma %.4f), x0 estimate -> upscale -> normal refine",
-                          clip_index + 1, k, len(sigmas_p1) - 1, "AnyFlow 2.0" if self.anyflow2_mode else "HyperFlow",
-                          float(sigmas_p1[k]))
+                if self.pih3_mode:
+                    _LOG.info("Clip %d: pi-H3 %d+%d early-stop: pass 1 runs grid[:%d] (%d steps) %s, x0 estimate -> upscale -> pass 2 finishes",
+                              clip_index + 1, k, len(sigmas_p1) - 1 - k, k + 1, k, [round(float(x), 4) for x in sigmas_p1[:k + 1]])
+                else:
+                    _LOG.info("Clip %d: Pass 1 early stop: %d of %d %s steps (sigma %.4f), x0 estimate -> upscale -> normal refine",
+                              clip_index + 1, k, len(sigmas_p1) - 1, "AnyFlow 2.0" if self.anyflow2_mode else "HyperFlow",
+                              float(sigmas_p1[k]))
                 sigmas_p1 = pass1_steps_sigmas(sigmas_p1, k)
             elif early_stop:
                 sigmas_p1 = dual_pass1_sigmas(sigmas_p1, self.dual_split_step)
@@ -5496,6 +5515,9 @@ class MasterEngine:
                     _LOG.warning("Clip %d: audio-first and audio_refine_steps are both on; the refine re-samples the audio again", clip_index + 1)
                 model = self.initialize_pih3_model(keep_head=not pass2_enabled)
                 sigmas_p1 = self.pass1_sigmas
+            if early_stop and self.pih3_mode and not uf_two_pass and self.pass1_steps > 0 and pass2_enabled:
+                # the audio-first block above re-reads the full pi-H3 grid: keep the pass-1 early-stop cut (idempotent otherwise)
+                sigmas_p1 = pass1_steps_sigmas(sigmas_p1, self.pass1_steps)
             if uf_two_pass:
                 k_uf = self.pih3_steps - self.pih3_refine_tail
                 sigmas_p1 = sigmas_p1[:k_uf + 1]
