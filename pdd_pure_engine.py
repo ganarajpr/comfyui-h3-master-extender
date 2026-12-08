@@ -5228,8 +5228,9 @@ class MasterEngine:
         # Every later encode below uses this prompt (the CFG negative keeps its own text).
         continuity_keys = set()      # ref_images slots injected by continuity (memory picture, last-frame guide): never codec-pruned
         # DWD-sharpened frames fed back as reference pictures amplify high-frequency carving clip after clip (chain_memory + identity continuity):
-        # under the UltraFrame stabilizer the continuity COPIES (never the caller's tensors or user pictures) are softened a little.
-        if ((self.pih3_mode or self.pih3_refine) and pih3_is_ultraframe(self.pih3_version) and getattr(self, "chain_overlap_stab", None) is not None
+        # under the chain overlap stabilizer (any pi-H3 DWD version: 1.0 / 1.5 / UltraFrame) the continuity COPIES (never the caller's
+        # tensors or user pictures) are softened a little.
+        if ((self.pih3_mode or self.pih3_refine) and getattr(self, "chain_overlap_stab", None) is not None
                 and self.chain_overlap_stab.get("lut_hf", True)):
             if memory_frame is not None:
                 memory_frame = uf_overlap.soften_feedback_ref(memory_frame, radius=0.6, alpha=0.25)
@@ -5380,9 +5381,11 @@ class MasterEngine:
         self.last_draft = None
         self.memory_pick = None
         if not cached and clip_index > 0 and previous_draft is not None:
-            if uf_two_pass and not self.pih3_raw_context and previous_latent is not None:
-                # previous_draft is pass 1's half-denoised x0 estimate: the previous clip's finished, stabilized DWD pixels
-                # (registered under previous_latent at the pass-2 size) are the clean context, resized to this pass's size.
+            if (uf_two_pass or (self.pih3_mode and pass2_enabled and self.pih3_refine)) and not self.pih3_raw_context and previous_latent is not None:
+                # previous_draft is pass 1's raw DWD sampler latent (UltraFrame: a half-denoised x0 estimate): the previous clip's finished,
+                # stabilized DWD pixels (registered under previous_latent at the pass-2 size) are the clean context, resized to this pass's
+                # size, the same context pass 2 gets. Applies to every two-pass pi-H3 with a DWD refine (1.0 / 1.5 4+1 too), also with
+                # chain-memory truncated tails (previous_latent / previous_draft arrive truncated together, the DWD tail registered).
                 previous_draft = self._pih3_clean_context_for_size(previous_latent, (h1, w1), clip_index, int(context_length),
                                                                    template=previous_draft)
             elif self.pih3_mode and not pass2_enabled and not self.pih3_raw_context:
@@ -5632,7 +5635,7 @@ class MasterEngine:
                 positive=pos_p2,
                 latent_image=rejoined_latent,
                 sigmas=sigmas_p2,
-                seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0)) else seed,   # UltraFrame / AnyFlow 2+2 stage 2 re-noises with its own seed
+                seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0) or (self.pih3_mode and self.pih3_refine)) else seed,   # UltraFrame / AnyFlow 2+2 / pi-H3 refine stage 2 re-noises with its own seed
                 add_noise=not handover,
             )
         _LOG.info("Clip %d: pass 2 sampling %.1f s", clip_index + 1, time.time() - pass2_started)

@@ -560,7 +560,7 @@ class AnyFlow2Pass1EarlyStop(unittest.TestCase):
 
     def test_render_clip_wiring(self):
         self.assertIn('"AnyFlow 2.0" if self.anyflow2_mode else "HyperFlow"', ENGINE_SRC)
-        self.assertIn("seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0)) else seed", ENGINE_SRC)
+        self.assertIn("seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0) or (self.pih3_mode and self.pih3_refine)) else seed", ENGINE_SRC)
         self.assertIn("it needs HyperFlow 8-step or AnyFlow 2.0", ENGINE_SRC)
         self.assertIn("AnyFlow 2.0 only", NODE_SRC)
 
@@ -606,6 +606,80 @@ class Pih3SharedModelStaysHot(unittest.TestCase):
         self.assertIn('"1.5 DWD 4-step clean audio + balanced look + prompt boost (opt_v2_prompt)":', recipes)
 
 
+def _render_clip_if(substrings):
+    """The first top-level `if` of MasterEngine.render_clip whose test mentions every substring (compiled alone, like the other tests do)."""
+    tree = ast.parse(ENGINE_SRC)
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
+    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "render_clip")
+    node = next(n for n in fn.body if isinstance(n, ast.If) and all(s in ast.unparse(n.test) for s in substrings))
+    return node
+
+
+class Pih3TwoPassChaining(unittest.TestCase):
+    """Two-pass pi-H3 1.0 / 1.5 DWD (4+1, uf_two_pass False): chaining safeguards that used to be UltraFrame-only."""
+
+    def test_pass1_context_is_the_clean_dwd_context_for_every_two_pass_pih3_refine(self):
+        node = _render_clip_if(["clip_index > 0", "previous_draft is not None"])
+        calls = []
+        me = types.SimpleNamespace(pih3_mode=True, pih3_refine=True, pih3_raw_context=False, handover_steps=0)
+        me._pih3_clean_context_for_size = lambda latent, hw, idx, ctx, template=None: (calls.append(("size", latent, hw, idx, ctx, template)), "clean")[1]
+        me._pih3_clean_context = lambda *a, **k: (calls.append(("native", a)), "native")[1]
+
+        def run(**over):
+            calls.clear()
+            for k, v in over.items():
+                setattr(me, k, v)
+            ns = {"self": me, "cached": False, "clip_index": 1, "previous_draft": "draft", "previous_latent": "latent", "uf_two_pass": False,
+                  "pass2_enabled": True, "h1": 352, "w1": 608, "context_length": "22", "_LOG": LOG,
+                  "motion_ram_stub": None}
+            body = ast.Module(body=[ast.If(test=node.test, body=[node.body[0]], orelse=[]), ], type_ignores=[])
+            exec(compile(ast.fix_missing_locations(body), "pdd_pure_engine.py", "exec"), ns)
+            return ns["previous_draft"]
+
+        self.assertEqual(run(), "clean")                                   # 1.5 DWD 4+1: uf_two_pass is False, still the clean context
+        self.assertEqual(calls, [("size", "latent", (352, 608), 1, 22, "draft")])
+        self.assertEqual(run(pih3_raw_context=True), "draft")              # raw_context opts out
+        self.assertEqual(calls, [])
+        self.assertEqual(run(pih3_raw_context=False, pih3_refine=False), "draft")     # pi-H3 pass 1 without a DWD refine: unchanged branch
+        src = ENGINE_SRC
+        self.assertIn("(uf_two_pass or (self.pih3_mode and pass2_enabled and self.pih3_refine)) and not self.pih3_raw_context and previous_latent is not None", src)
+
+    def test_chain_memory_truncated_context_takes_the_same_path(self):
+        # master_node hands render_clip a truncated previous_latent (DWD tail registered under it) and a truncated previous_draft; the
+        # clean-context call is made on exactly those two, so no separate chain-memory branch is needed
+        master = (ROOT / "master_node.py").read_text(encoding="utf-8")
+        self.assertIn("previous_latent=ctx_latent,", master)
+        self.assertIn("previous_draft=ctx_draft,", master)
+        self.assertIn("register_dwd_truncated_tail(", master)
+        self.assertIn("self._pih3_clean_context_for_size(previous_latent, (h1, w1), clip_index, int(context_length),\n"
+                      "                                                                   template=previous_draft)", ENGINE_SRC)
+
+    def run_soften(self, version, stab, pih3=True, refine=True):
+        node = _render_clip_if(["self.pih3_refine", "chain_overlap_stab"])
+        seen = []
+        uf = types.SimpleNamespace(soften_feedback_ref=lambda t, radius, alpha: (seen.append((t, radius, alpha)), "soft(" + t + ")")[1])
+        me = types.SimpleNamespace(pih3_mode=pih3, pih3_refine=refine, pih3_version=version, chain_overlap_stab=stab)
+        ns = {"self": me, "uf_overlap": uf, "memory_frame": "mem", "last_frame_guide": "last"}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+        return ns["memory_frame"], ns["last_frame_guide"], seen
+
+    def test_feedback_refs_are_softened_for_pih3_15_dwd_under_the_stabilizer(self):
+        for version in ("1.0 DWD", "1.5 DWD", "UltraFrame DWD (Ref2VA)"):
+            mem, last, seen = self.run_soften(version, {"lut_hf": True, "xfade_frames": 4})
+            self.assertEqual((mem, last), ("soft(mem)", "soft(last)"), version)
+            self.assertEqual([(r, a) for _, r, a in seen], [(0.6, 0.25)] * 2)
+        mem, last, _ = self.run_soften("1.5 DWD", {"xfade_frames": 4})                 # lut_hf defaults to True
+        self.assertEqual((mem, last), ("soft(mem)", "soft(last)"))
+
+    def test_feedback_refs_stay_untouched_without_the_stabilizer_or_a_pih3_pass(self):
+        for stab, pih3, refine in ((None, True, True), ({"lut_hf": False}, True, True), ({"lut_hf": True}, False, False)):
+            mem, last, seen = self.run_soften("1.5 DWD", stab, pih3, refine)
+            self.assertEqual((mem, last, seen), ("mem", "last", []), (stab, pih3, refine))
+
+    def test_pass2_seed_is_decorrelated_for_every_pih3_refine(self):
+        self.assertIn("(self.pih3_mode and self.pih3_refine)) else seed", ENGINE_SRC)
+
+
 class UltraFrameRefineIsolation(unittest.TestCase):
     """AnyFlow 2.0 pass 1 + UltraFrame refine: the refine model loads from pih3_base_file at audio shift 6.0 and never sees the AnyFlow head."""
 
@@ -640,7 +714,7 @@ class UltraFrameRefineIsolation(unittest.TestCase):
     def test_chain_stabilizer_follows_the_refine_for_anyflow_pass1(self):
         # d94ba9e: (pih3_mode or pih3_refine) gates the UltraFrame stabilizer, so an AnyFlow pass 1 + UltraFrame refine gets it
         self.assertIn("(self.pih3_mode or self.pih3_refine) and _stab.get(\"enabled\") is None and _stab_on", ENGINE_SRC)
-        self.assertIn("(self.pih3_mode or self.pih3_refine) and pih3_is_ultraframe", ENGINE_SRC)
+        self.assertIn("(self.pih3_mode or self.pih3_refine) and getattr(self, \"chain_overlap_stab\", None) is not None", ENGINE_SRC)
 
     def test_diversity_lora_is_ignored_outside_plain_turbo(self):
         ns = _engine_ns({"TURBO_ACCEL_MODE": "Turbo LoRA", "clamp_diversity_steps": lambda s, n: s})

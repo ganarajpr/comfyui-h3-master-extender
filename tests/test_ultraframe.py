@@ -655,7 +655,7 @@ class UnityGain(unittest.TestCase):
         tree = ast.parse(SRC)
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
         fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "render_clip")
-        node = next(n for n in fn.body if isinstance(n, ast.If) and "pih3_is_ultraframe" in ast.unparse(n.test))
+        node = next(n for n in fn.body if isinstance(n, ast.If) and "self.pih3_refine" in ast.unparse(n.test) and "chain_overlap_stab" in ast.unparse(n.test))
         return compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), "pdd_pure_engine.py", "exec")
 
     def run_snippet(self, stab, version=UF, pih3=True, refine=False):
@@ -674,10 +674,21 @@ class UnityGain(unittest.TestCase):
         self.assertLess(ufo.lap_variance(ns["memory_frame"]), ufo.lap_variance(mem))
         self.assertLess(ufo.lap_variance(ns["last_frame_guide"]), ufo.lap_variance(last))
         for stab, version, pih3 in ((None, UF, True), ({"lut_hf": False, "xfade_frames": 4}, UF, True),
-                                    (dict(NS["UF_DEFAULT_CHAIN_STAB"]), "1.5 DWD", True), (dict(NS["UF_DEFAULT_CHAIN_STAB"]), UF, False)):
+                                    (dict(NS["UF_DEFAULT_CHAIN_STAB"]), UF, False)):
             mem, last, _, _, ns = self.run_snippet(stab, version, pih3)
             self.assertIs(ns["memory_frame"], mem, (stab, version, pih3))
             self.assertIs(ns["last_frame_guide"], last, (stab, version, pih3))
+
+    def test_render_clip_softens_for_every_pih3_dwd_version_under_the_stabilizer(self):
+        for version in ("1.0 DWD", "1.5 DWD", UF):
+            for pih3, refine in ((True, False), (False, True), (True, True)):
+                mem, last, mem0, last0, ns = self.run_snippet(dict(NS["UF_DEFAULT_CHAIN_STAB"]), version, pih3, refine)
+                self.assertTrue(torch.equal(mem, mem0) and torch.equal(last, last0), "the caller's tensors are untouched")
+                self.assertIsNot(ns["memory_frame"], mem, (version, pih3, refine))
+                self.assertIsNot(ns["last_frame_guide"], last, (version, pih3, refine))
+                self.assertLess(ufo.lap_variance(ns["memory_frame"]), ufo.lap_variance(mem))
+            mem, last, _, _, ns = self.run_snippet(None, version, True, True)                   # stabilizer off: untouched
+            self.assertIs(ns["memory_frame"], mem, version)
 
     def test_render_clip_never_softens_user_pictures(self):
         body = SRC[SRC.index("    def render_clip("):]
@@ -871,11 +882,11 @@ class MixedPikaUltraFrameRefine(unittest.TestCase):
         mem, last, _, _, ns = helper.run_snippet(stab, UF, pih3=False, refine=False)            # neither pass pi-H3: untouched
         self.assertIs(ns["memory_frame"], mem)
         self.assertIs(ns["last_frame_guide"], last)
-        mem, last, _, _, ns = helper.run_snippet(stab, "1.5 DWD", pih3=False, refine=True)
-        self.assertIs(ns["memory_frame"], mem)
+        mem, last, _, _, ns = helper.run_snippet(stab, "1.5 DWD", pih3=False, refine=True)       # any DWD version softens under the stabilizer
+        self.assertIsNot(ns["memory_frame"], mem)
         mem, last, _, _, ns = helper.run_snippet(None, UF, pih3=False, refine=True)
         self.assertIs(ns["memory_frame"], mem)
-        self.assertIn("(self.pih3_mode or self.pih3_refine) and pih3_is_ultraframe", SRC)
+        self.assertIn("if ((self.pih3_mode or self.pih3_refine) and getattr(self, \"chain_overlap_stab\", None) is not None", SRC)
 
     def refine_method(self):
         tree = ast.parse(SRC)
@@ -1894,8 +1905,8 @@ class TwoPassGate(unittest.TestCase):
         self.assertIn("uf_two_pass = self._uf_two_pass_active(pass2_enabled)", body)
         self.assertIn("sigmas_p1 = sigmas_p1[:k_uf + 1]", body)
         self.assertIn("k_uf = self.pih3_steps - self.pih3_refine_tail", body)
-        self.assertIn("seed=seed + 1000 if uf_two_pass else seed", body)
-        self.assertIn("if not uf_two_pass:\n                    # UltraFrame two-pass: pass 1 and pass 2 share", body)
+        self.assertIn("seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0) or (self.pih3_mode and self.pih3_refine)) else seed", body)
+        self.assertIn("if not uf_two_pass and not self._pih3_pass1_is_the_refine_model():\n                    # UltraFrame two-pass / any pi-H3 refine on the same adapter as pass 1: pass 1 and pass 2 share", body)
         self.assertIn("self._pih3_clean_context_for_size(previous_latent, (h1, w1), clip_index", body)
         # early stop samples with return_denoised so the 3D upscaler gets the clean x0 estimate
         self.assertIn("return_denoised=early_stop", body)
