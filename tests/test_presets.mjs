@@ -21,7 +21,7 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     anyflow2_uf_refine: "AnyFlow 2.0 + UltraFrame Refine (4+1)",
     anyflow2_4p1: "AnyFlow 2.0 · 4+1 Refine · ~62 s",
     anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
-    pih3_opt_v1_clean: "pi-H3 1.5 · Action / Fights (opt_v1_clean) · ~95 s",
+    pih3_opt_v1_clean: "pi-H3 1.5 · 720p Chainable (hyb25 · opt_v1_chain) · ~105 s",
     pih3_fast_4p1: "pi-H3 1.5 · Fast 4+1 (opt_v2_prompt) · ~62 s",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
@@ -240,17 +240,17 @@ for (const p of MASTER_PRESETS) {
     assert.equal(std.sparse_tau, 1.3); assert.equal(std.sparse_dense_blocks, "auto"); assert.equal(std.sparse_start_percent, -1); assert.equal(std.sparse_sink, "auto");
 }
 
-// pi-H3 1.5 Action / Fights (opt_v1_clean): single-pass 720p pi-H3 1.5 DWD 4-step with the clean trunk recipe
+// pi-H3 1.5 720p Chainable (id pih3_opt_v1_clean kept for saved workflows): single-pass 720p pi-H3 1.5 DWD 4-step on hyb25 with opt_v1_chain
 const opt = byId("pih3_opt_v1_clean");
-const RECIPE = "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)";
+const RECIPE = "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)";
 assert.equal(opt.group, "primary");
 assert.deepEqual(opt.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
-    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors", pih3_steps: 4,
-    pih3_recipe: RECIPE, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine",
+    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors", pih3_steps: 4,
+    pih3_recipe: RECIPE, chain_memory: "picture + context", pass1_steps: 0, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine",
     sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1.3, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
-}, "opt_v1_clean values");
-assert(opt.hint.includes("opt_v1_clean") && opt.hint.includes("~95 s") && !opt.hint.includes("\n"));
+}, "opt_v1_chain values");
+assert(opt.hint.includes("opt_v1_chain") && opt.hint.includes("hyb25") && opt.hint.includes("~105") && !opt.hint.includes("\n"));
 {
     // the recipe name is a real key of pih3_recipes.py (and a live option of the node), spelled exactly
     const py = fs.readFileSync(new URL("../pih3_recipes.py", import.meta.url), "utf8");

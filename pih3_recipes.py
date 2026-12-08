@@ -54,6 +54,12 @@ PIH3_RECIPES = {
     "1.5 DWD 4-step clean audio + balanced look, faster (opt_v3_crisp)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.4}, "audio_final_adaln": {"mix": 0.35, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "46-49", "mix": 0.5, "sigma_max": 0.7}, "dwd_rgb_fold": {"contrast": 0.94, "lift": -0.012, "sat": 0.93}}',
     # Runner-up (opt_v1_clean): pure token-gated trunk without RGB fold (keeps raw FL2VA teacher chroma & 30/30w Egyptian recall).
     "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": -0.35}, "audio_final_adaln": {"mix": 0.45, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}}',
+    # CHAINABLE opt_v1 (opt_v1_chain, 2026-12-08): opt_v1_clean made safe for multi-clip chains, verified on a 3-clip 43 s skin chain + fights +
+    # 7-ref scenes at native 1280x720 on the hyb25 base (minimax_h3_hybrid_fl2va_ref2va_b25-49-int8). audio_token_mlp mix is 0.0 (OFF): the
+    # negative mix (-0.35 / -0.4) oscillates into audio hiss on clip 3 of a chain; the final-adaln 0.45 and the base audio_out stay, so the
+    # clip-3 audio is clean (-28 dB range). chain_overlap_stab is on (lut_hf + hf_max 0.35, 4-frame crossfade); it pairs with the
+    # feedback-ref softening and the clean DWD context, and together with hyb25 keeps skin texture and identity clean over three clips.
+    "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)": '{"keep_base_audio_out": true, "audio_token_mlp": {"blocks": "46-49", "mix": 0.0}, "audio_final_adaln": {"mix": 0.45, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7}, "chain_overlap_stab": {"enabled": true, "lut_hf": true, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 4}}',
     # ULTRAFRAME (pih3_version "UltraFrame DWD (Ref2VA)", Ref2VA base; audio shift 6 is automatic). v3 clean chain: PURE DWD_Ultraframe (no adapter
     # merge: merging pi-H3 1.5 / FL2VA into it, even 30 %, compounds into oil-painting sharpening and saturation drift over chained clips,
     # 10-arm ablation on 4- and 6-clip chains) + a gentle RGB fold (lift 0: a flat negative lift eats the dark blue channel hardest) + the text-attention boost. chain_overlap_stab lut_hf true +

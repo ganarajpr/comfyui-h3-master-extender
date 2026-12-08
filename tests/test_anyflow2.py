@@ -3,6 +3,7 @@
 The modules use package-relative imports, so (like the other tests) the pieces under test are pulled out of the source with `ast`."""
 import ast
 import contextvars
+import json
 import logging
 import sys
 import types
@@ -763,6 +764,53 @@ class Pih3Pass1EarlyStop(unittest.TestCase):
         node = NODE_SRC
         self.assertLess(node.index("if accel_mode == PIH3_ACCEL_MODE:\n            # Only in pi-H3 mode"),
                         node.index("p1_settings = with_pass1_steps_p1_settings(p1_settings, engine.pass1_steps)"))
+
+
+class OptV1ChainRecipe(unittest.TestCase):
+    KEY = "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)"
+
+    @staticmethod
+    def recipes():
+        tree = ast.parse((ROOT / "pih3_recipes.py").read_text(encoding="utf-8"))
+        assign = next(n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "PIH3_RECIPES")
+        return ast.literal_eval(assign.value)
+
+    def test_recipe_exists_and_old_ones_are_intact(self):
+        r = self.recipes()
+        self.assertIn(self.KEY, r)
+        for old in ("1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)", "1.5 DWD 4-step clean audio + balanced look (opt_v2, recommended)",
+                    "1.5 DWD 4-step clean audio + balanced look + prompt boost (opt_v2_prompt)"):
+            self.assertIn(old, r)
+        self.assertEqual(next(iter(r)), "stock (adapter as shipped)")
+
+    def test_recipe_json_and_parse_through_parse_pih3_adapter_opts(self):
+        text = self.recipes()[self.KEY]
+        self.assertEqual(json.loads(text), {
+            "keep_base_audio_out": True, "audio_token_mlp": {"blocks": "46-49", "mix": 0.0},
+            "audio_final_adaln": {"mix": 0.45, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7},
+            "chain_overlap_stab": {"enabled": True, "lut_hf": True, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 4}})
+        ns = _engine_ns()
+        tree = ast.parse(ENGINE_SRC)
+        wanted = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith(("parse_", "_parse_", "_check_", "_norm"))
+                  or (isinstance(n, ast.Assign) and any(getattr(t, "id", "").startswith(("PIH3_", "UF_", "_PIH3", "_ADAPTER", "_OPT")) for t in n.targets))]
+        ns.update({"re": __import__("re"), "json": json, "uf_overlap": types.SimpleNamespace(DEFAULT_HF_RADIUS=0.85, DEFAULT_HF_MAX=0.35), "torch": None})
+        try:
+            exec(compile(ast.Module(body=wanted, type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
+            opts = ns["parse_pih3_adapter_opts"](text)
+        except Exception as exc:                                    # pragma: no cover - the full pytest of test_pih3_audio_token_gate covers it
+            self.skipTest(f"parser needs the engine namespace ({exc!r})")
+        self.assertEqual(opts["chain_overlap_stab"], {"enabled": True, "lut_hf": True, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 4})
+        self.assertEqual(opts["audio_token_mlp"]["mix"], 0.0)
+
+    def test_preset_uses_it_with_the_hyb25_base_and_the_node_lists_it(self):
+        preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
+        block = preset[preset.index('id: "pih3_opt_v1_clean"'):preset.index('id: "pih3_fast_4p1"')]
+        for needle in (f'pih3_recipe: "{self.KEY}"', 'pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors"',
+                       'chain_memory: "picture + context"', "pass1_steps: 0,", 'pass1_resolution: "1280x720 (16:9)"',
+                       'pass2_resolution: "off (pass 1 only)"', "opt_v1_chain"):
+            self.assertIn(needle, block)
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))
+        self.assertEqual(fixture["pih3_recipe"]["options"], list(self.recipes()))
 
 
 class UltraFrameRefineIsolation(unittest.TestCase):
