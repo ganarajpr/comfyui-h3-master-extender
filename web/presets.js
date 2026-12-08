@@ -139,7 +139,7 @@ export const MASTER_PRESETS = [
         id: "anyflow2_3p1",
         group: "primary",
         label: "AnyFlow 2.0 \u00b7 3+1 Fast \u00b7 ~55 s",
-        hint: "AnyFlow 2.0 H3 Ref2VA, 3 of 4 steps at 608x352 (pass1_steps 3, stopping at sigma 0.706), LMS 3D latent upscale, then a 1-step AnyFlow 2.0 native refine ([0.605 -> 0], pass2_denoise 0.17) at 1280x720 with Sol-Attn: same model (no second load), decoded through the video VAE. ~55 s per 15 s 720p clip (saves ~3-8 s/clip vs 4+1). Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
+        hint: "AnyFlow 2.0 H3 Ref2VA, 3 of 4 steps at 608x352 (pass1_steps 3, stopping at sigma 0.706), LMS 3D latent upscale, then a 1-step AnyFlow 2.0 native refine ([0.706 -> 0], pass2_denoise 0.25 matching the step-3 handoff sigma) at 1280x720 with Sol-Attn: same model (no second load), decoded through the video VAE. ~55 s per 15 s 720p clip (saves ~3-8 s/clip vs 4+1). Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
             accel_mode: "AnyFlow 2.0",
@@ -153,7 +153,7 @@ export const MASTER_PRESETS = [
             upscaler_model: UF_LMS,
             pass2_engine: "LoRA refine",
             pass2_lora: "none",
-            pass2_denoise: 0.17,
+            pass2_denoise: 0.25,
             pass1_steps: 3,
             pass2_steps: 4,
             ...UF_SPARSE,

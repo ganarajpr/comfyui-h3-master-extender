@@ -213,11 +213,12 @@ for (const p of MASTER_PRESETS) {
 // AnyFlow 2.0 3+1 Fast: anyflow2_4p1 plus pass1_steps 3 (pass 1 stops after 3 of 4 steps, sigma 0.7059)
 const af31 = byId("anyflow2_3p1");
 assert.equal(af31.group, "primary");
-assert.deepEqual(af31.values, { ...af41.values, pass1_steps: 3 }, "3+1 = 4+1 with pass1_steps 3");
+assert.deepEqual(af31.values, { ...af41.values, pass1_steps: 3, pass2_denoise: 0.25 }, "3+1 = 4+1 with pass1_steps 3 and the exact 0.7059 -> 0 handoff");
+assert.equal(af41.values.pass2_denoise, 0.17, "4+1 stays at 0.17 (its pass 1 converges to 0)");
 assert.equal(af31.values.accel_mode, "AnyFlow 2.0");
-assert.equal(af31.values.pass2_denoise, 0.17);
+assert.equal(af31.values.pass2_denoise, 0.25);
 assert.equal(af31.values.upscaler_model, "h3_upscaler_lms_v0.1.safetensors");
-assert(af31.hint.includes("pass1_steps 3") && af31.hint.includes("~55 s") && !af31.hint.includes("\n"));
+assert(af31.hint.includes("pass1_steps 3") && af31.hint.includes("[0.706 -> 0]") && af31.hint.includes("pass2_denoise 0.25") && af31.hint.includes("~55 s") && !af31.hint.includes("\n"));
 assert.deepEqual(PASS1_STEPS_RESET, { pass1_steps: 0 });
 assert.equal(inputs.pass1_steps.type, "INT");
 for (const p of MASTER_PRESETS) {
