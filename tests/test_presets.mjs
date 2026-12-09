@@ -5,7 +5,7 @@ import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 // The dropdown is exactly five presets, all primary: the four benchmarked UltraFrame configurations and Standard (Pika + DMAD).
-const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_steppe_fast", "anyflow2_single", "pih3_opt_v1_clean", "pih3_opt_v1_clean_2step", "pih3_fast_4p1", "pih3_fast_2step_1p1", "pih3_steppe_fast", "pih3_steppe_fast_2step", "standard"];
+const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_steppe_fast", "anyflow2_single", "pih3_opt_v1_clean", "pih3_opt_v1_clean_2step", "pih3_fast_4p1", "pih3_fast_2step_1p1", "pih3_steppe_fast", "standard"];
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), IDS, "exact dropdown order");
 assert(MASTER_PRESETS.every(p => p.group === "primary"), "all primary");
 const REMOVED = ["standard_sol", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost",
@@ -27,7 +27,6 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     pih3_fast_4p1: "pi-H3 1.5 · Fast 480p 3+1 Chainable (hyb25 · cons5) · ~75 s",
     pih3_fast_2step_1p1: "pi-H3 1.5 · 2-step · Fast 480p 1+1 Chainable (hyb25 · cons5) · ~67 s",
     pih3_steppe_fast: "pi-H3 1.5 · Fast Steppe 768p (no Pass 2) · ~45 s",
-    pih3_steppe_fast_2step: "pi-H3 1.5 · 2-step · Fast Steppe 768p (no Pass 2) · ~47 s",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
 for (const p of MASTER_PRESETS) {
@@ -357,7 +356,7 @@ for (const p of [afFast, piFast]) {
     assert(p.hint.includes("672x384") && p.hint.includes("1344x768") && p.hint.includes("~45 s") && p.hint.includes("no Pass-2") && !p.hint.includes("\n"));
     assert.equal(p.values.pass2_resolution.startsWith("off"), false, "upscale only needs pass 2 'on' (it sets the target size)");
 }
-assert.deepEqual(MASTER_PRESETS.filter(p => p.values.pass2_engine === UPONLY).map(p => p.id), ["anyflow2_steppe_fast", "pih3_steppe_fast", "pih3_steppe_fast_2step"]);
+assert.deepEqual(MASTER_PRESETS.filter(p => p.values.pass2_engine === UPONLY).map(p => p.id), ["anyflow2_steppe_fast", "pih3_steppe_fast"]);
 for (const fastP of [afFast, piFast]) {
     for (const p of MASTER_PRESETS) {
         if (p.id === fastP.id) continue;
@@ -374,12 +373,12 @@ for (const fastP of [afFast, piFast]) {
     assert.equal(matchPreset((n) => (n === "pass2_engine" ? "LoRA refine" : fastP.values[n]))?.id !== fastP.id, true);
 }
 assert.notEqual(afFast.values.accel_mode, piFast.values.accel_mode);
-assert.equal(MASTER_PRESETS.every(p => p.id === "anyflow2_steppe_fast" || p.id === "pih3_steppe_fast" || p.id === "pih3_steppe_fast_2step" || p.values.pass2_engine !== UPONLY), true);
+assert.equal(MASTER_PRESETS.every(p => p.id === "anyflow2_steppe_fast" || p.id === "pih3_steppe_fast" || p.values.pass2_engine !== UPONLY), true);
 
 // Spark-Attn defaults: the 720p / 768p primary presets use ComfyUI-Spark-H3; the two low-res Fast No-Pass-2 presets run dense
 const SPARK = { sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto" };
 const SPARK_IDS = ["pih3_opt_v1_clean", "pih3_opt_v1_clean_2step", "pih3_fast_4p1", "pih3_fast_2step_1p1", "anyflow2_4p1", "anyflow2_single"];
-const DENSE_IDS = ["anyflow2_steppe_fast", "pih3_steppe_fast", "pih3_steppe_fast_2step"];
+const DENSE_IDS = ["anyflow2_steppe_fast", "pih3_steppe_fast"];
 for (const id of SPARK_IDS) {
     const v = byId(id).values;
     assert.deepEqual({ sla_enabled: v.sla_enabled, sparse_method: v.sparse_method, sparse_tau: v.sparse_tau, sparse_start_percent: v.sparse_start_percent,
@@ -494,8 +493,8 @@ console.log("presets ok");
 {
     const byId = (id) => MASTER_PRESETS.find((p) => p.id === id);
     const twins = { pih3_opt_v1_clean_2step: ["pih3_opt_v1_clean", { pih3_steps: 2 }],
-                    pih3_fast_2step_1p1: ["pih3_fast_4p1", { pih3_steps: 2, pass1_steps: 1, pih3_refine_steps: 2 }],
-                    pih3_steppe_fast_2step: ["pih3_steppe_fast", { pih3_steps: 2 }] };
+                    pih3_fast_2step_1p1: ["pih3_fast_4p1", { pih3_steps: 2, pass1_steps: 1, pih3_refine_steps: 2 }] };
+    assert(!MASTER_PRESETS.some((p) => p.id === "pih3_steppe_fast_2step"), "no 2-step Fast Steppe: the 2-step DWD latent VAE-decodes distorted");
     for (const [id, [base, steps]] of Object.entries(twins)) {
         assert.deepEqual(byId(id).values, { ...byId(base).values, ...steps }, `${id} = ${base} + ${JSON.stringify(steps)}`);
         assert.equal(matchPreset((n) => byId(id).values[n])?.id, id, `${id} matches itself, not ${base}`);
