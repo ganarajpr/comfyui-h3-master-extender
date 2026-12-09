@@ -2906,6 +2906,31 @@ def capture_x0_callback(base, store):
     return callback
 
 
+class VideoOnlyRandomNoise:
+    """Noise_RandomNoise(seed) for the VIDEO stream of a joint AV latent and exact zeros for the AUDIO stream.
+
+    Continuous audio hand-over of an early-stop two-pass render: pass 1 stops at sigma_split and hands pass 2 its noisy Euler audio
+    state (the sampler's inverse_noise_scaling x / (1 - sigma) output). Pass 2's noise_scaling is sigma * noise + (1 - sigma) * latent, so with
+    ZERO audio noise the audio latent comes back bit-for-bit as the noisy state pass 1 stopped at, and the audio finishes its own
+    trajectory instead of being re-noised with fresh Gaussian noise (which rings at the audio VAE's temporal stride harmonics).
+    The video stream gets exactly the noise Noise_RandomNoise(seed) would give it (the audio noise is generated, then zeroed, so the
+    RNG consumption and the video noise are unchanged)."""
+
+    def __init__(self, seed, base_cls=None):
+        self.seed = seed
+        self.base_cls = base_cls
+
+    def generate_noise(self, input_latent):
+        base_cls = self.base_cls
+        if base_cls is None:
+            from comfy_extras.nodes_custom_sampler import Noise_RandomNoise as base_cls
+        noise = base_cls(self.seed).generate_noise(input_latent)
+        if getattr(noise, "is_nested", False):
+            video, audio = noise.unbind()
+            return type(noise)((video, torch.zeros_like(audio)))
+        return noise
+
+
 def clean_latent_from_x0(model_patcher, x0):
     """The last step's x0 (model latent space) mapped back to the latent the VAE and upscaler expect."""
     return model_patcher.model.process_latent_out(x0.to(torch.float32))
@@ -4858,7 +4883,7 @@ class MasterEngine:
                                   add_noise=False)
 
     def _sample_euler(self, model, positive, latent_image, sigmas, seed, return_denoised=False, ff_chunk=True,
-                      sampler_name=None, add_noise=True, cfg=1.0, negative=None):
+                      sampler_name=None, add_noise=True, cfg=1.0, negative=None, zero_audio_noise=False):
         """Standard Euler sampling using ComfyUI core sampler internals directly.
 
         NOTE: Do NOT place any bare 'import comfy' statements inside this function.
@@ -4881,6 +4906,8 @@ class MasterEngine:
         # DisableNoise node does. The previous segment ended at this one's first sigma; the sampler's own
         # inverse_noise_scaling (end of segment 1) / noise_scaling (start of segment 2) pair round-trips the latent.
         noise_obj = Noise_RandomNoise(seed) if add_noise else Noise_EmptyNoise()
+        if add_noise and zero_audio_noise:
+            noise_obj = VideoOnlyRandomNoise(seed, Noise_RandomNoise)      # audio carried un-re-noised (continuous audio hand-over)
 
         # Size the feed-forward chunking to this pass's packed token count.
         # CFG > 1 with a negative runs the conditional and unconditional branches (a batch of 2): size for both.
@@ -4950,13 +4977,21 @@ class MasterEngine:
             dumper.decode_frames(self.vae)
         if return_denoised:
             # The sigmas stop above 0, so `samples` still carries noise; the last step's x0 prediction is the clean estimate.
+            # Its AUDIO stream is kept (under an internal key render_clip pops) for the continuous audio hand-over.
+            audio_noisy = None
+            if getattr(samples, "is_nested", False):
+                audio_noisy = list(samples.unbind())[1].to(comfy.model_management.intermediate_device())
             samples = clean_latent_from_x0(guider.model_patcher, x0_output["x0"])
+        else:
+            audio_noisy = None
         samples = samples.to(comfy.model_management.intermediate_device())
 
         out = latent.copy()
         out.pop("downscale_ratio_spacial", None)
         out.pop("downscale_ratio_temporal", None)
         out["samples"] = samples
+        if audio_noisy is not None:
+            out["_audio_noisy"] = audio_noisy
         return out
 
     def _run_3d_upscaler(self, video_latent_4d_or_5d, target_w, target_h):
@@ -5561,6 +5596,10 @@ class MasterEngine:
                     # (base, adapter, keep_dwd, adapter-key) model, which stays hot
                     self._unload_pih3()
 
+        # The early-stop sampler's noisy audio state (continuous audio hand-over): never part of a draft, cache or chain context.
+        audio_noisy = sampled_p1.pop("_audio_noisy", None) if isinstance(sampled_p1, dict) else None
+        p1_end_sigma = float(sigmas_p1[-1]) if (audio_noisy is not None and early_stop) else None
+
         if not pass2_enabled:
             if self.pih3_mode and not cached:
                 # The DWD head fired on pass 1's last step: its pixels are the clip (no half-finished VAE decode, #21).
@@ -5637,6 +5676,17 @@ class MasterEngine:
         # windows when the clip is longer than pass2_chunk_frames.
         pass2_started = time.time()
         handover = self.handover_steps > 0
+        audio_handover = bool(
+            audio_noisy is not None and p1_end_sigma is not None and self.pih3_mode and self.pih3_refine and not handover
+            and not getattr(self, "pass2_audio_from_p1", False) and not self._audio_first_active()
+            and (uf_two_pass or self._pih3_pass1_is_the_refine_model())
+            and abs(p1_end_sigma - float(sigmas_p2[0])) < 1e-4)
+        if audio_handover:
+            # pass 1 and pass 2 share the audio shift and the sigma, so the noisy audio state IS pass 2's starting audio
+            rejoined_latent = {"samples": comfy.nested_tensor.NestedTensor((video_upscaled, audio_noisy.to(video_upscaled.device,
+                                                                                                          video_upscaled.dtype)))}
+            _LOG.info("Clip %d: pass-2 continuous audio handover (video re-noised at sigma %.4f, audio carried un-re-noised from pass 1)",
+                      clip_index + 1, float(sigmas_p2[0]))
         if handover:
             if abs(float(sigmas_p2[0]) - float(self.handover_sigma)) > 1e-5:
                 _LOG.warning("Clip %d: handover: pass-1 stopped at sigma %.6f but the refine grid starts at %.6f",
@@ -5659,6 +5709,7 @@ class MasterEngine:
                 sigmas=sigmas_p2,
                 seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0) or (self.pih3_mode and self.pih3_refine)) else seed,   # UltraFrame / AnyFlow 2+2 / pi-H3 refine stage 2 re-noises with its own seed
                 add_noise=not handover,
+                zero_audio_noise=audio_handover,
             )
         _LOG.info("Clip %d: pass 2 sampling %.1f s", clip_index + 1, time.time() - pass2_started)
         if self.pih3_refine:

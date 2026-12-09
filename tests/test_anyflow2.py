@@ -827,6 +827,107 @@ class OptV1ChainRecipe(unittest.TestCase):
         self.assertEqual(fixture["pih3_recipe"]["options"], list(self.recipes()))
 
 
+class FakeTensor(list):
+    """A flat tensor stand-in for the torch-free tests."""
+
+
+class FakeNested:
+    is_nested = True
+
+    def __init__(self, parts):
+        self.parts = tuple(parts)
+
+    def unbind(self):
+        return self.parts
+
+
+class ContinuousAudioHandover(unittest.TestCase):
+    """Early-stop two-pass pi-H3 (3+1): pass 2 re-noises the VIDEO only; the audio carries pass 1's noisy Euler state un-re-noised."""
+
+    @staticmethod
+    def noise_cls():
+        ns = _engine_ns({"torch": types.SimpleNamespace(zeros_like=lambda t: FakeTensor([0.0] * len(t)))})
+        exec(compile(ast.Module(body=_module_names(ast.parse(ENGINE_SRC), (), ()) + [
+            n for n in ast.parse(ENGINE_SRC).body if isinstance(n, ast.ClassDef) and n.name == "VideoOnlyRandomNoise"], type_ignores=[]),
+            "pdd_pure_engine.py", "exec"), ns)
+        return ns["VideoOnlyRandomNoise"]
+
+    class Base:
+        def __init__(self, seed):
+            self.seed = seed
+
+        def generate_noise(self, latent):
+            return FakeNested((FakeTensor([self.seed + 0.1, self.seed + 0.2]), FakeTensor([9.0, 9.0, 9.0])))
+
+    def test_video_noise_is_the_base_noise_and_audio_noise_is_exactly_zero(self):
+        noise = self.noise_cls()(42, self.Base).generate_noise(None)
+        base = self.Base(42).generate_noise(None)
+        self.assertEqual(list(noise.unbind()[0]), list(base.unbind()[0]))
+        self.assertNotEqual(sum(abs(v) for v in noise.unbind()[0]), 0.0)
+        self.assertEqual(list(noise.unbind()[1]), [0.0, 0.0, 0.0])
+        self.assertIsInstance(noise, FakeNested)
+
+    def test_non_nested_noise_is_passed_through(self):
+        class Plain:
+            def __init__(self, seed):
+                pass
+
+            def generate_noise(self, latent):
+                return "plain"
+        self.assertEqual(self.noise_cls()(1, Plain).generate_noise(None), "plain")
+
+    def test_const_flow_round_trip_keeps_the_audio_bit_for_bit_and_renoises_the_video(self):
+        # ComfyUI CONST: inverse_noise_scaling(s, x) = x / (1 - s); noise_scaling(s, n, latent) = s * n + (1 - s) * latent
+        inverse = lambda s, x: x / (1.0 - s)
+        scaling = lambda s, n, latent: s * n + (1.0 - s) * latent
+        for sigma in (0.6667, 0.727, 0.9):
+            for x_noisy in (-1.7, 0.0, 0.31, 2.5):
+                carried = scaling(sigma, 0.0, inverse(sigma, x_noisy))
+                self.assertAlmostEqual(carried, x_noisy, delta=1e-12 + abs(x_noisy) * 2.4e-7)     # within float32 eps
+                self.assertNotAlmostEqual(scaling(sigma, 0.8, inverse(sigma, x_noisy)), x_noisy, delta=1e-3)   # fresh noise would change it
+
+    def activation(self, **over):
+        tree = ast.parse(ENGINE_SRC)
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
+        fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "render_clip")
+        node = next(n for n in ast.walk(fn) if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "audio_handover")
+        me = types.SimpleNamespace(pih3_mode=True, pih3_refine=True, pass2_audio_from_p1=False)
+        me._audio_first_active = lambda: over.pop("audio_first", False)
+        me._pih3_pass1_is_the_refine_model = lambda: over.pop("same_model", True)
+        ns = {"self": me, "audio_noisy": FakeTensor([1.0]), "p1_end_sigma": 0.6667, "handover": False, "uf_two_pass": False,
+              "sigmas_p2": [0.6667, 0.0]}
+        for k in ("pih3_mode", "pih3_refine", "pass2_audio_from_p1"):
+            if k in over:
+                setattr(me, k, over.pop(k))
+        ns.update(over)
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+        return ns["audio_handover"]
+
+    def test_active_for_pih3_480p_3_plus_1_and_ultraframe_3_plus_1(self):
+        self.assertTrue(self.activation())                                              # pi-H3 1.5: uf_two_pass False, same hot model
+        self.assertTrue(self.activation(uf_two_pass=True, p1_end_sigma=0.727, sigmas_p2=[0.727, 0.0]))     # UltraFrame 3+1
+
+    def test_skipped_when_it_cannot_be_exact(self):
+        for over in ({"pass2_audio_from_p1": True}, {"audio_first": True}, {"p1_end_sigma": 0.6}, {"p1_end_sigma": None},   # None = no early stop (4+1)
+                     {"audio_noisy": None}, {"handover": True}, {"pih3_refine": False}, {"pih3_mode": False}, {"same_model": False}):
+            self.assertFalse(self.activation(**over), over)
+
+    def test_wiring(self):
+        i = ENGINE_SRC.index("    def render_clip(")
+        body = ENGINE_SRC[i:]
+        self.assertIn("zero_audio_noise=audio_handover,", body)
+        self.assertIn("pass-2 continuous audio handover (video re-noised at sigma %.4f, audio carried un-re-noised from pass 1)", body)
+        # the internal key is popped before anything stores or returns the pass-1 latent
+        self.assertLess(body.index('sampled_p1.pop("_audio_noisy", None)'), body.index("self.last_draft = None if cached else sampled_p1\n            return"))
+        self.assertLess(body.index('sampled_p1.pop("_audio_noisy", None)'), body.index("self.last_draft = None if cached else sampled_p1\n        # Separate AV latent"))
+        # the sampler keeps the noisy audio only when it returns x0, and only as an internal key
+        self.assertIn('out["_audio_noisy"] = audio_noisy', ENGINE_SRC)
+        self.assertIn("audio_noisy = list(samples.unbind())[1]", ENGINE_SRC)
+        self.assertIn("noise_obj = VideoOnlyRandomNoise(seed, Noise_RandomNoise)", ENGINE_SRC)
+        # the clean x0 stays the draft / chain context
+        self.assertIn("self.last_draft = None if cached else sampled_p1", body)
+
+
 class UltraFrameRefineIsolation(unittest.TestCase):
     """AnyFlow 2.0 pass 1 + UltraFrame refine: the refine model loads from pih3_base_file at audio shift 6.0 and never sees the AnyFlow head."""
 
