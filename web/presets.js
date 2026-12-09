@@ -21,7 +21,8 @@ const UF_LMS = "h3_upscaler_lms_v0.1.safetensors";
 const UF_V2 = "UltraFrame \u00b7 v3 clean chain + polish (recommended)";
 const UF_V2_REAL = "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)";
 // Spark-Attn (ComfyUI-Spark-H3, v0.2.0+): the default sparse attention of the 720p / 768p primary presets (falls back to dense when not installed).
-const SPARK_SPARSE = { sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto" };
+// sla_sparsity 0.95 = 95% sparse = Spark topk_ratio 0.05 (the node's own sla_sparsity default stays 0.9 for the legacy sla / vsa methods).
+const SPARK_SPARSE = { sla_enabled: true, sparse_method: "spark-attn", sla_sparsity: 0.95, sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto" };
 const UF_SPARSE = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows" };
 // MoreDense10: dense attention in the first 4 and last 6 blocks, later start, tighter tau (benchmarked 2+2 winner)
 const UF_DENSE10 = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 0.7, sparse_start_percent: 0.25, sparse_dense_blocks: "0, 1, 2, 3, 44, 45, 46, 47, 48, 49", sparse_sink: "exact_kv_and_rows" };
@@ -301,6 +302,9 @@ export const PASS2_AUDIO_RESET = { pass2_audio: "pass 2 (refined)" };
 
 export const SLA_ON_RESET = { sla_enabled: true };
 
+// spark-attn presets set sla_sparsity 0.95; a target that does not set it gets the node default (0.9, what sla / vsa run at) back.
+export const SPARK_EXIT_RESETS = { sla_sparsity: 0.9 };
+
 // What leaving a pi-H3 refine preset that is NOT UltraFrame (pih3_fast_4p1) for a non-refine preset puts back (UltraFrame has UF_EXIT_RESETS).
 export const REFINE_EXIT_RESETS = { pih3_refine_steps: 2, pih3_refine_tail: 1 };
 
@@ -313,10 +317,11 @@ export function presetValuesToApply(previous, target) {
     const leavingSol = previous && isSparse(previous.values.sparse_method) && !isSparse(target.values.sparse_method);
     // the dense presets set sla_enabled false: a target that does not set sla_enabled gets it back on
     const leavingDense = previous && previous.values.sla_enabled === false && target.values.sla_enabled === undefined;
+    const leavingSpark = previous && previous.values.sparse_method === "spark-attn" && target.values.sla_sparsity === undefined;
     const leavingP1Audio = previous && previous.values.pass2_audio === "pass 1" && target.values.pass2_audio === undefined;
     const leavingRefine = !leavingUf && previous && previous.values.pass2_engine === REFINE && target.values.pass2_engine !== REFINE;
     const leavingP1Steps = previous && previous.values.pass1_steps > 0 && !("pass1_steps" in target.values);
-    return { ...(leavingDense ? SLA_ON_RESET : {}), ...(leavingP1Steps ? PASS1_STEPS_RESET : {}), ...(leavingRefine ? REFINE_EXIT_RESETS : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
+    return { ...(leavingSpark ? SPARK_EXIT_RESETS : {}), ...(leavingDense ? SLA_ON_RESET : {}), ...(leavingP1Steps ? PASS1_STEPS_RESET : {}), ...(leavingRefine ? REFINE_EXIT_RESETS : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
 }
 
 const same = (a, b) => (typeof b === "number" ? Number(a) === b : typeof b === "boolean" ? a === b : String(a) === String(b));

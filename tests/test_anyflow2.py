@@ -1406,8 +1406,12 @@ class SparkAttention(unittest.TestCase):
         self.assertIn("topk_ratio = 1 - sla_sparsity: 0.90 -> 0.10 fastest, 0.80 -> 0.20 balanced", NODE_SRC)
         self.assertIn('settings["topk_ratio"] = round(max(0.01, min(1.0, 1.0 - sp)), 4)', ENGINE_SRC)
         self.assertIn("return self._apply_spark_attention(model, sparsity)", ENGINE_SRC)
-        # the presets stay untouched (no hardcoded sla_sparsity yet)
-        self.assertNotIn("sla_sparsity", (ROOT / "web" / "presets.js").read_text(encoding="utf-8"))
+        # sla_sparsity 0.95 (topk_ratio 0.05) lives in SPARK_SPARSE only: no other preset sets it, and the node default stays 0.9
+        presets = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
+        self.assertEqual(presets.count("sla_sparsity: 0.95"), 1)
+        self.assertNotIn("sla_sparsity: 0.9,", presets.replace("sla_sparsity: 0.95", ""))
+        self.assertIn('"sla_sparsity": ("FLOAT", {"default": 0.9,', NODE_SRC)
+        self.assertEqual(round(max(0.01, min(1.0, 1.0 - 0.95)), 4), 0.05)
 
     def test_dense_layers_parsing(self):
         ns, _ = self.ns()
@@ -1459,8 +1463,9 @@ class SparkAttention(unittest.TestCase):
 
     def test_presets_default_to_spark_attn_or_dense(self):
         preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
-        self.assertIn('const SPARK_SPARSE = { sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, '
-                      'sparse_dense_blocks: "auto", sparse_sink: "auto" };', preset)
+        self.assertIn('const SPARK_SPARSE = { sla_enabled: true, sparse_method: "spark-attn", sla_sparsity: 0.95, sparse_tau: 1, '
+                      'sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto" };', preset)
+        self.assertIn("export const SPARK_EXIT_RESETS = { sla_sparsity: 0.9 };", preset)
 
         def block(pid):
             i = preset.index(f'id: "{pid}"')
