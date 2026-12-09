@@ -895,14 +895,14 @@ class MixedPikaUltraFrameRefine(unittest.TestCase):
         pack = types.SimpleNamespace(LakonLabAdapterLoader=object, get_dwd_pixels=lambda *a: None)
         ns = dict(NS)
         ns.update({"_pih3_pack": lambda: pack, "cache_pih3_model": lambda key, loader: (("patched", key), True),
-                   "load_pih3_model": lambda *a, **k: None, "_PIH3_BASE_CACHE": {}, "_LOG": logging.getLogger("t"),
+                   "load_pih3_model": lambda *a, **k: None, "pih3_base_key": lambda m: ("input", id(m), ""), "_LOG": logging.getLogger("t"),
                    "pih3_missing_pack_error": lambda: RuntimeError("no pack")})
         exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
         return ns["initialize_pih3_refine_model"]
 
     def engine(self, version, shift_audio):
         calls = []
-        me = types.SimpleNamespace(pih3_refine_model=None, initialize_model=lambda: None, pih3_base_file="base.safetensors", pih3_refine_steps=4,
+        me = types.SimpleNamespace(pih3_refine_model=None, initialize_model=lambda: None, pih3_base_file="base.safetensors", raw_model=object(), pih3_refine_steps=4,
                                    pih3_version=version, pih3_refine_tail=1, shift_audio=shift_audio, pih3_adapter_key="", pih3_adapter_opts=None)
         me._apply_sigma_shift = lambda model, shift_audio=None: (calls.append(shift_audio), model)[1]
         me._finish_model = lambda model, pih3=False: ("finished", model)

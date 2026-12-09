@@ -453,14 +453,15 @@ assert.notEqual(matchPreset((n) => ({ ...standard.values, pass2_engine: REFINE }
 // leaving UltraFrame applies UF_EXIT_RESETS under the target's own values
 assert.deepEqual(UF_EXIT_RESETS, {
     sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto",
-    pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors", pih3_refine_steps: 2, pih3_refine_tail: 1, pass2_engine: "LoRA refine",
+    pih3_refine_steps: 2, pih3_refine_tail: 1, pass2_engine: "LoRA refine",
 });
+assert.ok(!("pih3_base_file" in UF_EXIT_RESETS), "leaving UltraFrame never reloads the diffusion model node");
 {
     const best = byId("uf_best_2p2_dense10");
     const out = presetValuesToApply(best, standard);
     assert.deepEqual(out, { ...UF_EXIT_RESETS, ...standard.values });
     for (const [k, v] of Object.entries(UF_EXIT_RESETS)) assert.equal(out[k], k in standard.values ? standard.values[k] : v, `reset ${k}`);
-    for (const k of ["sparse_tau", "sparse_dense_blocks", "sparse_start_percent", "sparse_sink", "pih3_base_file", "pih3_refine_steps", "pih3_refine_tail"]) assert.equal(out[k], UF_EXIT_RESETS[k], k);
+    for (const k of ["sparse_tau", "sparse_dense_blocks", "sparse_start_percent", "sparse_sink", "pih3_refine_steps", "pih3_refine_tail"]) assert.equal(out[k], UF_EXIT_RESETS[k], k);
     assert.equal(out.sparse_method, "sla");
     assert.equal(out.accel_mode, "Turbo LoRA");
     assert.equal(out.pass2_engine, "LoRA refine");

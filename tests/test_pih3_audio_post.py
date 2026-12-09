@@ -231,6 +231,7 @@ class Orchestration(unittest.TestCase):
         TT = self.T
         eng.vae = Vae
         base = types.SimpleNamespace(clone=lambda: "base_clone")
+        eng.raw_model = base   # audio-post clones the model input (no disk load)
 
         class Cache:
             def patch(self, model, enabled, cache_contents, backend, precision, refresh_interval, verbose, allow_disk,
@@ -256,8 +257,7 @@ class Orchestration(unittest.TestCase):
                                                                get_torch_device=lambda: "cpu", get_free_memory=lambda d: 2**30,
                                                                free_memory=lambda n, d, keep_loaded=None: ev.append(("free_memory", keep_loaded)),
                                                                soft_empty_cache=lambda force=False: None))
-        ns.update(MiniMaxH3ReferenceToVideo=Ref, nodes=nodes, gc=__import__("gc"), _PIH3_BASE_CACHE={"base.safetensors": base},
-                                 _streams_from_latent=lambda lat, name: lat["samples"].unbind(),
+        ns.update(MiniMaxH3ReferenceToVideo=Ref, nodes=nodes, gc=__import__("gc"), _streams_from_latent=lambda lat, name: lat["samples"].unbind(),
                                  _safe_get_output=lambda out, i, name: out[i])
         for n in ("_audio_post_active", "_encode_audio_post", "_audio_post_small_video_latent", "_initialize_pih3_audio_post_model",
                   "_sample_pih3_audio_post", "_apply_audio_post", "_audio_first_context", "_reclaim_vram_all"):
