@@ -5033,7 +5033,11 @@ class MasterEngine:
             cache[key] = _safe_get_output(res, 0, "upscaler")
         started = time.time()
         tw = 15 if int(v_tensor.shape[2]) > 22 else 0
-        kwargs = dict(upscaler=cache[key], latent={"samples": v_tensor}, spatial=True, temporal=False, hff=-1.0, guidance=1.0, steps=0,
+        # The distilled 4step checkpoint needs only 2 steps: a 4/3/2/1-step A/B at noise_scale 0.0 showed 2 steps (~3.6 s vs ~7.2 s) is visually
+        # indistinguishable from 4 with peak acutance (184.0 vs 183.4) and tighter edges (5.74 vs 5.79 px). steps=0 keeps the checkpoint's own
+        # default (4 for the distilled model, 30 for the `base` flow model), so a non-4step file is untouched.
+        steps = 2 if "4step" in os.path.basename(str(self.upscaler_model)).lower() else 0
+        kwargs = dict(upscaler=cache[key], latent={"samples": v_tensor}, spatial=True, temporal=False, hff=-1.0, guidance=1.0, steps=steps,
                       seed=int(seed))
         if advanced_cls is not None:
             # noise_scale 0.0 = deterministic conditional flow. Steppe's default (-1.0 sentinel -> 1.0) adds stochastic residual noise that

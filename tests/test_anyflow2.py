@@ -1019,7 +1019,7 @@ class SteppeUpscalerRouting(unittest.TestCase):
         self.assertEqual(len(log["upscale"]), 1)
         kw = log["upscale"][0]
         self.assertEqual({k: kw[k] for k in ("spatial", "temporal", "hff", "guidance", "steps", "seed")},
-                         {"spatial": True, "temporal": False, "hff": -1.0, "guidance": 1.0, "steps": 0, "seed": 123})
+                         {"spatial": True, "temporal": False, "hff": -1.0, "guidance": 1.0, "steps": 2, "seed": 123})   # distilled 4step: 2 steps
         self.assertEqual({k: kw[k] for k in self.ADV_KW}, self.ADV_KW)
         self.assertEqual(kw["noise_scale"], 0.0, "deterministic conditional flow, not Steppe's stochastic default (-1.0 -> 1.0)")
         self.assertIsNot(kw["noise_scale"], -1.0)
@@ -1054,6 +1054,14 @@ class SteppeUpscalerRouting(unittest.TestCase):
         self.assertEqual(set(kw), {"upscaler", "latent", "spatial", "temporal", "hff", "guidance", "steps", "seed"})
         self.assertEqual(kw["seed"], 7)
         self.assertEqual(log["load"], [self.LOAD_KW])
+
+    def test_steps_2_for_the_distilled_4step_model_and_default_for_base(self):
+        for model, want in (("steppe_h3_video_259M_4step.safetensors", 2), ("sub/Steppe_H3_Video_259M_4STEP.safetensors", 2),
+                            ("steppe_h3_video_259M_base.safetensors", 0), ("steppe_other.safetensors", 0)):
+            for advanced in (True, False):                                  # Advanced and the basic fallback node
+                e, log, _ = self.setup(model=model, out_hw=(46, 80), advanced=advanced)
+                e._run_3d_upscaler(FakeShape(1, 128, 5, 23, 40), 1280, 736)
+                self.assertEqual(log["upscale"][0]["steps"], want, (model, advanced))
 
     def test_basic_fallback_node_has_no_noise_scale_argument(self):
         e, log, _ = self.setup(out_hw=(46, 80), advanced=False)
