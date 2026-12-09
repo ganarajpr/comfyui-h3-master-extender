@@ -35,6 +35,8 @@ export const UF_EXIT_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sp
 export const SOL_ATTN_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto" };
 
 // 2-step twins of the pi-H3 1.5 presets (founder 2026-12-09): the same preset with the 2-step adapter; only the step fields change.
+// No 2-step Fast Steppe: with no pass 2 the clip is the VAE-decoded pass-1 latent, and the 2-step DWD adapter's latent is not finished
+// without its DWD head (issue #21); it came out distorted (founder 2026-12-09). The 4-step latent is clean enough.
 function twoStep(base, id, label, hint, steps) {
     return { ...base, id, label, hint, values: { ...base.values, ...steps } };
 }
@@ -250,7 +252,6 @@ export const MASTER_PRESETS = [
     PIH3_FAST_4P1,
     twoStep(PIH3_FAST_4P1, "pih3_fast_2step_1p1", "pi-H3 1.5 \u00b7 2-step \u00b7 Fast 480p 1+1 Chainable (hyb25 \u00b7 cons5) \u00b7 ~67 s", "pi-H3 1.5 DWD 2-step 1+1 early-stop: the Fast 480p Chainable preset on the 2-step adapter. 1 step at 864x480 (pass1_steps 1), CONSERVATIVE_v5 3D latent upscale, then the last step of the 2-step grid as the DWD refine at 1280x720 (pih3_refine_steps 2, tail 1) on the same hot model. Every other setting the same (opt_v1_chain, chain_memory picture + context, Spark-Attn sparse attention via ComfyUI-Spark-H3). ~67 s per 15 s 720p clip (measured once on the box, 2026-12-09).", { pih3_steps: 2, pass1_steps: 1, pih3_refine_steps: 2 }),
     PIH3_STEPPE_FAST,
-    twoStep(PIH3_STEPPE_FAST, "pih3_steppe_fast_2step", "pi-H3 1.5 \u00b7 2-step \u00b7 Fast Steppe 768p (no Pass 2) \u00b7 ~47 s", "pi-H3 1.5 DWD 2-step on the hyb25 base with opt_v1_chain at 672x384 (dense attention, no sparse patch at this size), exact-2x Steppe generative latent upscale (steppe_h3_video_259M_4step.safetensors, needs ComfyUI-Steppe v1.4.1+) to 1344x768, then a direct H3 video VAE decode: no Pass-2 sampling. The Fast Steppe preset with pih3_steps 2, every other setting the same. ~47 s per 15 s clip (measured once on the box, 2026-12-09).", { pih3_steps: 2 }),
     {
         id: "standard",
         group: "primary",
