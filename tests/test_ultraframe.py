@@ -1906,7 +1906,7 @@ class TwoPassGate(unittest.TestCase):
         self.assertIn("sigmas_p1 = sigmas_p1[:k_uf + 1]", body)
         self.assertIn("k_uf = self.pih3_steps - self.pih3_refine_tail", body)
         self.assertIn("seed=seed + 1000 if (uf_two_pass or (self.anyflow2_mode and self.pass1_steps > 0) or (self.pih3_mode and self.pih3_refine)) else seed", body)
-        self.assertIn("if not uf_two_pass and not self._pih3_pass1_is_the_refine_model():\n                    # UltraFrame two-pass / any pi-H3 refine on the same adapter as pass 1: pass 1 and pass 2 share", body)
+        self.assertIn("if not uf_two_pass and not self.upscale_only and not self._pih3_pass1_is_the_refine_model():\n                    # UltraFrame two-pass / any pi-H3 refine on the same adapter as pass 1: pass 1 and pass 2 share", body)
         self.assertIn("self._pih3_clean_context_for_size(previous_latent, (h1, w1), clip_index", body)
         # early stop samples with return_denoised so the 3D upscaler gets the clean x0 estimate
         self.assertIn("return_denoised=early_stop", body)

@@ -5,7 +5,7 @@ import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 // The dropdown is exactly five presets, all primary: the four benchmarked UltraFrame configurations and Standard (Pika + DMAD).
-const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_single", "pih3_opt_v1_clean", "pih3_fast_4p1", "standard"];
+const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_steppe_fast", "anyflow2_single", "pih3_opt_v1_clean", "pih3_fast_4p1", "pih3_steppe_fast", "standard"];
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), IDS, "exact dropdown order");
 assert(MASTER_PRESETS.every(p => p.group === "primary"), "all primary");
 const REMOVED = ["standard_sol", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost",
@@ -20,9 +20,11 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     pika_uf_refine: "Pika + UltraFrame Refine (6+1) · ~68 s",
     anyflow2_uf_refine: "AnyFlow 2.0 + UltraFrame Refine (4+1)",
     anyflow2_4p1: "AnyFlow 2.0 · 4+1 Steppe 768p · ~80 s",
+    anyflow2_steppe_fast: "AnyFlow 2.0 · Fast Steppe 768p (no Pass 2) · ~45 s",
     anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
     pih3_opt_v1_clean: "pi-H3 1.5 · 720p Chainable (hyb25 · opt_v1_chain) · ~105 s",
     pih3_fast_4p1: "pi-H3 1.5 · Fast 480p 3+1 Chainable (hyb25 · cons5) · ~75 s",
+    pih3_steppe_fast: "pi-H3 1.5 · Fast Steppe 768p (no Pass 2) · ~45 s",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
 for (const p of MASTER_PRESETS) {
@@ -305,7 +307,7 @@ for (const p of MASTER_PRESETS) {
     // after leaving it the refine widgets are never stuck on its values: either the target sets them or they are back at the defaults
     const left = { ...fast.values, ...presetValuesToApply(fast, p) };
     if (p.values.pass2_engine !== REFINE) {
-        assert.equal(left.pass2_engine, "LoRA refine", `${p.id}: engine`);
+        assert.equal(left.pass2_engine, p.values.pass2_engine, `${p.id}: engine`);
         assert.equal(left.pih3_refine_steps, p.values.pih3_refine_steps ?? 2, `${p.id}: refine steps`);
         assert.equal(left.pih3_refine_tail, p.values.pih3_refine_tail ?? 1, `${p.id}: refine tail`);
     }
@@ -328,6 +330,48 @@ assert.deepEqual(presetValuesToApply(fast, byId("standard")), { ...PASS1_STEPS_R
 assert.deepEqual(presetValuesToApply(fast, opt), { ...REFINE_EXIT_RESETS, ...opt.values }, "refine -> single-pass pi-H3 puts the refine widgets back");
 assert.deepEqual(presetValuesToApply(fast, byId("uf_fast_3p1")), { ...PASS1_STEPS_RESET, ...byId("uf_fast_3p1").values }, "refine -> refine: only pass1_steps goes back to 0");
 assert.deepEqual(presetValuesToApply(byId("uf_fast_3p1"), fast), { ...UF_EXIT_RESETS, ...fast.values }, "UltraFrame -> fast applies the UltraFrame exit resets");
+
+// Fast Steppe 768p (no Pass 2): pass 1 to sigma 0 at 672x384, exact-2x Steppe upscale to 1344x768, direct VAE decode (pass2_engine "upscale only")
+const UPONLY = "upscale only (no Pass 2)";
+const STEPPE = "steppe_h3_video_259M_4step.safetensors";
+const afFast = byId("anyflow2_steppe_fast"), piFast = byId("pih3_steppe_fast");
+assert(inputs.pass2_engine.options.includes(UPONLY), "fixture lists the upscale-only engine");
+assert.deepEqual(afFast.values, {
+    ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: "stock (adapter as shipped)",
+    accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, turbo_lora_strength: 1, pdd_nfe: "4", turbo_sampler: "euler", turbo_scheduler: "simple",
+    pass1_resolution: "672x384 (16:9)", pass2_resolution: "1344x768 (16:9)", upscaler_model: STEPPE, pass2_engine: UPONLY,
+    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
+}, "anyflow2_steppe_fast values");
+assert.deepEqual(piFast.values, {
+    ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
+    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors", pih3_steps: 4,
+    pih3_recipe: "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)", chain_memory: "picture + context", pass1_steps: 0,
+    pass1_resolution: "672x384 (16:9)", pass2_resolution: "1344x768 (16:9)", upscaler_model: STEPPE, pass2_engine: UPONLY,
+    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1.3, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
+}, "pih3_steppe_fast values");
+for (const p of [afFast, piFast]) {
+    assert.equal(p.group, "primary");
+    assert(p.hint.includes("672x384") && p.hint.includes("1344x768") && p.hint.includes("~45 s") && p.hint.includes("no Pass-2") && !p.hint.includes("\n"));
+    assert.equal(p.values.pass2_resolution.startsWith("off"), false, "upscale only needs pass 2 'on' (it sets the target size)");
+}
+assert.deepEqual(MASTER_PRESETS.filter(p => p.values.pass2_engine === UPONLY).map(p => p.id), ["anyflow2_steppe_fast", "pih3_steppe_fast"]);
+for (const fastP of [afFast, piFast]) {
+    for (const p of MASTER_PRESETS) {
+        if (p.id === fastP.id) continue;
+        for (const [from, to] of [[fastP, p], [p, fastP]]) {
+            const node = { ...from.values, ...presetValuesToApply(from, to) };
+            assert.equal(matchPreset((n) => node[n])?.id, to.id, `${from.id} -> ${to.id}`);
+            // pass2_engine always ends on the target's own engine (never stuck on "upscale only")
+            assert.equal(node.pass2_engine, to.values.pass2_engine, `${from.id} -> ${to.id}: pass2_engine`);
+        }
+        assert.notEqual(matchPreset((n) => p.values[n])?.id, fastP.id, `${p.id} does not read as ${fastP.id}`);
+    }
+    assert.equal(matchPreset((n) => fastP.values[n])?.id, fastP.id);
+    // a single change makes it Custom, and the sibling engines are never confused with it
+    assert.equal(matchPreset((n) => (n === "pass2_engine" ? "LoRA refine" : fastP.values[n]))?.id !== fastP.id, true);
+}
+assert.notEqual(afFast.values.accel_mode, piFast.values.accel_mode);
+assert.equal(MASTER_PRESETS.every(p => p.id === "anyflow2_steppe_fast" || p.id === "pih3_steppe_fast" || p.values.pass2_engine !== UPONLY), true);
 
 // Standard keeps its exact values
 const standard = byId("standard");

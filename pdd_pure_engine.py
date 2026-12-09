@@ -428,7 +428,9 @@ PASS2_ENGINE_LORA = "LoRA refine"
 PASS2_ENGINE_PIH3 = "pi-H3 refine (DWD, no VAE decode)"
 # piFlow's own BlockSparseAttention values in workflows/pi-H3-DWD.json (vendor recipe), used for every pi-H3 model.
 PIH3_SPARSE = {"tau": 1.0, "start": 0.0, "dense_blocks": "0, 1", "sink": "exact_kv_and_rows"}
-PASS2_ENGINES = [PASS2_ENGINE_LORA, PASS2_ENGINE_PIH3]
+# Pass 1 runs to sigma 0, the 3D / Steppe latent upscaler brings it to the pass-2 size, and the video VAE decodes it: NO pass-2 sampling.
+PASS2_ENGINE_UPSCALE_ONLY = "upscale only (no Pass 2)"
+PASS2_ENGINES = [PASS2_ENGINE_LORA, PASS2_ENGINE_PIH3, PASS2_ENGINE_UPSCALE_ONLY]
 PIH3_REFINE_STEPS = 2
 _PIH3_CACHE = {}
 _PIH3_BASE_CACHE = {}
@@ -3141,6 +3143,7 @@ class MasterEngine:
         self.pih3_model = None
         self.pih3_raw = None
         self.pih3_refine = str(pass2_engine) == PASS2_ENGINE_PIH3
+        self.upscale_only = str(pass2_engine) == PASS2_ENGINE_UPSCALE_ONLY
         self.pih3_refine_steps = check_pih3_steps(pih3_refine_steps, self.pih3_version)
         self.pih3_refine_tail = check_pih3_tail(pih3_refine_tail, self.pih3_refine_steps)
         self.pih3_adapter_opts = parse_pih3_adapter_opts(pih3_adapter_json)
@@ -4001,6 +4004,9 @@ class MasterEngine:
         self.dual_split_step = int(split_step)
         if not enabled:
             return
+        if getattr(self, "upscale_only", False):
+            raise ValueError(f"dual sampling cannot be combined with pass2_engine '{PASS2_ENGINE_UPSCALE_ONLY}': dual sampling makes pass 2 "
+                             "the tail of the HyperFlow grid, and upscale-only has no pass 2")
         if not self.hyperflow_mode:
             _LOG.warning("Dual sampling needs HyperFlow 8-step; %s mode runs the normal two passes", self.accel_mode)
             return
@@ -4075,6 +4081,9 @@ class MasterEngine:
         steps = int(steps or 0)
         if steps <= 0:
             return
+        if getattr(self, "upscale_only", False):
+            raise ValueError(f"handover_pass1_steps={steps} cannot be combined with pass2_engine '{PASS2_ENGINE_UPSCALE_ONLY}': a hand-over "
+                             "passes a NOISY latent to pass 2, and upscale-only has no pass 2 (set handover_pass1_steps to 0)")
         plain_turbo = (self.accel_mode.lower().startswith("turbo") and not self.handoff_mode and not self.cfg_mode
                        and not self.cfg_handoff_mode)
         if not (plain_turbo and self.pih3_refine and pass2_enabled):
@@ -4090,6 +4099,9 @@ class MasterEngine:
         steps = int(steps or 0)
         if steps <= 0:
             return
+        if getattr(self, "upscale_only", False):
+            raise ValueError(f"pass1_steps={steps} cannot be combined with pass2_engine '{PASS2_ENGINE_UPSCALE_ONLY}': an early-stopped "
+                             "pass 1 leaves a noisy x0 estimate and nothing finishes it (set pass1_steps to 0)")
         pih3_two_pass = bool(getattr(self, "pih3_mode", False) and getattr(self, "pih3_refine", False))
         if not (self.hyperflow_mode or getattr(self, "anyflow2_mode", False) or pih3_two_pass):
             _LOG.warning("pass1_steps=%d ignored: it needs HyperFlow 8-step, AnyFlow 2.0 or a two-pass pi-H3 (pi-H3 refine as pass 2), "
@@ -5194,7 +5206,7 @@ class MasterEngine:
         w2, h2 = pass2_res
         ref_images = dict(ref_images or {})
         out_p1 = out_p2 = None
-        if getattr(self, "single_text_encode", False):
+        if getattr(self, "single_text_encode", False) and not self.upscale_only:
             enc_w, enc_h = (w2, h2) if pass2_enabled or not p1_text_size else p1_text_size
             out_p2 = self._ref2va(
                 clip=self.clip,
@@ -5241,7 +5253,7 @@ class MasterEngine:
             )
             neg_p1 = _safe_get_output(out_neg, 0, "positive")
             del out_neg
-        if pass2_enabled and out_p2 is None:
+        if pass2_enabled and out_p2 is None and not self.upscale_only:
             out_p2 = self._ref2va(
                 clip=self.clip,
                 vae=self.vae,
@@ -5402,7 +5414,8 @@ class MasterEngine:
             used_preencoded = out_p1 is not None
             if used_preencoded:
                 _LOG.info("Clip %d: reusing pre-encoded text/reference conditioning (skipping text encoder reload)", clip_index + 1)
-        elif getattr(self, "single_text_encode", False):
+        elif getattr(self, "single_text_encode", False) and not self.upscale_only:
+            # (upscale only: no pass-2 encode at all, the pass-1 encode below is the only one)
             # The text encoder sees the reference pictures at the encode size, so with pass 2 off the
             # single encode runs at ``p1_text_size`` (the size a standard final would use) to give the
             # same pass-1 conditioning as a full render that is finalised at that size.
@@ -5523,7 +5536,7 @@ class MasterEngine:
         # previous clip's final latent, all of which are known here -- so the
         # UNet can stay resident straight through pass 1 -> upscale -> pass 2
         # and the text-encoder/UNet round trip per clip is halved.
-        if pass2_enabled and out_p2 is None:
+        if pass2_enabled and out_p2 is None and not self.upscale_only:
             out_p2 = self._ref2va(
                 clip=self.clip,
                 vae=self.vae,
@@ -5538,7 +5551,7 @@ class MasterEngine:
                 ref_video_audios=ref_video_audios or None,
                 ref_audios=ref_audios or None,
             )
-        if pass2_enabled:
+        if pass2_enabled and not self.upscale_only:
             pos_p2 = self._bridge(_safe_get_output(out_p2, 0, "positive"), "pass 2")
             latent_p2 = _safe_get_output(out_p2, 1, "latent")
             if clip_index > 0 and previous_latent is not None:
@@ -5646,7 +5659,7 @@ class MasterEngine:
             elif self.pih3_mode and pass2_enabled:
                 if self.pih3_refine:
                     self._discard_dwd_stash()
-                if not uf_two_pass and not self._pih3_pass1_is_the_refine_model():
+                if not uf_two_pass and not self.upscale_only and not self._pih3_pass1_is_the_refine_model():
                     # UltraFrame two-pass / any pi-H3 refine on the same adapter as pass 1: pass 1 and pass 2 share one cached
                     # (base, adapter, keep_dwd, adapter-key) model, which stays hot
                     self._unload_pih3()
@@ -5710,6 +5723,19 @@ class MasterEngine:
         rejoined_latent = {
             "samples": comfy.nested_tensor.NestedTensor((video_upscaled, audio_p1))
         }
+
+        if self.upscale_only:
+            # Pass 1 ran to sigma 0, the (Steppe / 3D) upscaler made it the pass-2 size: that IS the clip, decoded by the video VAE.
+            _LOG.info("Clip %d: upscale only (no Pass 2) \u2014 skipping Pass-2 sampling", clip_index + 1)
+            final_sampled = rejoined_latent
+            if self._audio_post_active() and pos_ap is not None:
+                final_sampled = self._apply_audio_post(final_sampled, pos_ap, neg_ap, seed, clip_index, previous_draft, audio_context_length,
+                                                       context_length, progress_cb)
+            if getattr(self, "audio_refine_steps", 0) > 0:
+                if progress_cb:
+                    progress_cb("audio_refine", f"Clip {clip_index + 1} - Audio-only refine ({self.audio_refine_steps} steps)...", 0.85)
+                final_sampled = self._refine_audio(final_sampled, pos_p1, seed, clip_index)
+            return final_sampled, None
 
         # =====================================================================
         # STAGE 2: PASS 2 (High-Res Refinement via the quality tail)

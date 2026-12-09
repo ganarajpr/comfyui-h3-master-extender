@@ -593,8 +593,8 @@ class Pih3SharedModelStaysHot(unittest.TestCase):
         self.assertFalse(self.engine(4, 4, False)._pih3_pass1_is_the_refine_model())
 
     def test_render_clip_skips_the_unload_for_it(self):
-        self.assertIn("if not uf_two_pass and not self._pih3_pass1_is_the_refine_model():\n", ENGINE_SRC)
-        i = ENGINE_SRC.index("if not uf_two_pass and not self._pih3_pass1_is_the_refine_model():")
+        self.assertIn("if not uf_two_pass and not self.upscale_only and not self._pih3_pass1_is_the_refine_model():\n", ENGINE_SRC)
+        i = ENGINE_SRC.index("if not uf_two_pass and not self.upscale_only and not self._pih3_pass1_is_the_refine_model():")
         self.assertIn("self._unload_pih3()", ENGINE_SRC[i:i + 400])
 
     def test_cache_keys_match_between_pass1_and_refine(self):
@@ -769,7 +769,7 @@ class Pih3Pass1EarlyStop(unittest.TestCase):
                         body.index("self.pass1_steps > 0 and not self.dual_active and pass2_enabled"))
 
     def test_shared_model_and_clean_context_paths_are_untouched(self):
-        self.assertIn("if not uf_two_pass and not self._pih3_pass1_is_the_refine_model():", ENGINE_SRC)
+        self.assertIn("if not uf_two_pass and not self.upscale_only and not self._pih3_pass1_is_the_refine_model():", ENGINE_SRC)
         self.assertIn("(uf_two_pass or (self.pih3_mode and pass2_enabled and self.pih3_refine)) and not self.pih3_raw_context", ENGINE_SRC)
         self.assertIn("(self.pih3_mode and self.pih3_refine)) else seed", ENGINE_SRC)
 
@@ -1145,6 +1145,146 @@ class SteppeUpscalerRouting(unittest.TestCase):
         self.assertNotIn("640x368", NODE_SRC)
         self.assertNotIn("368x640", NODE_SRC)
         self.assertEqual(parse("1344x768 (16:9)", 1, 1), (1344, 768))
+
+
+class UpscaleOnlyPass2Engine(unittest.TestCase):
+    """pass2_engine "upscale only (no Pass 2)": pass 1 to sigma 0, upscaler, direct VAE decode; never any pass-2 sampling."""
+    NAME = "upscale only (no Pass 2)"
+
+    @staticmethod
+    def render_clip_fn():
+        tree = ast.parse(ENGINE_SRC)
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
+        return next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "render_clip")
+
+    def test_constants(self):
+        tree = ast.parse(ENGINE_SRC)
+        ns = {}
+        wanted = [n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in
+                  ("PASS2_ENGINE_LORA", "PASS2_ENGINE_PIH3", "PASS2_ENGINE_UPSCALE_ONLY", "PASS2_ENGINES")]
+        exec(compile(ast.Module(body=wanted, type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
+        self.assertEqual(ns["PASS2_ENGINE_UPSCALE_ONLY"], self.NAME)
+        self.assertEqual(ns["PASS2_ENGINES"], [ns["PASS2_ENGINE_LORA"], ns["PASS2_ENGINE_PIH3"], self.NAME])      # appended last
+        self.assertIn("self.upscale_only = str(pass2_engine) == PASS2_ENGINE_UPSCALE_ONLY", ENGINE_SRC)
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))
+        self.assertEqual(fixture["pass2_engine"]["options"], ns["PASS2_ENGINES"])
+
+    def configure(self, name, **attrs):
+        ns = _engine_ns({"pih3_is_ultraframe": lambda v: False, "PASS2_ENGINE_UPSCALE_ONLY": self.NAME, "clamp_diversity_steps": lambda s, n: s})
+        Engine = _methods(ns, name)
+        e = Engine()
+        e.upscale_only = True
+        e.hyperflow_mode = e.anyflow2_mode = e.pih3_mode = e.pih3_refine = False
+        e.dual_active, e.handover_steps, e.pass1_steps, e.accel_mode = False, 0, 0, "AnyFlow 2.0"
+        for k, v in attrs.items():
+            setattr(e, k, v)
+        return e
+
+    def test_invalid_combinations_are_a_clear_value_error(self):
+        e = self.configure("configure_handover", accel_mode="Turbo LoRA")
+        with self.assertRaises(ValueError) as cm:
+            e.configure_handover(2, True)
+        self.assertIn("cannot be combined with pass2_engine 'upscale only (no Pass 2)'", str(cm.exception))
+        for kw in ({"anyflow2_mode": True}, {"hyperflow_mode": True}):
+            with self.assertRaises(ValueError) as cm:
+                self.configure("configure_pass1_steps", **kw).configure_pass1_steps(3)
+            self.assertIn("pass1_steps=3", str(cm.exception))
+        with self.assertRaises(ValueError):
+            self.configure("configure_dual_sampling", hyperflow_mode=True, pass2_lora=None).configure_dual_sampling(True, 2, False)
+        # zero / off is always fine
+        self.configure("configure_handover").configure_handover(0, True)
+        self.configure("configure_pass1_steps").configure_pass1_steps(0)
+        self.configure("configure_dual_sampling", pass2_lora=None).configure_dual_sampling(False)
+
+    def test_other_engines_are_unaffected(self):
+        e = self.configure("configure_pass1_steps", anyflow2_mode=True, upscale_only=False)
+        e.configure_pass1_steps(2)
+        self.assertEqual(e.pass1_steps, 2)
+
+    def test_pass2_conditioning_encodes_and_motion_context_are_skipped(self):
+        body = ENGINE_SRC[ENGINE_SRC.index("    def preencode_clip("):]
+        self.assertIn('if getattr(self, "single_text_encode", False) and not self.upscale_only:', body)
+        self.assertEqual(ENGINE_SRC.count("if pass2_enabled and out_p2 is None and not self.upscale_only:"), 2)
+        self.assertEqual(ENGINE_SRC.count('elif getattr(self, "single_text_encode", False) and not self.upscale_only:'), 1)
+        self.assertIn("        if pass2_enabled and not self.upscale_only:\n            pos_p2 = self._bridge(", ENGINE_SRC)
+        # the pass-1 trim feeds the join when there is no pass 2 (the existing elif / else of that block)
+        i = ENGINE_SRC.index("        if pass2_enabled and not self.upscale_only:\n            pos_p2 = self._bridge(")
+        self.assertIn("elif cached:\n            self.last_trim_frames = int(cached_trim)\n        else:\n            self.last_trim_frames = int(trim_p1)",
+                      ENGINE_SRC[i:i + 1600])
+
+    def test_pass1_pih3_model_stays_hot_and_keeps_no_dwd_head(self):
+        fn = self.render_clip_fn()
+        node = next(n for n in ast.walk(fn) if isinstance(n, ast.If) and ast.unparse(n.test) == "self.pih3_mode and pass2_enabled")
+        for upscale_only, shared, uf, want in ((True, False, False, 0), (False, False, False, 1), (False, True, False, 0), (False, False, True, 0)):
+            calls = []
+            me = types.SimpleNamespace(pih3_mode=True, pih3_refine=False, upscale_only=upscale_only)
+            me._unload_pih3 = lambda: calls.append("unload")
+            me._discard_dwd_stash = lambda: calls.append("discard")
+            me._pih3_pass1_is_the_refine_model = lambda shared=shared: shared
+            ns = {"self": me, "pass2_enabled": True, "uf_two_pass": uf}
+            exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+            self.assertEqual(calls.count("unload"), want, (upscale_only, shared, uf))
+        # pass 1 asks for no DWD head when pass 2 is on (keep_head=not pass2_enabled), which upscale-only still is
+        self.assertIn("self.initialize_pih3_model(keep_head=not pass2_enabled)", ENGINE_SRC)
+        self.assertIn("keep_dwd = bool(keep_head) or (self.pih3_refine and adapter ==", ENGINE_SRC)       # pih3_refine False: not kept
+
+    def run_skip_block(self, **over):
+        fn = self.render_clip_fn()
+        node = next(n for n in fn.body if isinstance(n, ast.If) and ast.unparse(n.test) == "self.upscale_only")
+        wrapper = ast.FunctionDef(name="f", args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                                  body=[node], decorator_list=[])
+        calls = []
+        me = types.SimpleNamespace(upscale_only=True, audio_refine_steps=over.get("audio_refine_steps", 0))
+        me._audio_post_active = lambda: over.get("audio_post", False)
+        me._apply_audio_post = lambda lat, *a, **k: (calls.append("audio_post"), ("post", lat))[1]
+        me._refine_audio = lambda lat, pos, seed, idx: (calls.append(("refine", pos)), ("refined", lat))[1]
+        me.initialize_pass2_model = lambda: calls.append("PASS2_MODEL")
+        me._pass2_sigmas = lambda *a: calls.append("PASS2_SIGMAS")
+        me._sample_euler = lambda **k: calls.append("PASS2_SAMPLE")
+        me._sample_pass2_chunked = lambda **k: calls.append("PASS2_CHUNKED")
+        ns = {"self": me, "_LOG": LOG, "clip_index": 0, "rejoined_latent": "REJOINED", "pos_ap": over.get("pos_ap"), "neg_ap": None, "seed": 5,
+              "previous_draft": None, "audio_context_length": 0, "context_length": 22, "progress_cb": None, "pos_p1": "POS_P1"}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+        with self.assertLogs("test_anyflow2", level="INFO") as logs:
+            out = ns["f"]()
+        return out, calls, logs.output
+
+    def test_upscale_only_returns_the_rejoined_latent_without_any_pass2_work(self):
+        (latent, extra), calls, logs = self.run_skip_block()
+        self.assertEqual((latent, extra), ("REJOINED", None))
+        self.assertEqual(calls, [])
+        self.assertTrue(any("upscale only (no Pass 2) \u2014 skipping Pass-2 sampling" in line for line in logs))
+
+    def test_audio_post_and_audio_refine_still_apply_with_pass1_conditioning(self):
+        (latent, _), calls, _ = self.run_skip_block(audio_post=True, pos_ap="AP", audio_refine_steps=2)
+        self.assertEqual(calls, ["audio_post", ("refine", "POS_P1")])
+        self.assertEqual(latent, ("refined", ("post", "REJOINED")))
+        self.assertNotIn("PASS2_MODEL", calls)
+
+    def test_skip_sits_after_the_upscale_and_before_every_pass2_step(self):
+        fn_src = ENGINE_SRC[ENGINE_SRC.index("    def render_clip("):]
+        skip = fn_src.index('"Clip %d: upscale only (no Pass 2)')
+        self.assertLess(fn_src.index("video_upscaled = self._run_3d_upscaler(video_p1, w2, h2, seed=seed)"), skip)
+        self.assertLess(fn_src.index('"samples": comfy.nested_tensor.NestedTensor((video_upscaled, audio_p1))'), skip)
+        for later in ("model_p2 = self.initialize_pass2_model()", "sigmas_p2 = self._pass2_sigmas(model_p2, pass2_denoise)",
+                      "final_sampled = self._sample_pass2_chunked(", "final_sampled = self._sample_euler("):
+            self.assertGreater(fn_src.index(later), skip, later)
+
+    def test_master_node_wiring_and_handover_rejection(self):
+        self.assertIn("    PASS2_ENGINE_UPSCALE_ONLY,\n", NODE_SRC)
+        self.assertIn("upscale only (no Pass 2): pass 1 runs to sigma 0", NODE_SRC)
+        self.assertIn("if _ho > 0 and pass2_engine == PASS2_ENGINE_UPSCALE_ONLY and pass2_enabled:", NODE_SRC)
+        self.assertLess(NODE_SRC.index("if _ho > 0 and pass2_engine == PASS2_ENGINE_UPSCALE_ONLY and pass2_enabled:"),
+                        NODE_SRC.index("engine.configure_handover(_ho, pass2_enabled)"))
+
+    def test_presets_use_it_with_steppe(self):
+        preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
+        for pid, nxt in (("anyflow2_steppe_fast", 'id: "anyflow2_single"'), ("pih3_steppe_fast", 'id: "standard"')):
+            block = preset[preset.index(f'id: "{pid}"'):preset.index(nxt)]
+            for needle in ("pass2_engine: UPSCALE_ONLY", 'upscaler_model: "steppe_h3_video_259M_4step.safetensors"', 'pass1_resolution: "672x384 (16:9)"',
+                           'pass2_resolution: "1344x768 (16:9)"', "~45 s"):
+                self.assertIn(needle, block, pid)
+        self.assertIn('const UPSCALE_ONLY = "upscale only (no Pass 2)";', preset)
 
 
 class UltraFrameRefineIsolation(unittest.TestCase):

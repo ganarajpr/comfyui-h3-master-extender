@@ -16,6 +16,7 @@ const NO_RECIPE = "stock (adapter as shipped)";
 // by every UltraFrame preset; leaving UltraFrame resets the ones the other presets do not set (see presetValuesToApply).
 const UF = "UltraFrame DWD (Ref2VA)";
 const UF_BASE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
+const UPSCALE_ONLY = "upscale only (no Pass 2)";
 const REFINE = "pi-H3 refine (DWD, no VAE decode)";
 const UF_LMS = "h3_upscaler_lms_v0.1.safetensors";
 const UF_V2 = "UltraFrame \u00b7 v3 clean chain + polish (recommended)";
@@ -135,6 +136,26 @@ export const MASTER_PRESETS = [
         },
     },
     {
+        id: "anyflow2_steppe_fast",
+        group: "primary",
+        label: "AnyFlow 2.0 \u00b7 Fast Steppe 768p (no Pass 2) \u00b7 ~45 s",
+        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps at 672x384, exact-2x Steppe generative latent upscale (steppe_h3_video_259M_4step.safetensors, needs ComfyUI-Steppe v1.4.1+) to 1344x768, then a direct video VAE decode: no Pass-2 sampling. Fast draft / preview mode, ~45 s per 15 s clip. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
+        values: {
+            ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
+            accel_mode: "AnyFlow 2.0",
+            turbo_lora: ANYFLOW2,
+            turbo_lora_strength: 1,
+            pdd_nfe: "4",
+            turbo_sampler: "euler",
+            turbo_scheduler: "simple",
+            pass1_resolution: "672x384 (16:9)",
+            pass2_resolution: "1344x768 (16:9)",
+            upscaler_model: "steppe_h3_video_259M_4step.safetensors",
+            pass2_engine: UPSCALE_ONLY,
+            ...UF_SPARSE,
+        },
+    },
+    {
         id: "anyflow2_single",
         group: "primary",
         label: "AnyFlow 2.0 \u00b7 Single-Pass (4-step)",
@@ -198,6 +219,32 @@ export const MASTER_PRESETS = [
             pass2_resolution: "1280x720",
             pass2_engine: REFINE,
             upscaler_model: "minimax_h3_bf16_CONSERVATIVE_v5.safetensors",
+            sla_enabled: true,
+            sparse_method: "sol-attn",
+            sparse_tau: 1.3,
+            sparse_start_percent: -1,
+            sparse_dense_blocks: "auto",
+            sparse_sink: "auto",
+        },
+    },
+    {
+        id: "pih3_steppe_fast",
+        group: "primary",
+        label: "pi-H3 1.5 \u00b7 Fast Steppe 768p (no Pass 2) \u00b7 ~45 s",
+        hint: "pi-H3 1.5 DWD 4-step on the hyb25 base with opt_v1_chain at 672x384, exact-2x Steppe generative latent upscale (steppe_h3_video_259M_4step.safetensors, needs ComfyUI-Steppe v1.4.1+) to 1344x768, then a direct H3 video VAE decode: no Pass-2 sampling. Fast draft / preview mode, ~45 s per 15 s clip.",
+        values: {
+            ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
+            accel_mode: "pi-H3 (FL2VA adapter)",
+            pih3_version: "1.5 DWD",
+            pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+            pih3_steps: 4,
+            pih3_recipe: "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)",
+            chain_memory: "picture + context",
+            pass1_steps: 0,
+            pass1_resolution: "672x384 (16:9)",
+            pass2_resolution: "1344x768 (16:9)",
+            upscaler_model: "steppe_h3_video_259M_4step.safetensors",
+            pass2_engine: UPSCALE_ONLY,
             sla_enabled: true,
             sparse_method: "sol-attn",
             sparse_tau: 1.3,

@@ -1068,7 +1068,8 @@
  "pass2_engine": {
   "options": [
    "LoRA refine",
-   "pi-H3 refine (DWD, no VAE decode)"
+   "pi-H3 refine (DWD, no VAE decode)",
+   "upscale only (no Pass 2)"
   ]
  },
  "pih3_refine_steps": {
