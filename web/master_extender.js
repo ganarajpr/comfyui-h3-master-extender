@@ -1105,16 +1105,6 @@ app.registerExtension({
                 return null;
             };
             const upstreamUnetName = () => upstreamUnetWidget()?.value;
-            // A pi-H3 preset names its base: load it in the diffusion model node (if that node offers the file).
-            const applyPresetBase = (file) => {
-                const w = upstreamUnetWidget();
-                if (!w || w.value === file) return;
-                const opts = w.options?.values;
-                if (Array.isArray(opts) && !opts.includes(file)) { console.warn(`[H3 Master] preset base ${file} is not in the diffusion model node's list`); return; }
-                w.value = file;
-                w.callback?.(file, app.canvas, node);
-                app.graph?.setDirtyCanvas?.(true, true);
-            };
             const getW = (name, fallback) => { const w = W(name); return w ? w.value : fallback; };
             const setW = (name, value, { rerender = true } = {}) => {
                 const w = W(name);
@@ -1192,7 +1182,7 @@ app.registerExtension({
                 if (isCfg()) return `Base + CFG ${Number(getW("pass1_cfg", 4.5)).toFixed(1)} · ${getW("cfg_steps", 24)} steps · ${getW("turbo_sampler", "")} / ${getW("turbo_scheduler", "")}${p2note}${bridgeNote}`;
                 if (isCfgHandoff()) return `CFG ${Number(getW("pass1_cfg", 4.5)).toFixed(1)} \u2192 Pika @${getW("cfg_handoff_steps", 8)}/${getW("cfg_steps", 24)} · ${shortModelName(getW("turbo_lora"))} · ${steps} steps${p2note}${bridgeNote}`;
                 if (isHandoff()) return `Pika \u2192 Flash hand-off @${parseInt(getW("handoff_step", 3), 10) || 3} · ${shortModelName(getW("turbo_lora"))} → ${shortModelName(getW("hyperflow_flash_file"))}${p2note}${bridgeNote}`;
-                if (isPih3()) return `pi-H3 ${getW("pih3_version", "1.0 DWD")} · ${shortModelName(getW("pih3_base_file"))} · ${getW("pih3_steps", 2)} steps · euler${p2note}${bridgeNote}`;
+                if (isPih3()) return `pi-H3 ${getW("pih3_version", "1.0 DWD")} · ${shortModelName(upstreamUnetName() || "model input")} · ${getW("pih3_steps", 2)} steps · euler${p2note}${bridgeNote}`;
                 if (isFlash()) return `HyperFlow Flash (GGUF) · ${shortModelName(getW("hyperflow_flash_file"))} · ${getW("hyperflow_flash_steps", 6)} steps · euler${p2note}${bridgeNote}`;
                 if (isHyperflow()) {
                     const dualMode = isDualMode(getW("accel_mode", ""));
@@ -1343,9 +1333,7 @@ app.registerExtension({
                 if (presetsMod) {
                     try {
                         const { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply } = presetsMod;
-                        // pih3_base_file is not compared: the base lives in the diffusion model node, not on this node.
-                        const matched = matchPreset((n) => W(n)?.value,
-                            MASTER_PRESETS.map((p) => { const { pih3_base_file, ...values } = p.values; return { ...p, values }; }));
+                        const matched = matchPreset((n) => W(n)?.value);
                         const sel = document.createElement("select");
                         sel.style.cssText = UI_CONTROL_CSS;
                         const entries = presetSelectEntries ? presetSelectEntries(matched) : [...(matched ? [] : [{ id: "custom", label: "Custom" }]), ...MASTER_PRESETS];
@@ -1365,9 +1353,8 @@ app.registerExtension({
                         sel.onchange = () => {
                             const p = MASTER_PRESETS.find((x) => x.id === sel.value);
                             if (!p) return;
-                            const { pih3_base_file: presetBase, ...writes } = presetValuesToApply ? presetValuesToApply(matched, p) : p.values;
+                            const writes = presetValuesToApply ? presetValuesToApply(matched, p) : p.values;
                             for (const [name, value] of Object.entries(writes)) setW(name, value, { rerender: false });
-                            if (presetBase && isPih3Mode(writes.accel_mode)) applyPresetBase(presetBase);
                             renderUI();
                         };
                         wrap.appendChild(uiRow("preset", sel, { hint: "Fills the engine widgets below. Shows Custom when the values match no preset. Not saved itself: only the widgets are." }));

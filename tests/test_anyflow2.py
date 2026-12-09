@@ -609,7 +609,7 @@ class Pih3SharedModelStaysHot(unittest.TestCase):
         block = preset[preset.index('id: "pih3_fast_4p1"'):preset.index('id: "standard"')]
         for needle in ("pih3_steps: 4,", "pass1_steps: 3,", "pih3_refine_steps: 4,", "pih3_refine_tail: 1,", 'pih3_version: "1.5 DWD"',
                        "pass2_engine: REFINE", 'upscaler_model: "minimax_h3_bf16_CONSERVATIVE_v5.safetensors"', 'pass2_resolution: "1280x720"',
-                       'pass1_resolution: "864x480 (16:9)"', 'pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors"',
+                       'pass1_resolution: "864x480 (16:9)"',
                        'pih3_recipe: "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)"', 'chain_memory: "picture + context"', "cons5"):
             self.assertIn(needle, block)
         self.assertIn("PASS1_STEPS_RESET = { pass1_steps: 0 }", preset)
@@ -825,7 +825,7 @@ class OptV1ChainRecipe(unittest.TestCase):
     def test_preset_uses_it_with_the_hyb25_base_and_the_node_lists_it(self):
         preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
         block = preset[preset.index('id: "pih3_opt_v1_clean"'):preset.index('id: "pih3_fast_4p1"')]
-        for needle in (f'pih3_recipe: "{self.KEY}"', 'pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors"',
+        for needle in (f'pih3_recipe: "{self.KEY}"',
                        'chain_memory: "picture + context"', "pass1_steps: 0,", 'pass1_resolution: "1280x720 (16:9)"',
                        'pass2_resolution: "off (pass 1 only)"', "opt_v1_chain"):
             self.assertIn(needle, block)
