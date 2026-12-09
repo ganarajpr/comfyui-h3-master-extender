@@ -5004,24 +5004,34 @@ class MasterEngine:
         [B, C, T, H, W]. The loaded model is cached on the engine (multi-clip chains load it once). A target that is not exactly 2x the
         pass-1 size (e.g. 608x352 -> 1280x736) is bicubic-resized per frame to (target_h // 16, target_w // 16)."""
         mappings = nodes.NODE_CLASS_MAPPINGS
-        loader_cls, upscale_cls = mappings.get("SteppeLoadUpscaler"), mappings.get("SteppeUpscaleLatent")
+        # The Advanced node windows the temporal axis: on a 15 s clip (T > 22 latent steps) that is ~7 s / 1.9 GB peak on an RTX 5090 versus
+        # ~44 s / 8.4 GB for the unwindowed O(T^2) pass; the basic node is the fallback for an older pack.
+        advanced_cls = mappings.get("SteppeUpscaleLatentAdvanced")
+        loader_cls, upscale_cls = mappings.get("SteppeLoadUpscaler"), advanced_cls or mappings.get("SteppeUpscaleLatent")
         if loader_cls is None or upscale_cls is None:
             raise RuntimeError(f"upscaler_model {self.upscaler_model} needs the ComfyUI-Steppe node pack (v1.4.1+: SteppeLoadUpscaler, "
-                               "SteppeUpscaleLatent) in custom_nodes; install it and restart ComfyUI, or pick another upscaler_model.")
+                               "SteppeUpscaleLatentAdvanced / SteppeUpscaleLatent) in custom_nodes; install it and restart ComfyUI, "
+                               "or pick another upscaler_model.")
         cache = getattr(self, "_steppe_upscaler_cache", None)
         if cache is None:
             cache = self._steppe_upscaler_cache = {}
-        key = (self.upscaler_model, "bfloat16")
+        key = (self.upscaler_model, "bfloat16", "full")
         if key not in cache:
-            res = loader_cls().load(model_name=self.upscaler_model, dtype="bfloat16", compile=False, h3_tiling="auto")
+            res = loader_cls().load(model_name=self.upscaler_model, dtype="bfloat16", compile=False, h3_tiling="full")
             cache[key] = _safe_get_output(res, 0, "upscaler")
         started = time.time()
-        res = upscale_cls().upscale(upscaler=cache[key], latent={"samples": v_tensor}, spatial=True, temporal=False, hff=-1.0,
-                                    guidance=1.0, steps=0, seed=int(seed))
+        tw = 15 if int(v_tensor.shape[2]) > 22 else 0
+        kwargs = dict(upscaler=cache[key], latent={"samples": v_tensor}, spatial=True, temporal=False, hff=-1.0, guidance=1.0, steps=0,
+                      seed=int(seed))
+        if advanced_cls is not None:
+            kwargs.update(negative_hff=-1.0, shift=0.0, noise_scale=-1.0, temporal_window=tw, temporal_context=2)
+        else:
+            tw = 0
+        res = upscale_cls().upscale(**kwargs)
         raw_out = _safe_get_output(res, 0, "latent")
         upscaled = raw_out["samples"] if isinstance(raw_out, dict) and "samples" in raw_out else raw_out
-        _LOG.info("Steppe 2x upscale %s -> %s in %.2f s (%s)", tuple(int(x) for x in v_tensor.shape[-2:]),
-                  tuple(int(x) for x in upscaled.shape[-2:]), time.time() - started, os.path.basename(str(self.upscaler_model)))
+        _LOG.info("Steppe 2x upscale %s -> %s tw=%d in %.2f s (%s)", tuple(int(x) for x in v_tensor.shape[-2:]),
+                  tuple(int(x) for x in upscaled.shape[-2:]), tw, time.time() - started, os.path.basename(str(self.upscaler_model)))
         want = (int(target_h) // 16, int(target_w) // 16)
         if tuple(int(x) for x in upscaled.shape[-2:]) != want:
             b, c, t, h, w = (int(x) for x in upscaled.shape)

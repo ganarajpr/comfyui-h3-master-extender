@@ -951,9 +951,10 @@ class FakeShape:
 
 
 class SteppeUpscalerRouting(unittest.TestCase):
-    LOAD_KW = dict(model_name="steppe_h3_video_259M_4step.safetensors", dtype="bfloat16", compile=False, h3_tiling="auto")
+    LOAD_KW = dict(model_name="steppe_h3_video_259M_4step.safetensors", dtype="bfloat16", compile=False, h3_tiling="full")
+    ADV_KW = dict(negative_hff=-1.0, shift=0.0, noise_scale=-1.0, temporal_context=2)
 
-    def setup(self, model="steppe_h3_video_259M_4step.safetensors", out_hw=(46, 80), smart_offload=False, have_nodes=True):
+    def setup(self, model="steppe_h3_video_259M_4step.safetensors", out_hw=(46, 80), smart_offload=False, have_nodes=True, advanced=True):
         log = {"load": [], "upscale": [], "interp": [], "free": 0}
 
         class Loader:
@@ -972,6 +973,8 @@ class SteppeUpscalerRouting(unittest.TestCase):
             return FakeShape(frames.shape[0], frames.shape[1], size[0], size[1], dtype=frames.dtype)
 
         mappings = {"SteppeLoadUpscaler": Loader, "SteppeUpscaleLatent": Upscale} if have_nodes else {}
+        if have_nodes and advanced:
+            mappings["SteppeUpscaleLatentAdvanced"] = type("Adv", (Upscale,), {"__call_marker__": "advanced"})
         torch_stub = types.SimpleNamespace(nn=types.SimpleNamespace(functional=types.SimpleNamespace(interpolate=interpolate)),
                                            cuda=types.SimpleNamespace(is_available=lambda: False))
         ns = _engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS=mappings), "torch": torch_stub, "time": __import__("time"),
@@ -1003,10 +1006,41 @@ class SteppeUpscalerRouting(unittest.TestCase):
         kw = log["upscale"][0]
         self.assertEqual({k: kw[k] for k in ("spatial", "temporal", "hff", "guidance", "steps", "seed")},
                          {"spatial": True, "temporal": False, "hff": -1.0, "guidance": 1.0, "steps": 0, "seed": 123})
+        self.assertEqual({k: kw[k] for k in self.ADV_KW}, self.ADV_KW)
+        self.assertEqual(kw["temporal_window"], 0, "T = 5 latent steps: no temporal window")
         self.assertEqual(kw["upscaler"], "steppe_model")
         self.assertIs(kw["latent"]["samples"], v)
         self.assertEqual(log["interp"], [])
         self.assertEqual(out.shape, (1, 128, 5, 46, 80))
+
+    def test_advanced_node_windows_long_clips_only(self):
+        for t, tw in ((5, 0), (22, 0), (23, 15), (91, 15)):                 # 91 latent steps = a 15 s clip
+            e, log, _ = self.setup(out_hw=(46, 80))
+            e._run_3d_upscaler(FakeShape(1, 128, t, 23, 40), 1280, 736)
+            self.assertEqual(log["upscale"][0]["temporal_window"], tw, t)
+            self.assertEqual(log["upscale"][0]["temporal_context"], 2)
+            self.assertEqual(log["load"][0]["h3_tiling"], "full")
+
+    def test_the_advanced_node_is_the_one_called(self):
+        e, log, ns = self.setup(out_hw=(46, 80))
+        called = []
+        adv = ns["nodes"].NODE_CLASS_MAPPINGS["SteppeUpscaleLatentAdvanced"]
+        ns["nodes"].NODE_CLASS_MAPPINGS["SteppeUpscaleLatent"] = type("Basic", (), {"upscale": lambda self, **kw: called.append("basic")})
+        e._run_3d_upscaler(FakeShape(1, 128, 30, 23, 40), 1280, 736)
+        self.assertEqual(called, [])
+        self.assertEqual(len(log["upscale"]), 1)
+        self.assertIsNotNone(adv)
+
+    def test_falls_back_to_the_basic_node_without_advanced_kwargs(self):
+        e, log, _ = self.setup(out_hw=(46, 80), advanced=False)
+        e._run_3d_upscaler(FakeShape(1, 128, 91, 23, 40), 1280, 736, seed=7)
+        kw = log["upscale"][0]
+        self.assertEqual(set(kw), {"upscaler", "latent", "spatial", "temporal", "hff", "guidance", "steps", "seed"})
+        self.assertEqual(kw["seed"], 7)
+        self.assertEqual(log["load"], [self.LOAD_KW])
+
+    def test_log_line_carries_tw(self):
+        self.assertIn('"Steppe 2x upscale %s -> %s tw=%d in %.2f s (%s)"', ENGINE_SRC)
 
     def test_a_4d_latent_is_made_5d_before_the_call(self):
         e, log, _ = self.setup(out_hw=(46, 80))
@@ -1026,6 +1060,7 @@ class SteppeUpscalerRouting(unittest.TestCase):
             e._run_3d_upscaler(FakeShape(1, 128, 5, 23, 40), 1280, 736)
         self.assertEqual(len(log["load"]), 1)
         self.assertEqual(len(log["upscale"]), 3)
+        self.assertEqual(list(e._steppe_upscaler_cache), [("steppe_h3_video_259M_4step.safetensors", "bfloat16", "full")])
         e.upscaler_model = "steppe_h3_video_259M_base.safetensors"
         e._run_3d_upscaler(FakeShape(1, 128, 5, 23, 40), 1280, 736)
         self.assertEqual([k["model_name"] for k in log["load"]], ["steppe_h3_video_259M_4step.safetensors", "steppe_h3_video_259M_base.safetensors"])
