@@ -5,7 +5,7 @@ import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 // The dropdown is exactly five presets, all primary: the four benchmarked UltraFrame configurations and Standard (Pika + DMAD).
-const IDS = ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_steppe_fast", "anyflow2_single", "pih3_opt_v1_clean", "pih3_opt_v1_clean_2step", "pih3_fast_4p1", "pih3_fast_2step_1p1", "pih3_steppe_fast", "standard"];
+const IDS = ["pih3_opt_v1_clean", "pih3_fast_4p1", "pih3_steppe_fast", "pih3_opt_v1_clean_2step", "pih3_fast_2step_1p1", "uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_steppe_fast", "anyflow2_single", "standard"];
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), IDS, "exact dropdown order");
 assert(MASTER_PRESETS.every(p => p.group === "primary"), "all primary");
 const REMOVED = ["standard_sol", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost",
@@ -22,13 +22,20 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     anyflow2_4p1: "AnyFlow 2.0 · 4+1 Steppe 768p · ~80 s",
     anyflow2_steppe_fast: "AnyFlow 2.0 · Fast Steppe 768p (no Pass 2) · ~45 s",
     anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
-    pih3_opt_v1_clean: "pi-H3 1.5 · 720p Chainable (hyb25 · opt_v1_chain) · ~105 s",
-    pih3_opt_v1_clean_2step: "pi-H3 1.5 · 2-step · 720p Chainable (hyb25 · opt_v1_chain) · ~71 s",
-    pih3_fast_4p1: "pi-H3 1.5 · Fast 480p 3+1 Chainable (hyb25 · cons5) · ~75 s",
-    pih3_fast_2step_1p1: "pi-H3 1.5 · 2-step · Fast 480p 1+1 Chainable (hyb25 · cons5) · ~67 s",
-    pih3_steppe_fast: "pi-H3 1.5 · Fast Steppe 768p (no Pass 2) · ~45 s",
+    pih3_opt_v1_clean: "pi-H3 4s · 720p Chainable (hyb25 · opt_v1_chain) · ~105 s",
+    pih3_opt_v1_clean_2step: "pi-H3 2s · 720p Chainable (hyb25 · opt_v1_chain) · ~71 s",
+    pih3_fast_4p1: "pi-H3 4s · Fast 480p 3+1 Chainable (hyb25 · cons5) · ~75 s",
+    pih3_fast_2step_1p1: "pi-H3 2s · Fast 480p 1+1 Chainable (hyb25 · cons5) · ~67 s",
+    pih3_steppe_fast: "pi-H3 4s · Fast Steppe 768p (no Pass 2) · ~45 s",
     standard: "Standard · Pika + DMAD · ~70 s",
 }, "exact labels");
+// every pi-H3 preset leads with its step count and the pi-H3 presets sit together at the top, 4s then 2s (founder 2026-12-09)
+{
+    const pi = MASTER_PRESETS.filter(p => p.label.startsWith("pi-H3"));
+    assert.deepEqual(pi.map(p => p.label.slice(0, 8)), ["pi-H3 4s", "pi-H3 4s", "pi-H3 4s", "pi-H3 2s", "pi-H3 2s"]);
+    assert.deepEqual(MASTER_PRESETS.slice(0, pi.length), pi, "pi-H3 presets grouped first");
+    for (const p of pi) assert.equal(p.values.pih3_steps, Number(p.label[6]), `${p.id}: label step count = pih3_steps`);
+}
 for (const p of MASTER_PRESETS) {
     if (!p.id.startsWith("anyflow2_")) assert(/~\d+ s$/.test(p.label), `${p.id}: label ends with a ~N s estimate`);   // AnyFlow 2.0 timings not measured yet
     assert(p.hint && !p.hint.includes("\n"), `${p.id}: one-line hint`);
@@ -99,9 +106,9 @@ const UF_V2 = "UltraFrame · v3 clean chain + polish (recommended)";
 const UF_V2_REAL = "UltraFrame · v3 clean chain + RealismSlider (photoreal)";
 const byId = (id) => MASTER_PRESETS.find(p => p.id === id);
 const ufsAll = MASTER_PRESETS.filter(p => p.values.pih3_version === UF);
-assert.deepEqual(ufsAll.map(p => p.id), [...IDS.slice(0, 4), "pika_uf_refine", "anyflow2_uf_refine"]);
+assert.deepEqual(ufsAll.map(p => p.id), [...IDS.filter(id => id.startsWith("uf_")), "pika_uf_refine", "anyflow2_uf_refine"]);
 const ufs = ufsAll.filter(p => !["pika_uf_refine", "anyflow2_uf_refine"].includes(p.id));          // the pure UltraFrame presets: pi-H3 pass 1 + pi-H3 refine
-assert.deepEqual(ufs.map(p => p.id), IDS.slice(0, 4));
+assert.deepEqual(ufs.map(p => p.id), IDS.filter(id => id.startsWith("uf_")));
 for (const p of ufs) {
     const v = p.values;
     assert.deepEqual([v.accel_mode, v.diversity_lora, v.handover_pass1_steps, v.pass1_resolution, v.pass2_resolution, v.pass2_engine, v.upscaler_model, v.pih3_steps, v.pih3_refine_steps, v.sla_enabled, v.sparse_method, v.sparse_sink],
@@ -356,7 +363,7 @@ for (const p of [afFast, piFast]) {
     assert(p.hint.includes("672x384") && p.hint.includes("1344x768") && p.hint.includes("~45 s") && p.hint.includes("no Pass-2") && !p.hint.includes("\n"));
     assert.equal(p.values.pass2_resolution.startsWith("off"), false, "upscale only needs pass 2 'on' (it sets the target size)");
 }
-assert.deepEqual(MASTER_PRESETS.filter(p => p.values.pass2_engine === UPONLY).map(p => p.id), ["anyflow2_steppe_fast", "pih3_steppe_fast"]);
+assert.deepEqual(MASTER_PRESETS.filter(p => p.values.pass2_engine === UPONLY).map(p => p.id), ["pih3_steppe_fast", "anyflow2_steppe_fast"]);
 for (const fastP of [afFast, piFast]) {
     for (const p of MASTER_PRESETS) {
         if (p.id === fastP.id) continue;
