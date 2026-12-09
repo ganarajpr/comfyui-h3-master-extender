@@ -91,7 +91,6 @@ for (const p of MASTER_PRESETS) {
 
 // UltraFrame specifics
 const UF = "UltraFrame DWD (Ref2VA)";
-const UF_BASE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
 const REFINE = "pi-H3 refine (DWD, no VAE decode)";
 const SOL_ATTN = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto" };
 const UF_V2 = "UltraFrame · v3 clean chain + polish (recommended)";
@@ -103,8 +102,8 @@ const ufs = ufsAll.filter(p => !["pika_uf_refine", "anyflow2_uf_refine"].include
 assert.deepEqual(ufs.map(p => p.id), IDS.slice(0, 4));
 for (const p of ufs) {
     const v = p.values;
-    assert.deepEqual([v.pih3_base_file, v.accel_mode, v.diversity_lora, v.handover_pass1_steps, v.pass1_resolution, v.pass2_resolution, v.pass2_engine, v.upscaler_model, v.pih3_steps, v.pih3_refine_steps, v.sla_enabled, v.sparse_method, v.sparse_sink],
-        [UF_BASE, "pi-H3 (FL2VA adapter)", "none", 0, "608x352 (16:9)", "1280x720", REFINE, "h3_upscaler_lms_v0.1.safetensors", 4, 4, true, "sol-attn", "exact_kv_and_rows"], p.id);
+    assert.deepEqual([v.accel_mode, v.diversity_lora, v.handover_pass1_steps, v.pass1_resolution, v.pass2_resolution, v.pass2_engine, v.upscaler_model, v.pih3_steps, v.pih3_refine_steps, v.sla_enabled, v.sparse_method, v.sparse_sink],
+        ["pi-H3 (FL2VA adapter)", "none", 0, "608x352 (16:9)", "1280x720", REFINE, "h3_upscaler_lms_v0.1.safetensors", 4, 4, true, "sol-attn", "exact_kv_and_rows"], p.id);
     assert(!("shift_audio" in v), "shift_audio is derived from pih3_version, not a widget");
 }
 const DENSE10 = { sparse_tau: 0.7, sparse_start_percent: 0.25, sparse_dense_blocks: "0, 1, 2, 3, 44, 45, 46, 47, 48, 49" };
@@ -125,7 +124,7 @@ assert.deepEqual(hybrid.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
     accel_mode: "Turbo LoRA", turbo_lora: "h3\\pika_h3_flex_ref2va_comfy_bf16.safetensors", turbo_lora_strength: 1, pdd_nfe: "6",
     turbo_sampler: "euler", turbo_scheduler: "simple", pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720",
-    upscaler_model: "h3_upscaler_lms_v0.1.safetensors", pass2_engine: REFINE, pih3_version: UF, pih3_base_file: UF_BASE,
+    upscaler_model: "h3_upscaler_lms_v0.1.safetensors", pass2_engine: REFINE, pih3_version: UF,
     pih3_refine_steps: 4, pih3_refine_tail: 1, pih3_recipe: UF_V2,
     sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
 }, "hybrid values");
@@ -250,7 +249,7 @@ const RECIPE = "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)";
 assert.equal(opt.group, "primary");
 assert.deepEqual(opt.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
-    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors", pih3_steps: 4,
+    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_steps: 4,
     pih3_recipe: RECIPE, chain_memory: "picture + context", pass1_steps: 0, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine",
     sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
 }, "opt_v1_chain values");
@@ -282,7 +281,7 @@ const CONS5 = "minimax_h3_bf16_CONSERVATIVE_v5.safetensors";
 assert.equal(fast.group, "primary");
 assert.deepEqual(fast.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
-    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD",
     pih3_steps: 4, pass1_steps: 3, pih3_refine_steps: 4, pih3_refine_tail: 1, pih3_recipe: RECIPE2, chain_memory: "picture + context",
     pass1_resolution: "864x480 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: CONS5,
     sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
@@ -295,7 +294,8 @@ assert(fast.hint.includes("[0.667 -> 0]") && fast.hint.includes("864x480") && fa
 }
 assert.notEqual(fast.values.pih3_version, UF, "not UltraFrame");
 assert.equal(fast.values.pih3_recipe, opt.values.pih3_recipe, "both pi-H3 1.5 presets share opt_v1_chain and the hyb25 base");
-assert.equal(fast.values.pih3_base_file, opt.values.pih3_base_file);
+// presets never set the base model: it is the diffusion model node
+for (const p of MASTER_PRESETS) assert.ok(!("pih3_base_file" in p.values), `${p.id} must not set pih3_base_file`);
 assert.notEqual(fast.values.pass2_engine, opt.values.pass2_engine, "they differ in the pass-2 engine, so matchPreset tells them apart");
 for (const p of MASTER_PRESETS) {
     if (p.id === fast.id) continue;
@@ -344,7 +344,7 @@ assert.deepEqual(afFast.values, {
 }, "anyflow2_steppe_fast values");
 assert.deepEqual(piFast.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
-    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors", pih3_steps: 4,
+    accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_steps: 4,
     pih3_recipe: "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)", chain_memory: "picture + context", pass1_steps: 0,
     pass1_resolution: "672x384 (16:9)", pass2_resolution: "1344x768 (16:9)", upscaler_model: STEPPE, pass2_engine: UPONLY,
     sla_enabled: false,

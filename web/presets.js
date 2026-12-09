@@ -15,7 +15,6 @@ const NO_RECIPE = "stock (adapter as shipped)";
 // so it needs no widget and switching to another preset resets it. The Ref2VA base, refine steps / tail and the refine engine are set
 // by every UltraFrame preset; leaving UltraFrame resets the ones the other presets do not set (see presetValuesToApply).
 const UF = "UltraFrame DWD (Ref2VA)";
-const UF_BASE = "minimax_h3_ref2va_pruned_int8_convrot.safetensors";
 const UPSCALE_ONLY = "upscale only (no Pass 2)";
 const REFINE = "pi-H3 refine (DWD, no VAE decode)";
 const UF_LMS = "h3_upscaler_lms_v0.1.safetensors";
@@ -26,11 +25,10 @@ const SPARK_SPARSE = { sla_enabled: true, sparse_method: "spark-attn", sparse_ta
 const UF_SPARSE = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows" };
 // MoreDense10: dense attention in the first 4 and last 6 blocks, later start, tighter tau (benchmarked 2+2 winner)
 const UF_DENSE10 = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 0.7, sparse_start_percent: 0.25, sparse_dense_blocks: "0, 1, 2, 3, 44, 45, 46, 47, 48, 49", sparse_sink: "exact_kv_and_rows" };
-const UF_COMMON = { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: UF, pih3_base_file: UF_BASE, accel_mode: "pi-H3 (FL2VA adapter)", ref_image_size: "max", ref_codec_prune: true };
+const UF_COMMON = { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: UF, accel_mode: "pi-H3 (FL2VA adapter)", ref_image_size: "max", ref_codec_prune: true };
 const UF_TWO_PASS = { ...UF_COMMON, pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: UF_LMS, pih3_steps: 4, pih3_refine_steps: 4 };
 // What leaving an UltraFrame preset puts back (widgets the non-UltraFrame presets do not set themselves). sparse_start_percent -1 / sink auto = piFlow's own.
-// pih3_base_file in a preset is NOT a widget write: pi-H3 runs on the model input, so the panel loads that file in the diffusion model
-// node wired into it (only for presets whose pass 1 is pi-H3; see applyPresetBase in master_extender.js). Leaving a preset never resets it.
+// Presets never touch the base model: pi-H3 runs on the diffusion model wired into the model input, and a preset leaves that node as it is.
 export const UF_EXIT_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto", pih3_refine_steps: 2, pih3_refine_tail: 1, pass2_engine: "LoRA refine" };
 
 // The sol-attn / spark-attn tuning widgets alone: what leaving ANY sol-attn or spark-attn preset (UltraFrame or AnyFlow 2.0 single-pass) for a sparse-less preset puts back.
@@ -83,7 +81,7 @@ export const MASTER_PRESETS = [
             upscaler_model: UF_LMS,
             pass2_engine: REFINE,
             pih3_version: UF,
-            pih3_base_file: UF_BASE,
+           
             pih3_refine_steps: 4,
             pih3_refine_tail: 1,
             pih3_recipe: UF_V2,
@@ -109,7 +107,7 @@ export const MASTER_PRESETS = [
             upscaler_model: UF_LMS,
             pass2_engine: REFINE,
             pih3_version: UF,
-            pih3_base_file: UF_BASE,
+           
             pih3_refine_steps: 4,
             pih3_refine_tail: 1,
             pih3_recipe: UF_V2,
@@ -187,7 +185,6 @@ export const MASTER_PRESETS = [
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
             accel_mode: "pi-H3 (FL2VA adapter)",
             pih3_version: "1.5 DWD",
-            pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
             pih3_steps: 4,
             pih3_recipe: "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)",
             chain_memory: "picture + context",
@@ -207,7 +204,6 @@ export const MASTER_PRESETS = [
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
             accel_mode: "pi-H3 (FL2VA adapter)",
             pih3_version: "1.5 DWD",
-            pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
             pih3_steps: 4,
             pass1_steps: 3,
             pih3_refine_steps: 4,
@@ -230,7 +226,6 @@ export const MASTER_PRESETS = [
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
             accel_mode: "pi-H3 (FL2VA adapter)",
             pih3_version: "1.5 DWD",
-            pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
             pih3_steps: 4,
             pih3_recipe: "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)",
             chain_memory: "picture + context",
