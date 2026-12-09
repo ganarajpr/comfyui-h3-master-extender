@@ -928,6 +928,148 @@ class ContinuousAudioHandover(unittest.TestCase):
         self.assertIn("self.last_draft = None if cached else sampled_p1", body)
 
 
+class FakeShape:
+    """Torch-free tensor stand-in with just the shape ops the Steppe path uses."""
+
+    def __init__(self, *shape, dtype="bf16"):
+        self.shape, self.dtype, self.ndim = tuple(shape), dtype, len(shape)
+
+    def permute(self, *dims):
+        return FakeShape(*[self.shape[d] for d in dims], dtype=self.dtype)
+
+    def reshape(self, *shape):
+        return FakeShape(*shape, dtype=self.dtype)
+
+    def contiguous(self):
+        return self
+
+    def to(self, dtype):
+        return FakeShape(*self.shape, dtype=dtype)
+
+    def unsqueeze(self, dim):
+        return FakeShape(1, *self.shape, dtype=self.dtype)
+
+
+class SteppeUpscalerRouting(unittest.TestCase):
+    LOAD_KW = dict(model_name="steppe_h3_video_259M_4step.safetensors", dtype="bfloat16", compile=False, h3_tiling="auto")
+
+    def setup(self, model="steppe_h3_video_259M_4step.safetensors", out_hw=(46, 80), smart_offload=False, have_nodes=True):
+        log = {"load": [], "upscale": [], "interp": [], "free": 0}
+
+        class Loader:
+            def load(self_inner, **kw):
+                log["load"].append(kw)
+                return ("steppe_model",)
+
+        class Upscale:
+            def upscale(self_inner, **kw):
+                log["upscale"].append(kw)
+                b, c, t, h, w = kw["latent"]["samples"].shape
+                return ({"samples": FakeShape(b, c, t, out_hw[0], out_hw[1])},)
+
+        def interpolate(frames, size, mode, align_corners):
+            log["interp"].append((frames.shape, size, mode, align_corners))
+            return FakeShape(frames.shape[0], frames.shape[1], size[0], size[1], dtype=frames.dtype)
+
+        mappings = {"SteppeLoadUpscaler": Loader, "SteppeUpscaleLatent": Upscale} if have_nodes else {}
+        torch_stub = types.SimpleNamespace(nn=types.SimpleNamespace(functional=types.SimpleNamespace(interpolate=interpolate)),
+                                           cuda=types.SimpleNamespace(is_available=lambda: False))
+        ns = _engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS=mappings), "torch": torch_stub, "time": __import__("time"),
+                         "os": __import__("os")})
+        tree = ast.parse(ENGINE_SRC)
+        ns["_is_steppe_upscaler"] = None
+        exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_is_steppe_upscaler"], type_ignores=[]),
+                     "pdd_pure_engine.py", "exec"), ns)
+        Engine = _methods(ns, "_run_steppe_upscaler", "_run_3d_upscaler")
+        e = Engine()
+        e.upscaler_model, e.smart_offload = model, smart_offload
+        e._free_gpu = lambda: log.__setitem__("free", log["free"] + 1)
+        return e, log, ns
+
+    def test_detection(self):
+        f = self.setup()[2]["_is_steppe_upscaler"]
+        for yes in ("steppe_h3_video_259M_4step.safetensors", "sub/steppe_h3_video_259M_base.safetensors", "steppe\\steppe_h3_video_259M_4step.safetensors",
+                    "STEPPE_x.safetensors"):
+            self.assertTrue(f(yes), yes)
+        for no in ("minimax_h3_bf16_CONSERVATIVE_v5.safetensors", "h3_upscaler_lms_v0.1.safetensors", "", None, "mysteppe_x.safetensors"):
+            self.assertFalse(f(no), no)
+
+    def test_routes_to_steppe_with_exact_kwargs_and_skips_interpolation_on_exact_2x(self):
+        e, log, _ = self.setup(out_hw=(46, 80))
+        v = FakeShape(1, 128, 5, 23, 40)                                    # 640x368 pass 1 -> 1280x736 pass 2
+        out = e._run_3d_upscaler(v, 1280, 736, seed=123)
+        self.assertEqual(log["load"], [self.LOAD_KW])
+        self.assertEqual(len(log["upscale"]), 1)
+        kw = log["upscale"][0]
+        self.assertEqual({k: kw[k] for k in ("spatial", "temporal", "hff", "guidance", "steps", "seed")},
+                         {"spatial": True, "temporal": False, "hff": -1.0, "guidance": 1.0, "steps": 0, "seed": 123})
+        self.assertEqual(kw["upscaler"], "steppe_model")
+        self.assertIs(kw["latent"]["samples"], v)
+        self.assertEqual(log["interp"], [])
+        self.assertEqual(out.shape, (1, 128, 5, 46, 80))
+
+    def test_a_4d_latent_is_made_5d_before_the_call(self):
+        e, log, _ = self.setup(out_hw=(46, 80))
+        e._run_3d_upscaler(FakeShape(128, 5, 23, 40), 1280, 736)
+        self.assertEqual(log["upscale"][0]["latent"]["samples"].shape, (1, 128, 5, 23, 40))
+
+    def test_non_2x_target_is_bicubic_resized_per_frame_keeping_shape_and_dtype(self):
+        e, log, _ = self.setup(out_hw=(44, 76))                              # 608x352 -> Steppe 2x = 1216x704, target 1280x736
+        out = e._run_3d_upscaler(FakeShape(1, 128, 5, 22, 38), 1280, 736)
+        self.assertEqual(log["interp"], [((5, 128, 44, 76), (46, 80), "bicubic", False)])
+        self.assertEqual(out.shape, (1, 128, 5, 46, 80))
+        self.assertEqual(out.dtype, "bf16")
+
+    def test_the_loaded_model_is_cached_across_clips_and_keyed_by_file(self):
+        e, log, _ = self.setup(out_hw=(46, 80))
+        for _ in range(3):
+            e._run_3d_upscaler(FakeShape(1, 128, 5, 23, 40), 1280, 736)
+        self.assertEqual(len(log["load"]), 1)
+        self.assertEqual(len(log["upscale"]), 3)
+        e.upscaler_model = "steppe_h3_video_259M_base.safetensors"
+        e._run_3d_upscaler(FakeShape(1, 128, 5, 23, 40), 1280, 736)
+        self.assertEqual([k["model_name"] for k in log["load"]], ["steppe_h3_video_259M_4step.safetensors", "steppe_h3_video_259M_base.safetensors"])
+
+    def test_smart_offload_frees_the_gpu_after_upscaling(self):
+        e, log, _ = self.setup(out_hw=(46, 80), smart_offload=True)
+        e._run_3d_upscaler(FakeShape(1, 128, 5, 23, 40), 1280, 736)
+        self.assertEqual(log["free"], 1)
+        e2, log2, _ = self.setup(out_hw=(46, 80), smart_offload=False)
+        e2._run_3d_upscaler(FakeShape(1, 128, 5, 23, 40), 1280, 736)
+        self.assertEqual(log2["free"], 0)
+
+    def test_missing_node_pack_is_a_clear_error(self):
+        e, _, _ = self.setup(have_nodes=False)
+        with self.assertRaises(RuntimeError) as cm:
+            e._run_3d_upscaler(FakeShape(1, 128, 5, 23, 40), 1280, 736)
+        self.assertIn("ComfyUI-Steppe", str(cm.exception))
+
+    def test_other_upscalers_do_not_touch_steppe(self):
+        self.assertIn("if _is_steppe_upscaler(self.upscaler_model):", ENGINE_SRC)
+        self.assertIn("video_upscaled = self._run_3d_upscaler(video_p1, w2, h2, seed=seed)", ENGINE_SRC)
+        e, log, _ = self.setup(model="minimax_h3_bf16_CONSERVATIVE_v5.safetensors")
+        with self.assertRaises(RuntimeError) as cm:                           # falls through to the MinimaxH3LatentUpscaler3D path
+            e._run_3d_upscaler(FakeShape(1, 128, 5, 23, 40), 1280, 736)
+        self.assertIn("MinimaxH3LatentUpscaler3D", str(cm.exception))
+        self.assertEqual(log["load"], [])
+
+    def test_640x368_is_a_pass1_option_and_parses_exactly(self):
+        node_tree = ast.parse(NODE_SRC)
+        self.assertIn('"640x368 (16:9)", "368x640 (9:16)"', NODE_SRC)
+        engine_tree = ast.parse(ENGINE_SRC)
+        fn = next(n for n in engine_tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_resolution")
+        ns = {}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
+        self.assertEqual(ns["parse_resolution"]("640x368 (16:9)", 608, 352), (640, 368))
+        self.assertEqual(ns["parse_resolution"]("368x640 (9:16)", 608, 352), (368, 640))
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))
+        self.assertIn("640x368 (16:9)", fixture["pass1_resolution"]["options"])
+        self.assertIn("368x640 (9:16)", fixture["pass1_resolution"]["options"])
+        # master_node snaps pass 1 to H3's 32-px grid AFTER parsing: 368 is not a multiple of 32 and becomes 384
+        self.assertIn("w1, h1 = ((w1 + 31) // 32) * 32, ((h1 + 31) // 32) * 32", NODE_SRC)
+        self.assertEqual(((368 + 31) // 32) * 32, 384)
+
+
 class UltraFrameRefineIsolation(unittest.TestCase):
     """AnyFlow 2.0 pass 1 + UltraFrame refine: the refine model loads from pih3_base_file at audio shift 6.0 and never sees the AnyFlow head."""
 

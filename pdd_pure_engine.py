@@ -2906,6 +2906,11 @@ def capture_x0_callback(base, store):
     return callback
 
 
+def _is_steppe_upscaler(model_name):
+    """True for a ComfyUI-Steppe generative latent upscaler file (steppe_h3_video_259M_4step / _base), in any sub-folder."""
+    return os.path.basename(str(model_name or "").replace("\\", "/")).lower().startswith("steppe_")
+
+
 class VideoOnlyRandomNoise:
     """Noise_RandomNoise(seed) for the VIDEO stream of a joint AV latent and exact zeros for the AUDIO stream.
 
@@ -4994,17 +4999,54 @@ class MasterEngine:
             out["_audio_noisy"] = audio_noisy
         return out
 
-    def _run_3d_upscaler(self, video_latent_4d_or_5d, target_w, target_h):
-        """Upscale video latent using MinimaxH3LatentUpscaler3D."""
-        upscaler_cls = nodes.NODE_CLASS_MAPPINGS.get("MinimaxH3LatentUpscaler3D")
-        if not upscaler_cls:
-            raise RuntimeError("MinimaxH3LatentUpscaler3D node is not installed in ComfyUI.")
+    def _run_steppe_upscaler(self, v_tensor, target_w, target_h, seed=0):
+        """ComfyUI-Steppe generative latent upscaler (steppe_h3_video_259M_*): strictly 2x spatial on the 5D video latent
+        [B, C, T, H, W]. The loaded model is cached on the engine (multi-clip chains load it once). A target that is not exactly 2x the
+        pass-1 size (e.g. 608x352 -> 1280x736) is bicubic-resized per frame to (target_h // 16, target_w // 16)."""
+        mappings = nodes.NODE_CLASS_MAPPINGS
+        loader_cls, upscale_cls = mappings.get("SteppeLoadUpscaler"), mappings.get("SteppeUpscaleLatent")
+        if loader_cls is None or upscale_cls is None:
+            raise RuntimeError(f"upscaler_model {self.upscaler_model} needs the ComfyUI-Steppe node pack (v1.4.1+: SteppeLoadUpscaler, "
+                               "SteppeUpscaleLatent) in custom_nodes; install it and restart ComfyUI, or pick another upscaler_model.")
+        cache = getattr(self, "_steppe_upscaler_cache", None)
+        if cache is None:
+            cache = self._steppe_upscaler_cache = {}
+        key = (self.upscaler_model, "bfloat16")
+        if key not in cache:
+            res = loader_cls().load(model_name=self.upscaler_model, dtype="bfloat16", compile=False, h3_tiling="auto")
+            cache[key] = _safe_get_output(res, 0, "upscaler")
+        started = time.time()
+        res = upscale_cls().upscale(upscaler=cache[key], latent={"samples": v_tensor}, spatial=True, temporal=False, hff=-1.0,
+                                    guidance=1.0, steps=0, seed=int(seed))
+        raw_out = _safe_get_output(res, 0, "latent")
+        upscaled = raw_out["samples"] if isinstance(raw_out, dict) and "samples" in raw_out else raw_out
+        _LOG.info("Steppe 2x upscale %s -> %s in %.2f s (%s)", tuple(int(x) for x in v_tensor.shape[-2:]),
+                  tuple(int(x) for x in upscaled.shape[-2:]), time.time() - started, os.path.basename(str(self.upscaler_model)))
+        want = (int(target_h) // 16, int(target_w) // 16)
+        if tuple(int(x) for x in upscaled.shape[-2:]) != want:
+            b, c, t, h, w = (int(x) for x in upscaled.shape)
+            frames = upscaled.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+            frames = torch.nn.functional.interpolate(frames, size=want, mode="bicubic", align_corners=False)
+            _LOG.info("Steppe is 2x only: resized the upscaled latent from %dx%d to %dx%d latent cells (%dx%d px)", w, h, want[1], want[0],
+                      int(target_w), int(target_h))
+            upscaled = frames.reshape(b, t, c, want[0], want[1]).permute(0, 2, 1, 3, 4).contiguous().to(upscaled.dtype)
+        if self.smart_offload:
+            self._free_gpu()
+        return upscaled
 
+    def _run_3d_upscaler(self, video_latent_4d_or_5d, target_w, target_h, seed=0):
+        """Upscale video latent using MinimaxH3LatentUpscaler3D (or ComfyUI-Steppe for a steppe_* upscaler_model)."""
         # Ensure 5D tensor [B, C, T, H, W]
         if video_latent_4d_or_5d.ndim == 4:
             v_tensor = video_latent_4d_or_5d.unsqueeze(0)
         else:
             v_tensor = video_latent_4d_or_5d
+        if _is_steppe_upscaler(self.upscaler_model):
+            return self._run_steppe_upscaler(v_tensor, target_w, target_h, seed=seed)
+
+        upscaler_cls = nodes.NODE_CLASS_MAPPINGS.get("MinimaxH3LatentUpscaler3D")
+        if not upscaler_cls:
+            raise RuntimeError("MinimaxH3LatentUpscaler3D node is not installed in ComfyUI.")
 
         # Current Comfyui_Minimax_h3_latent_Upscaler builds expose execute() as
         # (latent, model_name, mode, align, enable_temporal_chunking, force_unload,
@@ -5642,7 +5684,7 @@ class MasterEngine:
             _LOG.info(f"Clip {clip_index + 1}: pass 1 is already {w2}x{h2}; skipping the 3D latent upscaler (same-size refine)")
             video_upscaled = video_p1
         else:
-            video_upscaled = self._run_3d_upscaler(video_p1, w2, h2)
+            video_upscaled = self._run_3d_upscaler(video_p1, w2, h2, seed=seed)
 
         actual_hw = tuple(int(x) for x in video_upscaled.shape[-2:])
         if actual_hw != (h2 // 16, w2 // 16):
