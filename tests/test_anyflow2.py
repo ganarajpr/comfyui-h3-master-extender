@@ -966,7 +966,7 @@ def ns_steppe():
 
 class SteppeUpscalerRouting(unittest.TestCase):
     LOAD_KW = dict(model_name="steppe_h3_video_259M_4step.safetensors", dtype="bfloat16", compile=False, h3_tiling="full")
-    ADV_KW = dict(negative_hff=-1.0, shift=0.0, noise_scale=-1.0, temporal_context=2)
+    ADV_KW = dict(negative_hff=-1.0, shift=0.0, noise_scale=0.0, temporal_context=2)
 
     def setup(self, model="steppe_h3_video_259M_4step.safetensors", out_hw=(46, 80), smart_offload=False, have_nodes=True, advanced=True):
         log = {"load": [], "upscale": [], "interp": [], "free": 0}
@@ -1021,6 +1021,8 @@ class SteppeUpscalerRouting(unittest.TestCase):
         self.assertEqual({k: kw[k] for k in ("spatial", "temporal", "hff", "guidance", "steps", "seed")},
                          {"spatial": True, "temporal": False, "hff": -1.0, "guidance": 1.0, "steps": 0, "seed": 123})
         self.assertEqual({k: kw[k] for k in self.ADV_KW}, self.ADV_KW)
+        self.assertEqual(kw["noise_scale"], 0.0, "deterministic conditional flow, not Steppe's stochastic default (-1.0 -> 1.0)")
+        self.assertIsNot(kw["noise_scale"], -1.0)
         self.assertEqual(kw["temporal_window"], 0, "T = 5 latent steps: no temporal window")
         self.assertEqual(kw["upscaler"], "steppe_model")
         self.assertIs(kw["latent"]["samples"], v)
@@ -1052,6 +1054,11 @@ class SteppeUpscalerRouting(unittest.TestCase):
         self.assertEqual(set(kw), {"upscaler", "latent", "spatial", "temporal", "hff", "guidance", "steps", "seed"})
         self.assertEqual(kw["seed"], 7)
         self.assertEqual(log["load"], [self.LOAD_KW])
+
+    def test_basic_fallback_node_has_no_noise_scale_argument(self):
+        e, log, _ = self.setup(out_hw=(46, 80), advanced=False)
+        e._run_3d_upscaler(FakeShape(1, 128, 5, 23, 40), 1280, 736)
+        self.assertNotIn("noise_scale", log["upscale"][0])
 
     def test_log_line_carries_tw(self):
         self.assertIn('"Steppe 2x upscale %s -> %s tw=%d in %.2f s (%s)"', ENGINE_SRC)

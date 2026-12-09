@@ -5036,7 +5036,10 @@ class MasterEngine:
         kwargs = dict(upscaler=cache[key], latent={"samples": v_tensor}, spatial=True, temporal=False, hff=-1.0, guidance=1.0, steps=0,
                       seed=int(seed))
         if advanced_cls is not None:
-            kwargs.update(negative_hff=-1.0, shift=0.0, noise_scale=-1.0, temporal_window=tw, temporal_context=2)
+            # noise_scale 0.0 = deterministic conditional flow. Steppe's default (-1.0 sentinel -> 1.0) adds stochastic residual noise that
+            # hallucinates double eyes / under-eye streaks on H3's first causal frames and shears hard shot cuts; 0.0 removes both and is
+            # sharper (acutance 172.5 -> 183.4, flat_luma 0.165 -> 0.157) at no extra runtime.
+            kwargs.update(negative_hff=-1.0, shift=0.0, noise_scale=0.0, temporal_window=tw, temporal_context=2)
         else:
             tw = 0
         res = upscale_cls().upscale(**kwargs)
