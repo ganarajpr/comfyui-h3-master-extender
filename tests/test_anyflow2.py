@@ -1042,15 +1042,34 @@ class SteppeUpscalerRouting(unittest.TestCase):
     def test_log_line_carries_tw(self):
         self.assertIn('"Steppe 2x upscale %s -> %s tw=%d in %.2f s (%s)"', ENGINE_SRC)
 
+    def test_exact_2x_h3_grid_pairs_need_no_resize_and_no_warning(self):
+        for pass1, pass2, lat1, lat2 in (((672, 384), (1344, 768), (24, 42), (48, 84)), ((640, 384), (1280, 768), (24, 40), (48, 80))):
+            e, log, _ = self.setup(out_hw=lat2)
+            records = []
+            handler = logging.Handler()
+            handler.emit = records.append
+            LOG.addHandler(handler)
+            try:
+                out = e._run_3d_upscaler(FakeShape(1, 128, 5, *lat1), *pass2)
+            finally:
+                LOG.removeHandler(handler)
+            self.assertEqual([r for r in records if r.levelno >= logging.WARNING], [], "no resampling warning on an exact 2x pair")
+            self.assertEqual(log["interp"], [], pass1)
+            self.assertEqual(out.shape[-2:], (pass2[1] // 16, pass2[0] // 16))
+            self.assertEqual(tuple(2 * v for v in pass1), pass2)
+
     def test_a_4d_latent_is_made_5d_before_the_call(self):
         e, log, _ = self.setup(out_hw=(46, 80))
         e._run_3d_upscaler(FakeShape(128, 5, 23, 40), 1280, 736)
         self.assertEqual(log["upscale"][0]["latent"]["samples"].shape, (1, 128, 5, 23, 40))
 
-    def test_non_2x_target_is_bicubic_resized_per_frame_keeping_shape_and_dtype(self):
+    def test_non_2x_target_is_bilinear_resized_per_frame_with_a_warning(self):
         e, log, _ = self.setup(out_hw=(44, 76))                              # 608x352 -> Steppe 2x = 1216x704, target 1280x736
-        out = e._run_3d_upscaler(FakeShape(1, 128, 5, 22, 38), 1280, 736)
-        self.assertEqual(log["interp"], [((5, 128, 44, 76), (46, 80), "bicubic", False)])
+        with self.assertLogs("test_anyflow2", level="WARNING") as logs:
+            out = e._run_3d_upscaler(FakeShape(1, 128, 5, 22, 38), 1280, 736)
+        self.assertEqual(log["interp"], [((5, 128, 44, 76), (46, 80), "bilinear", False)])
+        self.assertIn("672x384 -> 1344x768", logs.output[0])
+        self.assertIn("640x384 -> 1280x768", logs.output[0])
         self.assertEqual(out.shape, (1, 128, 5, 46, 80))
         self.assertEqual(out.dtype, "bf16")
 
@@ -1088,21 +1107,30 @@ class SteppeUpscalerRouting(unittest.TestCase):
         self.assertIn("MinimaxH3LatentUpscaler3D", str(cm.exception))
         self.assertEqual(log["load"], [])
 
-    def test_640x368_is_a_pass1_option_and_parses_exactly(self):
-        node_tree = ast.parse(NODE_SRC)
-        self.assertIn('"640x368 (16:9)", "368x640 (9:16)"', NODE_SRC)
-        engine_tree = ast.parse(ENGINE_SRC)
-        fn = next(n for n in engine_tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_resolution")
+    def test_exact_2x_resolution_pairs_are_options_and_parse_on_the_32px_grid(self):
+        tree = ast.parse(ENGINE_SRC)
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_resolution")
         ns = {}
         exec(compile(ast.Module(body=[fn], type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
-        self.assertEqual(ns["parse_resolution"]("640x368 (16:9)", 608, 352), (640, 368))
-        self.assertEqual(ns["parse_resolution"]("368x640 (9:16)", 608, 352), (368, 640))
+        parse = ns["parse_resolution"]
         fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))
-        self.assertIn("640x368 (16:9)", fixture["pass1_resolution"]["options"])
-        self.assertIn("368x640 (9:16)", fixture["pass1_resolution"]["options"])
-        # master_node snaps pass 1 to H3's 32-px grid AFTER parsing: 368 is not a multiple of 32 and becomes 384
-        self.assertIn("w1, h1 = ((w1 + 31) // 32) * 32, ((h1 + 31) // 32) * 32", NODE_SRC)
-        self.assertEqual(((368 + 31) // 32) * 32, 384)
+        snap = lambda v: ((v + 31) // 32) * 32            # master_node's 32-px grid snap
+        for p1, p2, w1h1, w2h2 in (("672x384 (16:9)", "1344x768 (16:9)", (672, 384), (1344, 768)),
+                                   ("384x672 (9:16)", "768x1344 (9:16)", (384, 672), (768, 1344)),
+                                   ("640x384 (16:9)", "1280x768 (16:9)", (640, 384), (1280, 768)),
+                                   ("384x640 (9:16)", "768x1280 (9:16)", (384, 640), (768, 1280))):
+            self.assertEqual(parse(p1, 608, 352), w1h1)
+            self.assertEqual(parse(p2, 1344, 768), w2h2)
+            self.assertEqual(tuple(snap(v) for v in w1h1), w1h1, "pass 1 is already on the 32-px grid: nothing snaps")
+            self.assertEqual(tuple(snap(v) for v in w2h2), w2h2)
+            self.assertEqual(tuple(2 * v for v in w1h1), w2h2, "exact 2x, which is what Steppe outputs")
+            self.assertIn(p1, fixture["pass1_resolution"]["options"])
+            self.assertIn(p2, fixture["pass2_resolution"]["options"])
+            self.assertIn(f'"{p1}"', NODE_SRC)
+            self.assertIn(f'"{p2}"', NODE_SRC)
+        self.assertNotIn("640x368", NODE_SRC)
+        self.assertNotIn("368x640", NODE_SRC)
+        self.assertEqual(parse("1344x768 (16:9)", 1, 1), (1344, 768))
 
 
 class UltraFrameRefineIsolation(unittest.TestCase):

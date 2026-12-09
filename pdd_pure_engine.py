@@ -5002,7 +5002,7 @@ class MasterEngine:
     def _run_steppe_upscaler(self, v_tensor, target_w, target_h, seed=0):
         """ComfyUI-Steppe generative latent upscaler (steppe_h3_video_259M_*): strictly 2x spatial on the 5D video latent
         [B, C, T, H, W]. The loaded model is cached on the engine (multi-clip chains load it once). A target that is not exactly 2x the
-        pass-1 size (e.g. 608x352 -> 1280x736) is bicubic-resized per frame to (target_h // 16, target_w // 16)."""
+        pass-1 size (e.g. 608x352 -> 1280x736) is bilinear-resized per frame to (target_h // 16, target_w // 16)."""
         mappings = nodes.NODE_CLASS_MAPPINGS
         # The Advanced node windows the temporal axis: on a 15 s clip (T > 22 latent steps) that is ~7 s / 1.9 GB peak on an RTX 5090 versus
         # ~44 s / 8.4 GB for the unwindowed O(T^2) pass; the basic node is the fallback for an older pack.
@@ -5036,7 +5036,10 @@ class MasterEngine:
         if tuple(int(x) for x in upscaled.shape[-2:]) != want:
             b, c, t, h, w = (int(x) for x in upscaled.shape)
             frames = upscaled.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
-            frames = torch.nn.functional.interpolate(frames, size=want, mode="bicubic", align_corners=False)
+            _LOG.warning("Steppe is exactly 2x: its %dx%d px output does not match the %dx%d pass-2 target. Resampling the H3 video latent "
+                         "(nonlinear 24-channel VAE space) ghosts faces (double eyes / eyebrows); use an exact-2x pair such as "
+                         "672x384 -> 1344x768 or 640x384 -> 1280x768 (pass 1 on H3's 32-px grid).", w * 16, h * 16, int(target_w), int(target_h))
+            frames = torch.nn.functional.interpolate(frames, size=want, mode="bilinear", align_corners=False)   # no bicubic ringing lobes
             _LOG.info("Steppe is 2x only: resized the upscaled latent from %dx%d to %dx%d latent cells (%dx%d px)", w, h, want[1], want[0],
                       int(target_w), int(target_h))
             upscaled = frames.reshape(b, t, c, want[0], want[1]).permute(0, 2, 1, 3, 4).contiguous().to(upscaled.dtype)
