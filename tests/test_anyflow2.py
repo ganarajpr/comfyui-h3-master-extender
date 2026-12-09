@@ -1304,7 +1304,7 @@ class UpscaleOnlyPass2Engine(unittest.TestCase):
 
 class SparkAttention(unittest.TestCase):
     """sparse_method spark-attn: ComfyUI-Spark-H3, one node per GPU SM, Lakonik's speed settings, dense when unavailable."""
-    EXPECTED = dict(steps=20, warmup_mode="warmup_ratio", warmup_ratio=0.0, warmup_steps=0, topk_mode="topk_ratio", topk_ratio=0.2, topk_blocks=228,
+    EXPECTED = dict(steps=20, warmup_mode="warmup_ratio", warmup_ratio=0.0, warmup_steps=0, topk_mode="topk_ratio", topk_ratio=0.1, topk_blocks=228,
                     dense_layers=0, min_tokens=12288, strict=False, dense_backend="inherit", tail_granularity="query", reblock_layout="q_reuse_k",
                     sparse_scope="target-video", producer_chunk=16384, chunk_path="none", mode="speed")
 
@@ -1332,6 +1332,7 @@ class SparkAttention(unittest.TestCase):
         e = Engine()
         e.sla_enabled, e.sparse_method, e.sparse_start_percent, e.sparse_dense_blocks = True, "spark-attn", -1.0, "auto"
         e.pass2_sla_sparsity = 0.0
+        e.sla_sparsity = 0.9                                                    # the node default: 90% sparse
         for k, v in attrs.items():
             setattr(e, k, v)
         return e
@@ -1359,8 +1360,54 @@ class SparkAttention(unittest.TestCase):
         name, model, kw = calls[0]
         self.assertEqual((name, model), ("MiniMaxH3SparkAttentionSM120", "MODEL"))
         self.assertEqual(kw, self.EXPECTED)
-        self.assertIn("Sparse attention (Spark-H3 MiniMaxH3SparkAttentionSM120): mode=speed, topk_ratio=0.20, warmup_ratio=0.00, dense_layers=0, "
+        self.assertIn("Sparse attention (Spark-H3 MiniMaxH3SparkAttentionSM120): mode=speed, topk_ratio=0.10 (sparsity 0.90), warmup_ratio=0.00, dense_layers=0, "
                       "min_tokens=12288, dense_backend=inherit", logs.output[-1])
+
+    def test_topk_ratio_follows_sla_sparsity(self):
+        for sparsity, topk in ((0.9, 0.1), (0.85, 0.15), (0.8, 0.2), (0.7, 0.3), (0.95, 0.05), (0.0, 1.0), (0.995, 0.01), (1.5, 0.01)):
+            ns, calls = self.ns()
+            self.engine(ns, sla_sparsity=sparsity)._apply_sla("M")
+            self.assertEqual(calls[0][2]["topk_ratio"], topk, sparsity)
+            self.assertEqual(calls[0][2]["mode"], "speed")
+        ns, calls = self.ns()
+        with self.assertLogs("test_anyflow2", level="INFO") as logs:
+            self.engine(ns, sla_sparsity=0.8)._apply_sla("M")
+        self.assertIn("topk_ratio=0.20 (sparsity 0.80)", logs.output[-1])
+
+    def test_default_is_90_percent_sparse_and_an_explicit_override_wins(self):
+        ns, calls = self.ns()
+        self.engine(ns)._apply_sla("M")
+        self.assertEqual(calls[0][2]["topk_ratio"], 0.1)                          # sla_sparsity 0.9 -> 90% sparse
+        ns, calls = self.ns()
+        self.engine(ns, sla_sparsity=0.9)._apply_sla("M", sparsity=0.8)           # pass-2 override
+        self.assertEqual(calls[0][2]["topk_ratio"], 0.2)
+        ns, calls = self.ns()
+        self.engine(ns, sla_sparsity=0.9)._apply_sla("M", sparsity=0.85)
+        self.assertEqual(calls[0][2]["topk_ratio"], 0.15)
+
+    def test_pass2_sla_sparsity_is_honored_for_spark_and_ignored_for_sol_attn(self):
+        ns, _ = self.ns()
+        e = self.engine(ns, pass2_sla_sparsity=0.8)
+        self.assertEqual(e._pass2_sla_override(), 0.8)
+        self.assertEqual(self.engine(ns, pass2_sla_sparsity=0.0)._pass2_sla_override(), None)
+        self.assertEqual(self.engine(ns, pass2_sla_sparsity=0.8, sla_enabled=False)._pass2_sla_override(), None)
+        with self.assertLogs("test_anyflow2", level="INFO"):
+            self.assertIsNone(self.engine(ns, pass2_sla_sparsity=0.8, sparse_method="sol-attn")._pass2_sla_override())
+        self.assertEqual(self.engine(ns, pass2_sla_sparsity=0.8, sparse_method="sla")._pass2_sla_override(), 0.8)
+        # the pass-2 model builder hands that override to _finish_model -> _apply_sla -> Spark
+        ns2, calls = self.ns()
+        e2 = self.engine(ns2, pass2_sla_sparsity=0.8)
+        e2._apply_sla("P2", sparsity=e2._pass2_sla_override())
+        self.assertEqual(calls[0][2]["topk_ratio"], 0.2)
+
+    def test_tooltips_document_spark_topk(self):
+        self.assertIn("spark-attn: topk_ratio = 1 - sla_sparsity", NODE_SRC)
+        self.assertIn("sla / vsa / spark-attn methods when sla_enabled is on (spark-attn: topk_ratio = 1 - this)", NODE_SRC)
+        self.assertIn("topk_ratio = 1 - sla_sparsity: 0.90 -> 0.10 fastest, 0.80 -> 0.20 balanced", NODE_SRC)
+        self.assertIn('settings["topk_ratio"] = round(max(0.01, min(1.0, 1.0 - sp)), 4)', ENGINE_SRC)
+        self.assertIn("return self._apply_spark_attention(model, sparsity)", ENGINE_SRC)
+        # the presets stay untouched (no hardcoded sla_sparsity yet)
+        self.assertNotIn("sla_sparsity", (ROOT / "web" / "presets.js").read_text(encoding="utf-8"))
 
     def test_dense_layers_parsing(self):
         ns, _ = self.ns()
@@ -1408,7 +1455,7 @@ class SparkAttention(unittest.TestCase):
         self.engine(ns)._apply_sla("M")
         self.assertEqual(len(calls), 1)
         ns, _ = self.ns()
-        self.assertIsNone(self.engine(ns, pass2_sla_sparsity=0.5)._pass2_sla_override())          # keep-percent override does not apply
+        self.assertEqual(self.engine(ns, pass2_sla_sparsity=0.5)._pass2_sla_override(), 0.5)         # spark honors the pass-2 override (topk 1 - 0.5)
 
     def test_presets_default_to_spark_attn_or_dense(self):
         preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
@@ -1433,9 +1480,9 @@ class SparkAttention(unittest.TestCase):
         self.assertIn('"sparse_method": (["sla", "sol-attn", "vsa", "spark-attn"]', NODE_SRC)
         fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))
         self.assertEqual(fixture["sparse_method"]["options"], ["sla", "sol-attn", "vsa", "spark-attn"])
-        self.assertIn('if str(getattr(self, "sparse_method", "sla") or "sla") == "spark-attn":\n            return self._apply_spark_attention(model)', ENGINE_SRC)
+        self.assertIn('if str(getattr(self, "sparse_method", "sla") or "sla") == "spark-attn":\n            return self._apply_spark_attention(model, sparsity)', ENGINE_SRC)
         # spark is dispatched before core's BlockSparseAttention is even looked up
-        self.assertLess(ENGINE_SRC.index("return self._apply_spark_attention(model)"), ENGINE_SRC.index('native = nodes.NODE_CLASS_MAPPINGS.get("BlockSparseAttention")'))
+        self.assertLess(ENGINE_SRC.index("return self._apply_spark_attention(model, sparsity)"), ENGINE_SRC.index('native = nodes.NODE_CLASS_MAPPINGS.get("BlockSparseAttention")'))
 
     def test_method_is_part_of_the_pass1_cache_key_and_applied_to_a_clone_after_the_pih3_model_cache(self):
         # the cached pi-H3 patcher carries no sparse patch: _finish_model clones, then applies the method, so spark and sol-attn never share one

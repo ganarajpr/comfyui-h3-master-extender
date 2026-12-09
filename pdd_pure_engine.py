@@ -4527,11 +4527,11 @@ class MasterEngine:
         """Pass-2-only sparsity, or None when pass 2 keeps sla_sparsity (the default, and for sol-attn)."""
         if not self.sla_enabled or self.pass2_sla_sparsity <= 0.0:
             return None
-        if self.sparse_method in ("sol-attn", "spark-attn"):
-            _LOG.info("pass2_sla_sparsity %.2f ignored: sparse_method %s selects by its own top-k / tau, not keep percent",
-                      self.pass2_sla_sparsity, self.sparse_method)
+        if self.sparse_method == "sol-attn":
+            _LOG.info("pass2_sla_sparsity %.2f ignored: sparse_method sol-attn selects by tau, not keep percent",
+                      self.pass2_sla_sparsity)
             return None
-        return self.pass2_sla_sparsity
+        return self.pass2_sla_sparsity          # sla / vsa keep percent, spark-attn topk_ratio = 1 - sparsity
 
     def _apply_sla(self, model, sparsity=None, pih3=False):
         """Block-sparse attention for both passes. On long sequences it roughly
@@ -4545,7 +4545,7 @@ class MasterEngine:
         if not self.sla_enabled:
             return model
         if str(getattr(self, "sparse_method", "sla") or "sla") == "spark-attn":
-            return self._apply_spark_attention(model)
+            return self._apply_spark_attention(model, sparsity)
         native = nodes.NODE_CLASS_MAPPINGS.get("BlockSparseAttention")
         if native is None:
             _LOG.warning("Sparse attention requested but core BlockSparseAttention is unavailable "
@@ -4586,9 +4586,10 @@ class MasterEngine:
             _LOG.warning("Core BlockSparseAttention could not be applied (%s); continuing dense", exc)
         return model
 
-    def _apply_spark_attention(self, model):
+    def _apply_spark_attention(self, model, sparsity=None):
         """sparse_method spark-attn: ComfyUI-Spark-H3 block-sparse attention (the closest to dense for MiniMax-H3) with Lakonik's "speed"
-        settings, on the node built for this GPU's SM. Not installed / wrong GPU / any error: dense."""
+        settings, on the node built for this GPU's SM. The kept fraction follows the panel: topk_ratio = 1 - sparsity (sla_sparsity, or the
+        pass-2 override), so 0.90 -> 0.10, 0.85 -> 0.15, 0.80 -> 0.20. Not installed / wrong GPU / any error: dense."""
         name, cls = _resolve_spark_node()
         if cls is None:
             _LOG.warning("sparse_method spark-attn needs ComfyUI-Spark-H3 (v0.2.0+) with a node for this GPU (%s); continuing dense",
@@ -4597,6 +4598,8 @@ class MasterEngine:
         try:
             start = float(getattr(self, "sparse_start_percent", -1.0) or 0.0)
             settings = dict(SPARK_SPEED_SETTINGS)
+            sp = float(self.sla_sparsity if sparsity is None else sparsity)
+            settings["topk_ratio"] = round(max(0.01, min(1.0, 1.0 - sp)), 4)
             if start > 0.0:
                 settings.update(mode="custom", warmup_ratio=min(1.0, start))
             else:
@@ -4608,8 +4611,8 @@ class MasterEngine:
             out = _safe_get_output(res, 0, "model")
             if out is None:
                 raise RuntimeError("the Spark-H3 node returned no model")
-            _LOG.info("Sparse attention (Spark-H3 %s): mode=%s, topk_ratio=%.2f, warmup_ratio=%.2f, dense_layers=%d, min_tokens=%d, "
-                      "dense_backend=inherit", name, settings["mode"], settings["topk_ratio"], settings["warmup_ratio"],
+            _LOG.info("Sparse attention (Spark-H3 %s): mode=%s, topk_ratio=%.2f (sparsity %.2f), warmup_ratio=%.2f, dense_layers=%d, min_tokens=%d, "
+                      "dense_backend=inherit", name, settings["mode"], settings["topk_ratio"], sp, settings["warmup_ratio"],
                       settings["dense_layers"], settings["min_tokens"])
             return out
         except Exception as exc:
