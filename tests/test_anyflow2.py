@@ -3,6 +3,9 @@
 The modules use package-relative imports, so (like the other tests) the pieces under test are pulled out of the source with `ast`."""
 import ast
 import contextvars
+import collections
+import inspect
+import os
 import json
 import logging
 import sys
@@ -1320,7 +1323,7 @@ class SparkAttention(unittest.TestCase):
                 return (ret,)
             mappings[name] = type(name, (), {"patch": patch})
         torch_stub = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: cuda, get_device_capability=lambda: cap))
-        ns = _engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS=mappings), "torch": torch_stub})
+        ns = _engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS=mappings), "torch": torch_stub, "os": os, "inspect": inspect})
         tree = ast.parse(ENGINE_SRC)
         wanted = [n for n in tree.body if (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("SPARK_NODES_BY_CAPABILITY", "SPARK_SPEED_SETTINGS"))
                   or (isinstance(n, ast.FunctionDef) and n.name in ("_resolve_spark_node", "_spark_dense_layers"))]
@@ -1437,6 +1440,75 @@ class SparkAttention(unittest.TestCase):
             self.engine(ns, sparse_start_percent=start)._apply_sla("M")
             self.assertEqual((calls[0][2]["mode"], calls[0][2]["warmup_ratio"]), ("speed", 0.0), start)
 
+    def run_env(self, env, patch_cls=None):
+        ns, calls = self.ns()
+        if patch_cls is not None:
+            ns["nodes"].NODE_CLASS_MAPPINGS["MiniMaxH3SparkAttentionSM120"] = patch_cls(calls)
+        old = {k: os.environ.pop(k, None) for k in ("H3_SPARK_TAIL_GRANULARITY", "H3_SPARK_SCOPE")}
+        os.environ.update(env)
+        try:
+            with self.assertLogs("test_anyflow2", level="INFO") as logs:
+                self.engine(ns)._apply_sla("M")
+        finally:
+            for k in ("H3_SPARK_TAIL_GRANULARITY", "H3_SPARK_SCOPE"):
+                os.environ.pop(k, None)
+                if old[k] is not None:
+                    os.environ[k] = old[k]
+        return calls[0][2], logs.output
+
+    def test_env_overrides_for_tail_granularity_and_scope(self):
+        kw, logs = self.run_env({})
+        self.assertEqual((kw["tail_granularity"], kw["sparse_scope"]), ("query", "target-video"))          # unset: Lakonik's defaults
+        self.assertNotIn("tail_granularity=", logs[-1])
+        kw, logs = self.run_env({"H3_SPARK_TAIL_GRANULARITY": "block", "H3_SPARK_SCOPE": "joint-video"})
+        self.assertEqual((kw["tail_granularity"], kw["sparse_scope"]), ("block", "joint-video"))
+        self.assertTrue(logs[-1].endswith("dense_backend=inherit, tail_granularity=block, sparse_scope=joint-video"), logs[-1])
+        kw, logs = self.run_env({"H3_SPARK_TAIL_GRANULARITY": " BLOCK "})
+        self.assertEqual((kw["tail_granularity"], kw["sparse_scope"]), ("block", "target-video"))
+        self.assertIn("tail_granularity=block", logs[-1])
+        self.assertNotIn("sparse_scope=", logs[-1])
+        kw, logs = self.run_env({"H3_SPARK_SCOPE": "target-video", "H3_SPARK_TAIL_GRANULARITY": "query"})   # explicitly the default: not logged
+        self.assertNotIn("tail_granularity=", logs[-1])
+        kw, logs = self.run_env({"H3_SPARK_SCOPE": "nonsense"})
+        self.assertEqual(kw["sparse_scope"], "target-video")
+        self.assertTrue(any("H3_SPARK_SCOPE='nonsense' ignored" in line for line in logs))
+        self.assertEqual(kw["topk_ratio"], 0.1)                                                           # everything else untouched
+
+    def test_env_override_is_only_passed_when_the_patch_signature_takes_it(self):
+        def strict_cls(calls):
+            def patch(self_inner, model, mode, steps, topk_ratio, dense_layers, min_tokens, strict, dense_backend, warmup_mode, warmup_ratio,
+                      warmup_steps, topk_mode, topk_blocks, tail_granularity, reblock_layout, sparse_scope, producer_chunk, chunk_path):
+                calls.append(("strict", model, dict(mode=mode, tail_granularity=tail_granularity, sparse_scope=sparse_scope)))
+                return ("patched",)
+            return type("Strict", (), {"patch": patch})
+        kw, _ = self.run_env({"H3_SPARK_TAIL_GRANULARITY": "block"}, strict_cls)
+        self.assertEqual(kw["tail_granularity"], "block")
+
+        def old_cls(calls):                                    # an older Spark build without sparse_scope
+            def patch(self_inner, model, mode, steps, topk_ratio, dense_layers, min_tokens, strict, dense_backend, warmup_mode, warmup_ratio,
+                      warmup_steps, topk_mode, topk_blocks, tail_granularity, reblock_layout, producer_chunk, chunk_path, sparse_scope="target-video"):
+                calls.append(("old", model, dict(sparse_scope=sparse_scope)))
+                return ("patched",)
+            return type("Old", (), {"patch": patch})
+        kw, _ = self.run_env({"H3_SPARK_SCOPE": "joint-video"}, old_cls)
+        self.assertEqual(kw["sparse_scope"], "joint-video")
+
+        def too_old(calls):
+            def patch(self_inner, model, mode, steps, topk_ratio, dense_layers, min_tokens, strict, dense_backend, warmup_mode, warmup_ratio,
+                      warmup_steps, topk_mode, topk_blocks, tail_granularity, reblock_layout, producer_chunk, chunk_path):
+                calls.append(("too_old", model, {}))
+                return ("patched",)
+            return type("TooOld", (), {"patch": patch})
+        ns, calls = self.ns()
+        ns["nodes"].NODE_CLASS_MAPPINGS["MiniMaxH3SparkAttentionSM120"] = too_old(calls)
+        os.environ["H3_SPARK_SCOPE"] = "joint-video"
+        try:
+            # sparse_scope is part of the default settings, so a build without it simply fails to patch and falls back to dense
+            with self.assertLogs("test_anyflow2", level="WARNING"):
+                self.assertEqual(self.engine(ns)._apply_sla("MODEL"), "MODEL")
+        finally:
+            os.environ.pop("H3_SPARK_SCOPE", None)
+
     def test_graceful_dense_fallbacks(self):
         ns, calls = self.ns(registered=())
         with self.assertLogs("test_anyflow2", level="WARNING") as logs:
@@ -1500,6 +1572,148 @@ class SparkAttention(unittest.TestCase):
                         ENGINE_SRC.index("self.pih3_model = self._finish_model(shifted, tst=True, pih3=True)"))
         key_line = 'key = (pih3_base_key(self.raw_model), adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))'
         self.assertIn(key_line, ENGINE_SRC)                                                # (no sparse state in it, by design: the patch is on the clone)
+
+
+class FakeLoadedModel:
+    def __init__(self, model):
+        self.model = model
+
+
+class FakePatcher:
+    def __init__(self, base, extras=()):
+        self.base, self._extras = base, list(extras)
+
+    def is_clone(self, other):
+        return hasattr(other, "base") and self.base is other.base
+
+    def get_additional_models(self):
+        return list(self._extras)
+
+
+class Phase2Overhead(unittest.TestCase):
+    """Zero-quality-loss pipeline overhead fixes: no wasted 8-bit copy, no needless 20 GB eviction."""
+
+    def keep(self, loaded, patcher):
+        ns = _engine_ns()
+        tree = ast.parse(ENGINE_SRC)
+        exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "vram_keep_models"], type_ignores=[]),
+                     "pdd_pure_engine.py", "exec"), ns)
+        return ns["vram_keep_models"](loaded, patcher)
+
+    def test_reclaim_keeps_clones_and_the_dwd_head_but_evicts_everything_else(self):
+        base, other_base = object(), object()
+        dwd = FakePatcher(object())
+        p1 = FakePatcher(base, extras=[dwd])
+        p2 = p1                                             # model_patcher handed to the sampler
+        clone = FakePatcher(base, extras=[dwd])             # pass 1's patcher: a different object over the same MiniMaxH3
+        te, vae, unet2 = FakeLoadedModel(types.SimpleNamespace(name="te")), FakeLoadedModel(types.SimpleNamespace(name="vae")), \
+            FakeLoadedModel(FakePatcher(other_base))
+        loaded = [FakeLoadedModel(clone), FakeLoadedModel(dwd), te, vae, unet2, FakeLoadedModel(None)]
+        kept = self.keep(loaded, p2)
+        self.assertEqual([lm.model for lm in kept], [clone, dwd], "the clone and the DWD head stay")
+        self.assertNotIn(te, kept)
+        self.assertNotIn(vae, kept)
+        self.assertNotIn(unet2, kept, "a DIFFERENT base model is evicted")
+        exact = FakeLoadedModel(p2)                         # the identity case still works
+        self.assertEqual(self.keep([exact, te], p2), [exact])
+
+    def test_reclaim_with_no_patcher_keeps_nothing(self):
+        self.assertEqual(self.keep([FakeLoadedModel(FakePatcher(object()))], None), [])
+        self.assertIn("keep = vram_keep_models(mm.current_loaded_models, model_patcher)", ENGINE_SRC)
+        self.assertNotIn('getattr(lm, "model", None) is model_patcher', ENGINE_SRC)
+
+    def test_reclaim_is_robust_to_patchers_without_the_optional_api(self):
+        plain = types.SimpleNamespace()
+        self.assertEqual([lm.model for lm in self.keep([FakeLoadedModel(plain)], plain)], [plain])
+        bad = types.SimpleNamespace(get_additional_models=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+        self.assertEqual([lm.model for lm in self.keep([FakeLoadedModel(bad)], bad)], [bad])
+
+    @staticmethod
+    def register_fn():
+        tree = ast.parse((ROOT / "motion_context_disk.py").read_text(encoding="utf-8"))
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "register_dwd_frames")
+        calls = {"u8": 0}
+
+        class Pixels:
+            ndim = 4
+            shape = (21, 4, 4, 3)
+
+            def __getitem__(self, item):
+                return self
+
+            def clone(self):
+                return self
+        frames = collections.OrderedDict()
+        ns = {"_video_t": lambda v: 6, "_frames_from_video_t": lambda t: 21, "_pair_previous_tail_frames": lambda t: 5, "log": LOG,
+              "_pixels_to_u8_chunked": lambda p: (calls.__setitem__("u8", calls["u8"] + 1), "U8")[1],
+              "_DWD_LOCK": __import__("threading").Lock(), "_DWD_FRAMES": frames, "_DWD_MAX_ENTRIES": 2, "dwd_latent_key": lambda v: id(v)}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "motion_context_disk.py", "exec"), ns)
+        return ns["register_dwd_frames"], Pixels, calls, frames
+
+    def test_register_dwd_frames_skips_the_8bit_copy_on_request_and_keeps_it_by_default(self):
+        register, Pixels, calls, frames = self.register_fn()
+        a, b, c = object(), object(), object()
+        self.assertTrue(register(a, Pixels()))                                           # default: the copy is made (old behaviour)
+        self.assertEqual((calls["u8"], frames[id(a)]["full_u8"]), (1, "U8"))
+        self.assertTrue(register(b, Pixels(), keep_full_u8=False))
+        self.assertEqual(calls["u8"], 1, "no conversion at all")
+        self.assertIsNone(frames[id(b)]["full_u8"])
+        self.assertIsNone(frames[id(a)]["full_u8"], "older entries still lose theirs")
+        self.assertIn("full", frames[id(b)])
+        self.assertTrue(register(c, Pixels(), keep_full_u8=True))
+        self.assertEqual(calls["u8"], 2)
+        self.assertEqual(inspect.signature(register).parameters["keep_full_u8"].default, True)       # backwards compatible
+
+    def test_chunked_conversion_is_bit_identical_to_the_old_formula_when_torch_is_available(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed on this host (runs on the render box)")
+        tree = ast.parse((ROOT / "motion_context_disk.py").read_text(encoding="utf-8"))
+        wanted = [n for n in tree.body if (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_FULL_U8_CHUNK_FRAMES")
+                  or (isinstance(n, ast.FunctionDef) and n.name == "_pixels_to_u8_chunked")]
+        ns = {"torch": torch}
+        exec(compile(ast.Module(body=wanted, type_ignores=[]), "motion_context_disk.py", "exec"), ns)
+        g = torch.Generator().manual_seed(1)
+        pixels = torch.rand(70, 6, 8, 3, generator=g) * 1.4 - 0.2                              # out-of-range values exercise the clamp
+        old = pixels.detach().float().clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8).cpu()
+        before = pixels.clone()
+        for chunk in (1, 7, 32, 70, 1000):
+            new = ns["_pixels_to_u8_chunked"](pixels, chunk)
+            self.assertTrue(torch.equal(new, old), chunk)
+            self.assertEqual(new.dtype, torch.uint8)
+        self.assertTrue(torch.equal(pixels, before), "the input is never modified")
+
+    def test_chunked_conversion_never_builds_a_full_clip_float_temporary(self):
+        src = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
+        self.assertIn("full_u8 = _pixels_to_u8_chunked(pixels) if keep_full_u8 else None", src)
+        i = src.index("def _pixels_to_u8_chunked(")
+        body = src[i:src.index("def register_dwd_frames(")]
+        self.assertIn("pixels[a:a + int(chunk_frames)]", body)
+        self.assertNotIn("pixels.detach().float()", body)             # the whole-clip form is gone; only per-chunk slices are converted
+
+    def test_engine_only_passes_keep_full_u8_to_sinks_that_take_it(self):
+        self.assertIn('if not getattr(self, "keep_dwd_full_u8", True):', ENGINE_SRC)
+        self.assertIn('if "keep_full_u8" in inspect.signature(sink).parameters:', ENGINE_SRC)
+        self.assertIn('extra["keep_full_u8"] = False', ENGINE_SRC)
+
+    def test_master_keeps_the_copy_only_when_a_later_clip_can_truncate_a_context(self):
+        line = "engine.keep_dwd_full_u8 = bool(cm_context and str(run_mode) != \"clip_by_clip\" and i < len(clips) - 1)"
+        self.assertIn(line, NODE_SRC)
+        # the only reader is the context-truncation branch, which runs for a later clip of the SAME execute()
+        self.assertIn("if cm_context and i > 0:", NODE_SRC)
+        self.assertEqual(NODE_SRC.count("register_dwd_truncated_tail("), 1)
+        self.assertGreaterEqual(NODE_SRC.count("motion_context_disk.clear_dwd_frames()"), 2)             # registry is wiped at the start and end of execute()
+        self.assertLess(NODE_SRC.index(line), NODE_SRC.index("engine.chain_memory_pick = chain_memory_on and i < len(clips) - 1"))
+        # truth table of that expression
+        for cm, mode, i, n, want in ((True, "full_batch", 0, 3, True), (True, "full_batch", 2, 3, False), (False, "full_batch", 0, 3, False),
+                                     (True, "clip_by_clip", 0, 3, False), (True, "full_batch", 0, 1, False)):
+            self.assertEqual(bool(cm and str(mode) != "clip_by_clip" and i < n - 1), want, (cm, mode, i, n))
+
+    def test_the_final_segment_encode_path_was_already_batched_and_is_untouched(self):
+        src = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
+        self.assertIn("def _write_image_frames(proc, images, batch_frames=8):", src)        # frames reach ffmpeg 8 at a time, as uint8
+        self.assertIn("video = pixels.float().clamp_(0.0, 1.0)", src)                       # no-copy for fp32 DWD pixels
 
 
 class UltraFrameRefineIsolation(unittest.TestCase):

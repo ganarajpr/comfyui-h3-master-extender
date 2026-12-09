@@ -1272,14 +1272,27 @@ def _pair_previous_tail_frames(latent_t):
     return _frames_from_video_t(int(latent_t) - prev_drop)
 
 
-def register_dwd_frames(video, pixels, xfade_frames=None, skip_seam_correct=False):
+_FULL_U8_CHUNK_FRAMES = 32
+
+
+def _pixels_to_u8_chunked(pixels, chunk_frames=_FULL_U8_CHUNK_FRAMES):
+    """(F, H, W, 3) float [0, 1] -> an 8-bit CPU tensor, converted `chunk_frames` at a time with the same formula as always
+    (clamp, x255, round, uint8): bit-identical output, but no full-clip float32 temporaries (a 362-frame 720p clip is 4.1 GB each)."""
+    out = torch.empty(tuple(pixels.shape), dtype=torch.uint8, device="cpu")
+    for a in range(0, int(pixels.shape[0]), int(chunk_frames)):
+        out[a:a + int(chunk_frames)] = pixels[a:a + int(chunk_frames)].detach().float().clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8).cpu()
+    return out
+
+
+def register_dwd_frames(video, pixels, xfade_frames=None, skip_seam_correct=False, keep_full_u8=True):
     """Keep one clip's DWD pixels ((F, H, W, 3) in [0, 1], F = the VAE frame count). Returns False (nothing kept) when the
     frame count is not the one the VAE would give. `xfade_frames` (optional, UltraFrame chain stabilizer): hold length of the
     boundary exposure crossfade applied to this clip's first output frames (see uf_overlap.boundary_offset_decay).
     `skip_seam_correct`: the join takes neither the legacy photometric seam correction nor the seam shift (stabilized UltraFrame
     clips, including joins that are a scene cut). The newest entry also keeps an 8-bit copy of its pixels ("full_u8", cleared from
     every older entry, so at most one extra clip of RAM) for register_dwd_truncated_tail: the full float pixels are released at
-    the clip's own final decode, but a chain-memory context truncation needs them one clip later."""
+    the clip's own final decode, but a chain-memory context truncation needs them one clip later. `keep_full_u8=False` (the caller knows no
+    later clip of this run can truncate a chain-memory context) skips that copy entirely."""
     t = _video_t(video)
     expected = _frames_from_video_t(t)
     if pixels.ndim != 4 or int(pixels.shape[0]) != expected:
@@ -1287,7 +1300,7 @@ def register_dwd_frames(video, pixels, xfade_frames=None, skip_seam_correct=Fals
                     tuple(pixels.shape), t, expected)
         return False
     tail = pixels[-_pair_previous_tail_frames(t):].clone()
-    full_u8 = pixels.detach().float().clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8).cpu()
+    full_u8 = _pixels_to_u8_chunked(pixels) if keep_full_u8 else None
     with _DWD_LOCK:
         for old in _DWD_FRAMES.values():
             old["full_u8"] = None

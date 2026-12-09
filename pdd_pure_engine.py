@@ -2970,6 +2970,32 @@ def _spark_dense_layers(dense_blocks):
     return len(parts) if parts == list(range(len(parts))) else 0
 
 
+def vram_keep_models(loaded_models, model_patcher):
+    """The loaded models a sampling pass must NOT evict: the sampling patcher, any CLONE of it (pass 1 and pass 2 usually share one
+    underlying MiniMaxH3: a clone's `lm.model is model_patcher` is False, yet evicting it re-stages ~20 GB), and the additional models
+    attached to it (the DWD head). Text encoder, VAEs and any other base model are not clones, so they are still evicted."""
+    if model_patcher is None:
+        return []
+    try:
+        extras = list(model_patcher.get_additional_models())
+    except Exception:
+        extras = []
+
+    def related(m):
+        if m is None:
+            return False
+        for target in [model_patcher] + extras:
+            if m is target:
+                return True
+            try:
+                if hasattr(m, "is_clone") and m.is_clone(target):
+                    return True
+            except Exception:
+                pass
+        return False
+    return [lm for lm in loaded_models if related(getattr(lm, "model", None))]
+
+
 class VideoOnlyRandomNoise:
     """Noise_RandomNoise(seed) for the VIDEO stream of a joint AV latent and exact zeros for the AUDIO stream.
 
@@ -3748,6 +3774,13 @@ class MasterEngine:
                 extra["xfade_frames"] = xfade
             if skip_seam and "skip_seam_correct" in params:
                 extra["skip_seam_correct"] = True
+        if not getattr(self, "keep_dwd_full_u8", True):
+            # no later clip of this run truncates a chain-memory context, so the 8-bit copy register_dwd_truncated_tail reads is never needed
+            try:
+                if "keep_full_u8" in inspect.signature(sink).parameters:
+                    extra["keep_full_u8"] = False
+            except (TypeError, ValueError):
+                pass
         ok = bool(sink(video, pixels, **extra))
         if ok and (getattr(self, "chain_overlap_stab", None) or {}).get("lut_hf", True) and getattr(self, "chain_overlap_stab", None) is not None:
             # the next clip's stabilizer reference: what was just registered (the stabilized pixels)
@@ -4607,13 +4640,32 @@ class MasterEngine:
             settings["dense_layers"] = _spark_dense_layers(getattr(self, "sparse_dense_blocks", "auto"))
             node = cls()
             patch = getattr(node, "patch", None) or getattr(node, "execute")
+            # A/B-only overrides (no UI): H3_SPARK_TAIL_GRANULARITY query|block, H3_SPARK_SCOPE target-video|joint-video
+            try:
+                accepted = inspect.signature(patch).parameters
+            except (TypeError, ValueError):
+                accepted = {}
+            takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted.values())
+            for env, key, allowed in (("H3_SPARK_TAIL_GRANULARITY", "tail_granularity", ("query", "block")),
+                                      ("H3_SPARK_SCOPE", "sparse_scope", ("target-video", "joint-video"))):
+                want = os.environ.get(env, "").strip().lower()
+                if not want:
+                    continue
+                if want not in allowed:
+                    _LOG.warning("%s=%r ignored (expected one of %s)", env, want, "/".join(allowed))
+                elif key in accepted or takes_any:
+                    settings[key] = want
+                else:
+                    _LOG.warning("%s ignored: this Spark-H3 build does not take %s", env, key)
             res = patch(model, **settings)
             out = _safe_get_output(res, 0, "model")
             if out is None:
                 raise RuntimeError("the Spark-H3 node returned no model")
+            non_default = "".join(f", {k}={settings[k]}" for k in ("tail_granularity", "sparse_scope")
+                                  if settings[k] != SPARK_SPEED_SETTINGS[k])
             _LOG.info("Sparse attention (Spark-H3 %s): mode=%s, topk_ratio=%.2f (sparsity %.2f), warmup_ratio=%.2f, dense_layers=%d, min_tokens=%d, "
-                      "dense_backend=inherit", name, settings["mode"], settings["topk_ratio"], sp, settings["warmup_ratio"],
-                      settings["dense_layers"], settings["min_tokens"])
+                      "dense_backend=inherit%s", name, settings["mode"], settings["topk_ratio"], sp, settings["warmup_ratio"],
+                      settings["dense_layers"], settings["min_tokens"], non_default)
             return out
         except Exception as exc:
             _LOG.warning("Spark-H3 attention could not be applied (%s); continuing dense", exc)
@@ -4815,9 +4867,7 @@ class MasterEngine:
                 _LOG.info("Master engine: waiting for the background decode before a %d-token pass", tokens)
                 self.wait_background()
             before = mm.get_free_memory(device)
-            keep = []
-            if model_patcher is not None:
-                keep = [lm for lm in mm.current_loaded_models if getattr(lm, "model", None) is model_patcher]
+            keep = vram_keep_models(mm.current_loaded_models, model_patcher)
             # Evict EVERYTHING but the sampling model, not just enough for the
             # activation estimate. free_memory() stops as soon as the request is
             # met, and when the text encoder / VAEs were left resident the UNet

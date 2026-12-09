@@ -15,9 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DISK = ROOT / "motion_context_disk.py"
 RAM = ROOT / "motion_context_ram.py"
 DISK_FUNCS = {"dwd_latent_key", "_video_t", "_pair_previous_tail_frames", "register_dwd_frames", "clear_dwd_frames", "dwd_guide_frame",
-              "_take_dwd_full", "_dwd_tail", "_dwd_pair_decoded", "_render_one_final_video_segment", "_decode_pair_video",
+              "_take_dwd_full", "_dwd_tail", "_pixels_to_u8_chunked", "_dwd_pair_decoded", "_render_one_final_video_segment", "_decode_pair_video",
               "_build_pair_video", "_correct_current_segment", "decode_guide_frame"}
-DISK_NAMES = {"_DWD_FRAMES", "_DWD_LOCK", "_DWD_MAX_ENTRIES", "PAIR_PREVIOUS_TAIL_T"}
+DISK_NAMES = {"_DWD_FRAMES", "_DWD_LOCK", "_DWD_MAX_ENTRIES", "PAIR_PREVIOUS_TAIL_T", "_FULL_U8_CHUNK_FRAMES"}
 RAM_FUNCS = {"_frames_from_video_t", "_pixel_frames", "_steps_for_frames", "_luma_map", "_luma_stats", "_auto_early_seam_shift",
              "_temporal_history_descriptor", "_temporal_candidate_score", "_temporal_gray", "_temporal_motion_delta",
              "_temporal_frame_delta"}

@@ -1037,9 +1037,9 @@ class DwdRegistry(unittest.TestCase):
         disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
         tree = ast.parse(disk)
         want = {"dwd_latent_key", "_video_t", "_pair_previous_tail_frames", "register_dwd_frames", "register_dwd_truncated_tail",
-                "clear_dwd_frames", "_take_dwd_full", "_dwd_tail", "_dwd_xfade_frames"}
+                "clear_dwd_frames", "_take_dwd_full", "_dwd_tail", "_dwd_xfade_frames", "_pixels_to_u8_chunked"}
         body = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in want)
-                or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in ("PAIR_PREVIOUS_TAIL_T", "_DWD_MAX_ENTRIES") for t in n.targets))]
+                or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in ("PAIR_PREVIOUS_TAIL_T", "_DWD_MAX_ENTRIES", "_FULL_U8_CHUNK_FRAMES") for t in n.targets))]
 
         def frames_from_video_t(t):          # the H3 VAE grid: latent steps follow the cycle 1, 4, 4, 4, 4
             return sum((1, 4, 4, 4, 4)[i % 5] for i in range(int(t)))
@@ -1577,7 +1577,7 @@ class Stabilizer(unittest.TestCase):
         self.assertIn('"skip_seam_correct" in params', block)
         self.assertIn("ok = bool(sink(video, pixels, **extra))", block)
         disk = (ROOT / "motion_context_disk.py").read_text(encoding="utf-8")
-        self.assertIn("def register_dwd_frames(video, pixels, xfade_frames=None, skip_seam_correct=False):", disk)
+        self.assertIn("def register_dwd_frames(video, pixels, xfade_frames=None, skip_seam_correct=False, keep_full_u8=True):", disk)
         self.assertIn('"xfade_frames": int(xfade_frames or 0)', disk)
 
 

@@ -1536,6 +1536,9 @@ class MiniMaxH3MasterExtender:
             elif chain_memory_on and i > 0:
                 _LOG.info("Clip %d: chain memory %s", i + 1, cm_mode)
 
+            # The 8-bit copy of this clip's DWD pixels is read only by register_dwd_truncated_tail on a LATER clip of THIS run (the registry is
+            # cleared when execute() starts and ends, and clip_by_clip stops after this clip): keep it only when such a clip can follow.
+            engine.keep_dwd_full_u8 = bool(cm_context and str(run_mode) != "clip_by_clip" and i < len(clips) - 1)
             engine.chain_memory_pick = chain_memory_on and i < len(clips) - 1
             motion_context_disk.EARLY_MEMORY_PICK = None
             # Render clip through Master Engine
