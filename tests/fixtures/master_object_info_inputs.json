@@ -177,7 +177,8 @@
   "options": [
    "sla",
    "sol-attn",
-   "vsa"
+   "vsa",
+   "spark-attn"
   ]
  },
  "sparse_tau": {

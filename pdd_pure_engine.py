@@ -2913,6 +2913,45 @@ def _is_steppe_upscaler(model_name):
     return os.path.basename(str(model_name or "").replace("\\", "/")).lower().startswith("steppe_")
 
 
+# ComfyUI-Spark-H3 compiles architecture-specific CUDA kernels: one node class per GPU generation, never a substitute.
+SPARK_NODES_BY_CAPABILITY = {(12, 0): "MiniMaxH3SparkAttentionSM120", (8, 9): "MiniMaxH3SparkAttentionSM89", (8, 6): "MiniMaxH3SparkAttentionSM86"}
+# Lakonik's pi-H3-1_5-DWD-Spark-SM120.json "speed" settings (every step sparse, which fits 2-4 step distilled H3 models)
+SPARK_SPEED_SETTINGS = dict(
+    steps=20, warmup_mode="warmup_ratio", warmup_ratio=0.0, warmup_steps=0, topk_mode="topk_ratio", topk_ratio=0.2, topk_blocks=228,
+    dense_layers=0, min_tokens=12288, strict=False, dense_backend="inherit", tail_granularity="query", reblock_layout="q_reuse_k",
+    sparse_scope="target-video", producer_chunk=16384, chunk_path="none")
+
+
+def _resolve_spark_node(capability=None):
+    """(node name, node class) of the Spark-H3 attention node for THIS GPU's compute capability, else (None, None).
+    Never falls back to another architecture's node (its kernels would not run). `capability` overrides the detected (major, minor)."""
+    if capability is None:
+        try:
+            if not torch.cuda.is_available():
+                return None, None
+            capability = tuple(torch.cuda.get_device_capability())
+        except Exception:
+            return None, None
+    name = SPARK_NODES_BY_CAPABILITY.get(tuple(capability))
+    cls = nodes.NODE_CLASS_MAPPINGS.get(name) if name else None
+    return (name, cls) if cls is not None else (None, None)
+
+
+def _spark_dense_layers(dense_blocks):
+    """Spark's dense_layers from the sparse_dense_blocks text: "auto" / "" = 0 (Lakonik's value); a single integer is a count ("2" -> 2);
+    a comma list that is a prefix from block 0 is its length ("0, 1" -> 2). Anything else is 0 (Spark only keeps a PREFIX dense)."""
+    text = "" if dense_blocks is None else str(dense_blocks).strip().lower()
+    if text in ("", "auto"):
+        return 0
+    try:
+        parts = [int(p) for p in text.replace(" ", "").split(",") if p != ""]
+    except ValueError:
+        return 0
+    if len(parts) == 1:
+        return max(0, parts[0])
+    return len(parts) if parts == list(range(len(parts))) else 0
+
+
 class VideoOnlyRandomNoise:
     """Noise_RandomNoise(seed) for the VIDEO stream of a joint AV latent and exact zeros for the AUDIO stream.
 
@@ -4479,9 +4518,9 @@ class MasterEngine:
         """Pass-2-only sparsity, or None when pass 2 keeps sla_sparsity (the default, and for sol-attn)."""
         if not self.sla_enabled or self.pass2_sla_sparsity <= 0.0:
             return None
-        if self.sparse_method == "sol-attn":
-            _LOG.info("pass2_sla_sparsity %.2f ignored: sparse_method sol-attn selects by tau, not keep percent",
-                      self.pass2_sla_sparsity)
+        if self.sparse_method in ("sol-attn", "spark-attn"):
+            _LOG.info("pass2_sla_sparsity %.2f ignored: sparse_method %s selects by its own top-k / tau, not keep percent",
+                      self.pass2_sla_sparsity, self.sparse_method)
             return None
         return self.pass2_sla_sparsity
 
@@ -4496,6 +4535,8 @@ class MasterEngine:
         three selection methods (sla / sol-attn / vsa)."""
         if not self.sla_enabled:
             return model
+        if str(getattr(self, "sparse_method", "sla") or "sla") == "spark-attn":
+            return self._apply_spark_attention(model)
         native = nodes.NODE_CLASS_MAPPINGS.get("BlockSparseAttention")
         if native is None:
             _LOG.warning("Sparse attention requested but core BlockSparseAttention is unavailable "
@@ -4535,6 +4576,36 @@ class MasterEngine:
         except Exception as exc:
             _LOG.warning("Core BlockSparseAttention could not be applied (%s); continuing dense", exc)
         return model
+
+    def _apply_spark_attention(self, model):
+        """sparse_method spark-attn: ComfyUI-Spark-H3 block-sparse attention (the closest to dense for MiniMax-H3) with Lakonik's "speed"
+        settings, on the node built for this GPU's SM. Not installed / wrong GPU / any error: dense."""
+        name, cls = _resolve_spark_node()
+        if cls is None:
+            _LOG.warning("sparse_method spark-attn needs ComfyUI-Spark-H3 (v0.2.0+) with a node for this GPU (%s); continuing dense",
+                         "/".join(SPARK_NODES_BY_CAPABILITY.values()))
+            return model
+        try:
+            start = float(getattr(self, "sparse_start_percent", -1.0) or 0.0)
+            settings = dict(SPARK_SPEED_SETTINGS)
+            if start > 0.0:
+                settings.update(mode="custom", warmup_ratio=min(1.0, start))
+            else:
+                settings.update(mode="speed", warmup_ratio=0.0)
+            settings["dense_layers"] = _spark_dense_layers(getattr(self, "sparse_dense_blocks", "auto"))
+            node = cls()
+            patch = getattr(node, "patch", None) or getattr(node, "execute")
+            res = patch(model, **settings)
+            out = _safe_get_output(res, 0, "model")
+            if out is None:
+                raise RuntimeError("the Spark-H3 node returned no model")
+            _LOG.info("Sparse attention (Spark-H3 %s): mode=%s, topk_ratio=%.2f, warmup_ratio=%.2f, dense_layers=%d, min_tokens=%d, "
+                      "dense_backend=inherit", name, settings["mode"], settings["topk_ratio"], settings["warmup_ratio"],
+                      settings["dense_layers"], settings["min_tokens"])
+            return out
+        except Exception as exc:
+            _LOG.warning("Spark-H3 attention could not be applied (%s); continuing dense", exc)
+            return model
 
     def _pass2_basic_sigmas(self, model, tail, denoise):
         scheduler = getattr(self, "pass2_scheduler", None)

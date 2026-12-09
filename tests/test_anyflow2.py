@@ -1302,6 +1302,135 @@ class UpscaleOnlyPass2Engine(unittest.TestCase):
         self.assertIn('const UPSCALE_ONLY = "upscale only (no Pass 2)";', preset)
 
 
+class SparkAttention(unittest.TestCase):
+    """sparse_method spark-attn: ComfyUI-Spark-H3, one node per GPU SM, Lakonik's speed settings, dense when unavailable."""
+    EXPECTED = dict(steps=20, warmup_mode="warmup_ratio", warmup_ratio=0.0, warmup_steps=0, topk_mode="topk_ratio", topk_ratio=0.2, topk_blocks=228,
+                    dense_layers=0, min_tokens=12288, strict=False, dense_backend="inherit", tail_granularity="query", reblock_layout="q_reuse_k",
+                    sparse_scope="target-video", producer_chunk=16384, chunk_path="none", mode="speed")
+
+    def ns(self, registered=("MiniMaxH3SparkAttentionSM120", "MiniMaxH3SparkAttentionSM89", "MiniMaxH3SparkAttentionSM86"), cap=(12, 0), cuda=True,
+           raises=False, ret="patched"):
+        calls = []
+        mappings = {}
+        for name in registered:
+            def patch(self_inner, model, _n=name, **kw):
+                calls.append((_n, model, kw))
+                if raises:
+                    raise RuntimeError("kernel build failed")
+                return (ret,)
+            mappings[name] = type(name, (), {"patch": patch})
+        torch_stub = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: cuda, get_device_capability=lambda: cap))
+        ns = _engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS=mappings), "torch": torch_stub})
+        tree = ast.parse(ENGINE_SRC)
+        wanted = [n for n in tree.body if (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("SPARK_NODES_BY_CAPABILITY", "SPARK_SPEED_SETTINGS"))
+                  or (isinstance(n, ast.FunctionDef) and n.name in ("_resolve_spark_node", "_spark_dense_layers"))]
+        exec(compile(ast.Module(body=wanted, type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
+        return ns, calls
+
+    def engine(self, ns, **attrs):
+        Engine = _methods(ns, "_apply_spark_attention", "_apply_sla", "_pass2_sla_override")
+        e = Engine()
+        e.sla_enabled, e.sparse_method, e.sparse_start_percent, e.sparse_dense_blocks = True, "spark-attn", -1.0, "auto"
+        e.pass2_sla_sparsity = 0.0
+        for k, v in attrs.items():
+            setattr(e, k, v)
+        return e
+
+    def test_node_selected_by_sm_and_never_a_mismatched_one(self):
+        for cap, name in (((12, 0), "MiniMaxH3SparkAttentionSM120"), ((8, 9), "MiniMaxH3SparkAttentionSM89"), ((8, 6), "MiniMaxH3SparkAttentionSM86")):
+            ns, _ = self.ns(cap=cap)
+            got, cls = ns["_resolve_spark_node"]()
+            self.assertEqual((got, cls.__name__), (name, name), cap)
+        ns, _ = self.ns(registered=("MiniMaxH3SparkAttentionSM89",), cap=(12, 0))          # only the wrong architecture is installed
+        self.assertEqual(ns["_resolve_spark_node"](), (None, None))
+        ns, _ = self.ns(cap=(9, 0))                                                         # an architecture Spark has no node for
+        self.assertEqual(ns["_resolve_spark_node"](), (None, None))
+        ns, _ = self.ns(cuda=False)
+        self.assertEqual(ns["_resolve_spark_node"](), (None, None))
+        self.assertEqual(ns["_resolve_spark_node"]((8, 6))[0], "MiniMaxH3SparkAttentionSM86")      # explicit capability override
+
+    def test_exact_kwargs_for_speed_mode(self):
+        ns, calls = self.ns()
+        e = self.engine(ns)
+        with self.assertLogs("test_anyflow2", level="INFO") as logs:
+            out = e._apply_sla("MODEL")
+        self.assertEqual(out, "patched")
+        self.assertEqual(len(calls), 1)
+        name, model, kw = calls[0]
+        self.assertEqual((name, model), ("MiniMaxH3SparkAttentionSM120", "MODEL"))
+        self.assertEqual(kw, self.EXPECTED)
+        self.assertIn("Sparse attention (Spark-H3 MiniMaxH3SparkAttentionSM120): mode=speed, topk_ratio=0.20, warmup_ratio=0.00, dense_layers=0, "
+                      "min_tokens=12288, dense_backend=inherit", logs.output[-1])
+
+    def test_dense_layers_parsing(self):
+        ns, _ = self.ns()
+        f = ns["_spark_dense_layers"]
+        for text, want in (("auto", 0), ("", 0), (None, 0), ("AUTO", 0), ("0, 1", 2), ("0,1,2,3", 4), ("2", 2), ("0", 0), ("1, 2", 0), ("a,b", 0)):
+            self.assertEqual(f(text), want, text)
+        ns, calls = self.ns()
+        self.engine(ns, sparse_dense_blocks="0, 1")._apply_sla("M")
+        self.assertEqual(calls[0][2]["dense_layers"], 2)
+
+    def test_explicit_sparse_start_percent_switches_to_custom_warmup(self):
+        ns, calls = self.ns()
+        self.engine(ns, sparse_start_percent=0.25)._apply_sla("M")
+        kw = calls[0][2]
+        self.assertEqual((kw["mode"], kw["warmup_ratio"]), ("custom", 0.25))
+        self.assertEqual({k: v for k, v in kw.items() if k not in ("mode", "warmup_ratio")},
+                         {k: v for k, v in self.EXPECTED.items() if k not in ("mode", "warmup_ratio")})
+        ns, calls = self.ns()
+        self.engine(ns, sparse_start_percent=1.7)._apply_sla("M")
+        self.assertEqual(calls[0][2]["warmup_ratio"], 1.0)                                    # clamped
+        for start in (-1.0, 0.0, None):
+            ns, calls = self.ns()
+            self.engine(ns, sparse_start_percent=start)._apply_sla("M")
+            self.assertEqual((calls[0][2]["mode"], calls[0][2]["warmup_ratio"]), ("speed", 0.0), start)
+
+    def test_graceful_dense_fallbacks(self):
+        ns, calls = self.ns(registered=())
+        with self.assertLogs("test_anyflow2", level="WARNING") as logs:
+            self.assertEqual(self.engine(ns)._apply_sla("MODEL"), "MODEL")
+        self.assertIn("ComfyUI-Spark-H3", logs.output[0])
+        ns, calls = self.ns(raises=True)
+        with self.assertLogs("test_anyflow2", level="WARNING") as logs:
+            self.assertEqual(self.engine(ns)._apply_sla("MODEL"), "MODEL")
+        self.assertIn("continuing dense", logs.output[0])
+        ns, calls = self.ns(ret=None)
+        with self.assertLogs("test_anyflow2", level="WARNING"):
+            self.assertEqual(self.engine(ns)._apply_sla("MODEL"), "MODEL")
+        ns, calls = self.ns()
+        self.assertEqual(self.engine(ns, sla_enabled=False)._apply_sla("MODEL"), "MODEL")         # sparse attention off: untouched
+        self.assertEqual(calls, [])
+
+    def test_spark_never_reaches_core_block_sparse_attention(self):
+        ns, calls = self.ns()
+        ns["nodes"].NODE_CLASS_MAPPINGS["BlockSparseAttention"] = type("B", (), {"execute": staticmethod(lambda *a, **k: self.fail("core node used"))})
+        self.engine(ns)._apply_sla("M")
+        self.assertEqual(len(calls), 1)
+        ns, _ = self.ns()
+        self.assertIsNone(self.engine(ns, pass2_sla_sparsity=0.5)._pass2_sla_override())          # keep-percent override does not apply
+
+    def test_other_methods_are_unchanged_and_the_option_is_appended_last(self):
+        self.assertIn('"sparse_method": (["sla", "sol-attn", "vsa", "spark-attn"]', NODE_SRC)
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))
+        self.assertEqual(fixture["sparse_method"]["options"], ["sla", "sol-attn", "vsa", "spark-attn"])
+        self.assertIn('if str(getattr(self, "sparse_method", "sla") or "sla") == "spark-attn":\n            return self._apply_spark_attention(model)', ENGINE_SRC)
+        # spark is dispatched before core's BlockSparseAttention is even looked up
+        self.assertLess(ENGINE_SRC.index("return self._apply_spark_attention(model)"), ENGINE_SRC.index('native = nodes.NODE_CLASS_MAPPINGS.get("BlockSparseAttention")'))
+
+    def test_method_is_part_of_the_pass1_cache_key_and_applied_to_a_clone_after_the_pih3_model_cache(self):
+        # the cached pi-H3 patcher carries no sparse patch: _finish_model clones, then applies the method, so spark and sol-attn never share one
+        self.assertIn('"sparse": [str(sparse_method), float(sparse_tau), float(sparse_start_percent), str(sparse_dense_blocks), str(sparse_sink)]', NODE_SRC)
+        i = ENGINE_SRC.index("    def _finish_model(")
+        body = ENGINE_SRC[i:i + 1800]
+        self.assertLess(body.index("model = model.clone()"), body.index("self._apply_sla(model, sparsity, pih3=pih3)"))
+        self.assertIn("self.pih3_model = self._finish_model(shifted, tst=True, pih3=True)", ENGINE_SRC)
+        self.assertLess(ENGINE_SRC.index("patcher, hit = cache_pih3_model(key, lambda: load_pih3_model("),
+                        ENGINE_SRC.index("self.pih3_model = self._finish_model(shifted, tst=True, pih3=True)"))
+        key_line = 'key = (self.pih3_base_file, adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))'
+        self.assertIn(key_line, ENGINE_SRC)                                                # (no sparse state in it, by design: the patch is on the clone)
+
+
 class UltraFrameRefineIsolation(unittest.TestCase):
     """AnyFlow 2.0 pass 1 + UltraFrame refine: the refine model loads from pih3_base_file at audio shift 6.0 and never sees the AnyFlow head."""
 
