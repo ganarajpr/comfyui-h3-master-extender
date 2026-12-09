@@ -29,7 +29,9 @@ const UF_DENSE10 = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 0
 const UF_COMMON = { diversity_lora: "none", handover_pass1_steps: 0, pih3_version: UF, pih3_base_file: UF_BASE, accel_mode: "pi-H3 (FL2VA adapter)", ref_image_size: "max", ref_codec_prune: true };
 const UF_TWO_PASS = { ...UF_COMMON, pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: UF_LMS, pih3_steps: 4, pih3_refine_steps: 4 };
 // What leaving an UltraFrame preset puts back (widgets the non-UltraFrame presets do not set themselves). sparse_start_percent -1 / sink auto = piFlow's own.
-export const UF_EXIT_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto", pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors", pih3_refine_steps: 2, pih3_refine_tail: 1, pass2_engine: "LoRA refine" };
+// pih3_base_file in a preset is NOT a widget write: pi-H3 runs on the model input, so the panel loads that file in the diffusion model
+// node wired into it (only for presets whose pass 1 is pi-H3; see applyPresetBase in master_extender.js). Leaving a preset never resets it.
+export const UF_EXIT_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto", pih3_refine_steps: 2, pih3_refine_tail: 1, pass2_engine: "LoRA refine" };
 
 // The sol-attn / spark-attn tuning widgets alone: what leaving ANY sol-attn or spark-attn preset (UltraFrame or AnyFlow 2.0 single-pass) for a sparse-less preset puts back.
 export const SOL_ATTN_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto" };
@@ -200,7 +202,7 @@ export const MASTER_PRESETS = [
         id: "pih3_fast_4p1",
         group: "primary",
         label: "pi-H3 1.5 \u00b7 Fast 480p 3+1 Chainable (hyb25 \u00b7 cons5) \u00b7 ~75 s",
-        hint: "pi-H3 1.5 DWD 3+1 early-stop on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49): 3 steps at 864x480 (pass1_steps 3), CONSERVATIVE_v5 3D latent upscale, then 1-step DWD refine ([0.667 -> 0]) at 1280x720 on the same hot model with opt_v1_chain (chain_overlap_stab + softened feedback refs + clean Pass-1 DWD context) and chain_memory picture + context. Spark-Attn sparse attention (ComfyUI-Spark-H3). Fast chainable preset for both fights (kunoichi ~74 s, demon_h3fight) and multi-clip skin chains (~83 s/clip). Swap pih3_base_file to H3_NSFW_PiH3_CleanB49_int8 for NSFW.",
+        hint: "pi-H3 1.5 DWD 3+1 early-stop on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49): 3 steps at 864x480 (pass1_steps 3), CONSERVATIVE_v5 3D latent upscale, then 1-step DWD refine ([0.667 -> 0]) at 1280x720 on the same hot model with opt_v1_chain (chain_overlap_stab + softened feedback refs + clean Pass-1 DWD context) and chain_memory picture + context. Spark-Attn sparse attention (ComfyUI-Spark-H3). Fast chainable preset for both fights (kunoichi ~74 s, demon_h3fight) and multi-clip skin chains (~83 s/clip). For NSFW, load H3_NSFW_PiH3_CleanB49_int8 in the diffusion model node wired into the model input.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
             accel_mode: "pi-H3 (FL2VA adapter)",

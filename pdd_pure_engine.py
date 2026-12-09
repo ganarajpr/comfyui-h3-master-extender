@@ -366,7 +366,10 @@ def _flash_pack():
 
 PIH3_ACCEL_MODE = "pi-H3 (FL2VA adapter)"
 PIH3_STEPS = (2, 3, 4)
-PIH3_BASE_DEFAULT = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+# pi-H3 patches its adapter onto the diffusion model wired into the extender's `model` input (the UNETLoader), like every
+# other mode: no second base load from a widget. pih3_base_file is kept only so saved workflows / API graphs still validate.
+PIH3_BASE_FROM_INPUT = "model input"
+PIH3_BASE_DEFAULT = PIH3_BASE_FROM_INPUT
 PIH3_ADAPTER_FILES = {
     2: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors",
     4: "pi_h3_4step_dwd_adapter_int8_convrot.safetensors",
@@ -433,7 +436,6 @@ PASS2_ENGINE_UPSCALE_ONLY = "upscale only (no Pass 2)"
 PASS2_ENGINES = [PASS2_ENGINE_LORA, PASS2_ENGINE_PIH3, PASS2_ENGINE_UPSCALE_ONLY]
 PIH3_REFINE_STEPS = 2
 _PIH3_CACHE = {}
-_PIH3_BASE_CACHE = {}
 _PIH3_CACHE_MAX = 2
 
 
@@ -2667,7 +2669,23 @@ def filter_pih3_adapter_sd(adapter_sd, opts):
     return dropped
 
 
-def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False, base_cache=None, opts=None):
+def pih3_base_name(model):
+    """A label for the base model: the diffusion-model file the UNETLoader loaded it from, else "model input"."""
+    init = getattr(model, "cached_patcher_init", None)
+    try:
+        return os.path.basename(str(init[1][0])) if init else PIH3_BASE_FROM_INPUT
+    except (IndexError, TypeError):
+        return PIH3_BASE_FROM_INPUT
+
+
+def pih3_base_key(model):
+    """Identity of the base model for the patched-model cache: the underlying module and its current patch set (a LoRA
+    stacked on the model input changes patches_uuid). The cached clone holds a reference to model.model, so the id is not
+    reused while the entry lives."""
+    return ("input", id(getattr(model, "model", model)), str(getattr(model, "patches_uuid", "")))
+
+
+def load_pih3_model(pack, base_model, adapter_file, strength=1.0, keep_dwd=False, opts=None):
     """The pi-H3 ModelPatcher: the FL2VA base with the pi-H3 adapter patched in, as the vendor graph does (UNETLoader ->
     Load LakonLab Adapter, strength 1).
 
@@ -2675,21 +2693,18 @@ def load_pih3_model(pack, base_file, adapter_file, strength=1.0, keep_dwd=False,
     decodes frames at the last step; without them the model never stashes pixels (a few GB per clip in lakonlab's
     DWD_PIXELS) and never fingerprints the output latent, and the sampler's latent is the same.
     keep_dwd=True (pass 2 refine): piFlow's own LakonLabAdapterLoader installs the head and its OUTER_SAMPLE wrapper.
-    `base_cache` (a dict) keeps the loaded base so both variants are clones of one base load."""
+    `base_model` is the extender's `model` input (the diffusion model node wired into it). The adapter is patched onto a CLONE
+    (patch_model_with_adapter / LakonLabAdapterLoader both clone), so the input model itself is never modified."""
     import comfy.sd
     import comfy.utils
     import folder_paths
-    model = base_cache.get(base_file) if base_cache is not None else None
-    if model is None:
-        model = comfy.sd.load_diffusion_model(folder_paths.get_full_path_or_raise("diffusion_models", base_file), model_options={})
-        if base_cache is not None:
-            base_cache.clear()
-            base_cache[base_file] = model
+    model = base_model
+    base_file = pih3_base_name(model)
     unet_config = model.model.model_config.unet_config
     image_model = unet_config.get("image_model")
     if image_model not in pack.ADAPTER_KEY_RULES:
-        raise ValueError(f"pi-H3 adapters are not supported on {image_model} models; pih3_base_file {base_file} must be the "
-                         "MiniMax H3 FL2VA base")
+        raise ValueError(f"pi-H3 adapters are not supported on {image_model} models; the diffusion model wired into the "
+                         f"extender's model input ({base_file}) must be a MiniMax H3 base (FL2VA / hybrid / Ref2VA)")
     opts = opts or {}
     strength = float(opts.get("strength", strength))
     if pih3_is_comfy_lora(adapter_file):
@@ -2801,10 +2816,13 @@ def pih3_dwd_module(pack):
 
 
 def cache_pih3_model(key, loader):
-    """Patched pi-H3 models, newest last, at most _PIH3_CACHE_MAX (pass 1 and the DWD refine can differ)."""
+    """Patched pi-H3 models, newest last, at most _PIH3_CACHE_MAX (pass 1 and the DWD refine can differ). key[0] is the
+    base's pih3_base_key: entries on another base are dropped first."""
     patcher = _PIH3_CACHE.get(key)
     if patcher is not None:
         return patcher, True
+    for old in [k for k in _PIH3_CACHE if k and k[0] != key[0]]:
+        _PIH3_CACHE.pop(old)
     while len(_PIH3_CACHE) >= _PIH3_CACHE_MAX:
         _PIH3_CACHE.pop(next(iter(_PIH3_CACHE)))
     patcher = loader()
@@ -3176,7 +3194,12 @@ class MasterEngine:
         self.flash_model = None
         self.flash_raw = None
         self.pih3_mode = self.accel_mode == PIH3_ACCEL_MODE
-        self.pih3_base_file = str(pih3_base_file or PIH3_BASE_DEFAULT)
+        # The pi-H3 base is the model input; pih3_base_file is only a label (the UNETLoader's file name) for logs.
+        if pih3_base_file and str(pih3_base_file) != PIH3_BASE_FROM_INPUT and (self.accel_mode == PIH3_ACCEL_MODE
+                                                                               or str(pass2_engine) == PASS2_ENGINE_PIH3):
+            _LOG.info("pi-H3: pih3_base_file %s ignored: pi-H3 now runs on the diffusion model wired into the model input "
+                      "(load the base you want in that node)", pih3_base_file)
+        self.pih3_base_file = pih3_base_name(model)
         self.pih3_steps = int(pih3_steps or 2)
         self.pih3_version = check_pih3_version(pih3_version)
         self.pih3_model = None
@@ -3413,8 +3436,8 @@ class MasterEngine:
         scheduler_cls = nodes.NODE_CLASS_MAPPINGS.get("pi-Flow Scheduler")
         if scheduler_cls is None:
             raise pih3_missing_pack_error()
-        _LOG.info("pi-H3: pass 1 runs %s + %s (%d steps, euler, cfg 1); the base model input and any LoRAs stacked on it "
-                  "are NOT used for pass 1, only for pass 2 / audio refine; pdd_nfe and the turbo sampler / scheduler do not apply",
+        _LOG.info("pi-H3: pass 1 runs the model input (%s) + %s (%d steps, euler, cfg 1); LoRAs stacked on the model input "
+                  "apply except where the adapter replaces a tensor; pdd_nfe and the turbo sampler / scheduler do not apply",
                   self.pih3_base_file, pih3_adapter_file(self.pih3_steps, self.pih3_version), self.pih3_steps)
         if self.shift_video != 12.0:
             _LOG.warning("pi-H3: shift_video is %.2f but the pi-H3 adapters are trained for 12.0", self.shift_video)
@@ -3439,9 +3462,9 @@ class MasterEngine:
         steps = check_pih3_steps(self.pih3_steps, self.pih3_version)
         adapter = pih3_adapter_file(steps, self.pih3_version)
         keep_dwd = bool(keep_head) or (self.pih3_refine and adapter == pih3_adapter_file(self.pih3_refine_steps, self.pih3_version))
-        key = (self.pih3_base_file, adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))
+        key = (pih3_base_key(self.raw_model), adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))
         patcher, hit = cache_pih3_model(key, lambda: load_pih3_model(
-            pack, self.pih3_base_file, adapter, keep_dwd=keep_dwd, base_cache=_PIH3_BASE_CACHE,
+            pack, self.raw_model, adapter, keep_dwd=keep_dwd,
             opts=getattr(self, "pih3_adapter_opts", None)))
         if hit:
             _LOG.info("pi-H3: %s + %s already loaded, reusing", self.pih3_base_file, adapter)
@@ -3470,9 +3493,9 @@ class MasterEngine:
         if not hasattr(pack, "LakonLabAdapterLoader") or not hasattr(pack, "get_dwd_pixels"):
             raise pih3_missing_pack_error()
         adapter = pih3_adapter_file(self.pih3_refine_steps, self.pih3_version)
-        key = (self.pih3_base_file, adapter, True, getattr(self, "pih3_adapter_key", ""))
+        key = (pih3_base_key(self.raw_model), adapter, True, getattr(self, "pih3_adapter_key", ""))
         patcher, hit = cache_pih3_model(key, lambda: load_pih3_model(
-            pack, self.pih3_base_file, adapter, keep_dwd=True, base_cache=_PIH3_BASE_CACHE,
+            pack, self.raw_model, adapter, keep_dwd=True,
             opts=getattr(self, "pih3_adapter_opts", None)))
         _LOG.info("pi-H3 refine: pass 2 on %s + %s (DWD head kept, last %d step(s), euler, cfg 1)%s", self.pih3_base_file, adapter,
                   self.pih3_refine_tail,
@@ -3507,18 +3530,11 @@ class MasterEngine:
         return pos_af, neg_af, latent_af
 
     def _initialize_pih3_audio_first_model(self):
-        """The undistilled base (the SAME cached load the pi-H3 patch is cloned from: no second disk load), SigmaShift, dense
+        """The undistilled base (the model input the pi-H3 patch is cloned from: no disk load), SigmaShift, dense
         attention (no sparse attention: the video latent is tiny)."""
         if self.pih3_af_model is not None:
             return self.pih3_af_model
-        import comfy.sd
-        import folder_paths
-        base = _PIH3_BASE_CACHE.get(self.pih3_base_file)
-        if base is None:
-            base = comfy.sd.load_diffusion_model(folder_paths.get_full_path_or_raise("diffusion_models", self.pih3_base_file), model_options={})
-            _PIH3_BASE_CACHE.clear()
-            _PIH3_BASE_CACHE[self.pih3_base_file] = base
-        shifted = self._apply_sigma_shift(base.clone())
+        shifted = self._apply_sigma_shift(self.raw_model.clone())
         self.pih3_af_model = self._finish_model(shifted, sparse=False)
         return self.pih3_af_model
 
@@ -3618,19 +3634,12 @@ class MasterEngine:
         return enc
 
     def _initialize_pih3_audio_post_model(self, ap, backend="auto"):
-        """Undistilled base from the shared _PIH3_BASE_CACHE (no second disk load), SigmaShift, dense attention, then the frozen
+        """Undistilled base = the model input (no disk load), SigmaShift, dense attention, then the frozen
         video cache. A fresh model per clip: the cache belongs to one pass."""
         cache_cls = nodes.NODE_CLASS_MAPPINGS.get("H3FrozenVideoCache")
         if cache_cls is None:
             raise RuntimeError("audio_post needs the H3FrozenVideoCache and H3AudioRefineSampler nodes from ComfyUI-H3-AudioRefine")
-        base = _PIH3_BASE_CACHE.get(self.pih3_base_file)
-        if base is None:
-            import comfy.sd
-            import folder_paths
-            base = comfy.sd.load_diffusion_model(folder_paths.get_full_path_or_raise("diffusion_models", self.pih3_base_file), model_options={})
-            _PIH3_BASE_CACHE.clear()
-            _PIH3_BASE_CACHE[self.pih3_base_file] = base
-        model = self._finish_model(self._apply_sigma_shift(base.clone()), sparse=False)
+        model = self._finish_model(self._apply_sigma_shift(self.raw_model.clone()), sparse=False)
         kwargs = dict(enabled=True, cache_contents="kv", backend=backend, precision=ap["cache_precision"], refresh_interval=0,
                       verbose=False, allow_disk=False, free_after_pass=True, vram_margin_gb=0.5)
         patch = cache_cls().patch

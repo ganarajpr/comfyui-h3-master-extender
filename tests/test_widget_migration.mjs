@@ -142,10 +142,13 @@ assert.equal(pass2EngineValue(PASS2_ENGINE_PIH3), PASS2_ENGINE_PIH3);
 assert.equal(pih3StepsValue(""), 2);
 assert.equal(pih3StepsValue(3), 2);
 assert.deepEqual([2, 4].map(pih3StepsValue), [2, 4]);
-assert.equal(pih3BaseFileValue("", [PIH3_BASE_DEFAULT, "x.safetensors"]), PIH3_BASE_DEFAULT);
-assert.equal(pih3BaseFileValue("", ["x.safetensors"]), "x.safetensors");
-assert.equal(pih3BaseFileValue("gone.safetensors", [PIH3_BASE_DEFAULT]), PIH3_BASE_DEFAULT);
-assert.equal(pih3BaseFileValue("x.safetensors", [PIH3_BASE_DEFAULT, "x.safetensors"]), "x.safetensors");
+// pi-H3 runs on the model input: every saved value (a file name from an older workflow, or "") becomes "model input"
+assert.equal(PIH3_BASE_DEFAULT, "model input");
+assert.equal(pih3BaseFileValue("", [PIH3_BASE_DEFAULT]), PIH3_BASE_DEFAULT);
+assert.equal(pih3BaseFileValue("minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors", [PIH3_BASE_DEFAULT]), PIH3_BASE_DEFAULT);
+assert.equal(pih3BaseFileValue("x.safetensors"), PIH3_BASE_DEFAULT);
+// an older node build (file list without "model input") keeps its own value
+assert.equal(pih3BaseFileValue("x.safetensors", ["a.safetensors", "x.safetensors"]), "x.safetensors");
 assert.equal(flashStepsValue(""), 6);
 assert.equal(flashStepsValue(5), 6);
 assert.deepEqual([4, 6, 8].map(flashStepsValue), [4, 6, 8]);

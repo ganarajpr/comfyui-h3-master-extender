@@ -235,15 +235,18 @@ export function negativePromptValue(value) {
 }
 
 // pih3_base_file and pih3_steps are appended after chain_memory: a workflow saved before them carries master_ui's "" (or nothing)
-// in those slots. "" / unknown file = the FL2VA pruned INT8 convrot build, else the first option; steps other than 2 / 4 = 2.
-export const PIH3_BASE_DEFAULT = "minimax_h3_fl2va_pruned_int8_convrot.safetensors";
+// in those slots. pi-H3 now runs on the diffusion model wired into the model input, so pih3_base_file is always "model input":
+// a file name saved by an older workflow is replaced (the node ignores it anyway). Steps other than 2 / 4 = 2.
+export const PIH3_BASE_DEFAULT = "model input";
 export const PIH3_STEPS_DEFAULT = 2;
 export function pih3StepsValue(value) {
     return value === 2 || value === 4 ? value : PIH3_STEPS_DEFAULT;
 }
 export function pih3BaseFileValue(value, options) {
-    if (typeof value === "string" && value !== "" && (!Array.isArray(options) || options.includes(value))) return value;
-    if (Array.isArray(options) && options.length) return options.includes(PIH3_BASE_DEFAULT) ? PIH3_BASE_DEFAULT : options[0];
+    // An older node build (file list, no "model input" option) keeps its value; otherwise it is always "model input".
+    if (Array.isArray(options) && options.length && !options.includes(PIH3_BASE_DEFAULT)) {
+        return typeof value === "string" && options.includes(value) ? value : options[0];
+    }
     return PIH3_BASE_DEFAULT;
 }
 

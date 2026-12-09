@@ -580,7 +580,7 @@ function setupModeWidgets(node) {
         setWidgetVisible(byName(PASS1_STEPS_WIDGET), hyperflow && !dualOn);
         FLASH_WIDGETS.forEach(n => setWidgetVisible(byName(n), flash));
         const refineOn = byName("pass2_engine")?.value === PASS2_ENGINE_PIH3;
-        setWidgetVisible(byName("pih3_base_file"), isPih3Mode(accel?.value) || refineOn);
+        setWidgetVisible(byName("pih3_base_file"), false);   // fixed to "model input": the base is the diffusion model node
         setWidgetVisible(byName("pih3_steps"), isPih3Mode(accel?.value));
         PIH3_REFINE_WIDGETS.forEach(n => setWidgetVisible(byName(n), refineOn));
         setWidgetVisible(byName("handoff_step"), handoff);
@@ -1090,6 +1090,31 @@ app.registerExtension({
             const expert = () => ui.mode === "expert";
 
             const W = (name) => node.widgets?.find((w) => w.name === name);
+            // The diffusion model loader feeding the model input: follow MODEL links upstream (through LoRA / patch nodes) to the
+            // first node with a unet_name (or ckpt_name) widget. pi-H3 patches its adapter onto that model.
+            const upstreamUnetWidget = () => {
+                let cur = node, input = node.inputs?.find((i) => i.name === "model");
+                for (let hop = 0; hop < 16 && input && input.link != null; hop++) {
+                    const link = app.graph?.links?.[input.link] ?? app.graph?.links?.get?.(input.link);
+                    cur = link ? app.graph.getNodeById(link.origin_id) : null;
+                    if (!cur) return null;
+                    const w = cur.widgets?.find((x) => x.name === "unet_name" || x.name === "ckpt_name");
+                    if (w) return w;
+                    input = cur.inputs?.find((i) => i.type === "MODEL");
+                }
+                return null;
+            };
+            const upstreamUnetName = () => upstreamUnetWidget()?.value;
+            // A pi-H3 preset names its base: load it in the diffusion model node (if that node offers the file).
+            const applyPresetBase = (file) => {
+                const w = upstreamUnetWidget();
+                if (!w || w.value === file) return;
+                const opts = w.options?.values;
+                if (Array.isArray(opts) && !opts.includes(file)) { console.warn(`[H3 Master] preset base ${file} is not in the diffusion model node's list`); return; }
+                w.value = file;
+                w.callback?.(file, app.canvas, node);
+                app.graph?.setDirtyCanvas?.(true, true);
+            };
             const getW = (name, fallback) => { const w = W(name); return w ? w.value : fallback; };
             const setW = (name, value, { rerender = true } = {}) => {
                 const w = W(name);
@@ -1318,7 +1343,9 @@ app.registerExtension({
                 if (presetsMod) {
                     try {
                         const { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply } = presetsMod;
-                        const matched = matchPreset((n) => W(n)?.value);
+                        // pih3_base_file is not compared: the base lives in the diffusion model node, not on this node.
+                        const matched = matchPreset((n) => W(n)?.value,
+                            MASTER_PRESETS.map((p) => { const { pih3_base_file, ...values } = p.values; return { ...p, values }; }));
                         const sel = document.createElement("select");
                         sel.style.cssText = UI_CONTROL_CSS;
                         const entries = presetSelectEntries ? presetSelectEntries(matched) : [...(matched ? [] : [{ id: "custom", label: "Custom" }]), ...MASTER_PRESETS];
@@ -1338,8 +1365,9 @@ app.registerExtension({
                         sel.onchange = () => {
                             const p = MASTER_PRESETS.find((x) => x.id === sel.value);
                             if (!p) return;
-                            const writes = presetValuesToApply ? presetValuesToApply(matched, p) : p.values;
+                            const { pih3_base_file: presetBase, ...writes } = presetValuesToApply ? presetValuesToApply(matched, p) : p.values;
                             for (const [name, value] of Object.entries(writes)) setW(name, value, { rerender: false });
+                            if (presetBase && isPih3Mode(writes.accel_mode)) applyPresetBase(presetBase);
                             renderUI();
                         };
                         wrap.appendChild(uiRow("preset", sel, { hint: "Fills the engine widgets below. Shows Custom when the values match no preset. Not saved itself: only the widgets are." }));
@@ -1406,8 +1434,7 @@ app.registerExtension({
                     wrap.appendChild(uiRow("flash lora strength", bindNumber("hyperflow_flash_lora_strength")));
                     if (pass2On()) wrap.appendChild(uiHint("Pass 2 is the refine LoRA on the base model (pick DMAD)."));
                 } else if (isPih3()) {
-                    wrap.appendChild(uiRow("pi-H3 base", bindSelect("pih3_base_file", { render: shortModelName }),
-                        { hint: "Pass 1 patches the pi-H3 adapter onto this FL2VA base (conditioning is still the extender's Ref2VA). The base model input is used for pass 2 only." }));
+                    wrap.appendChild(uiHint(`pi-H3 base: ${shortModelName(upstreamUnetName() || "the model input")} (the diffusion model node wired into the model input). Load a different file there to change it.`));
                     wrap.appendChild(uiRow("pi-H3 steps", bindNumber("pih3_steps"),
                         { hint: "2 or 4 steps: picks the adapter and the pi-Flow schedule. Euler, CFG 1. Needs the ComfyUI-piFlow node pack." }));
                     if (W("pih3_version")) wrap.appendChild(uiRow("pi-H3 version", bindSelect("pih3_version"),
@@ -1450,8 +1477,7 @@ app.registerExtension({
                     { hint: "LoRA refine: base + the pass-2 LoRA, then the video VAE decode. pi-H3 refine (DWD, no VAE decode): pass 2 is one pi-H3 step (FL2VA base + 2-step DWD adapter) whose DWD head outputs the clip's frames, so the video VAE decode is skipped. Needs ComfyUI-piFlow and the standard final decode." }));
                 const refineOn = pih3RefineOn();
                 if (refineOn) {
-                    if (!isPih3()) wrap.appendChild(uiRow("pi-H3 base", bindSelect("pih3_base_file", { render: shortModelName }),
-                        { hint: "The FL2VA base the pi-H3 DWD adapter is patched onto for pass 2." }));
+                    if (!isPih3()) wrap.appendChild(uiHint(`pi-H3 refine base: ${shortModelName(upstreamUnetName() || "the model input")} (the diffusion model node wired into the model input).`));
                     wrap.appendChild(uiRow("refine adapter steps", bindNumber("pih3_refine_steps"),
                         { hint: "2 or 4: which pi-H3 DWD adapter (and pi-Flow grid) pass 2 runs." }));
                     wrap.appendChild(uiRow("refine tail steps", bindNumber("pih3_refine_tail"),

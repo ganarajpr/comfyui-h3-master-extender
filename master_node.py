@@ -69,6 +69,8 @@ from .pdd_pure_engine import (
     PASS2_ENGINE_PIH3,
     PASS2_ENGINE_UPSCALE_ONLY,
     PIH3_BASE_DEFAULT,
+    PIH3_BASE_FROM_INPUT,
+    pih3_base_name,
     PIH3_STEPS,
     pih3_steps_for,
     pih3_shift_audio_for,
@@ -437,14 +439,8 @@ def _flash_files():
 
 
 def _pih3_base_files():
-    """pi-H3 base candidates: every diffusion_models / unet file; the default is the FL2VA pruned INT8 convrot build."""
-    scanned = set()
-    for key in ("diffusion_models", "unet"):
-        try:
-            scanned.update(folder_paths.get_filename_list(key))
-        except Exception:
-            pass
-    return sorted(scanned) or [PIH3_BASE_DEFAULT]
+    """pi-H3 runs on the model input; the only choice left is that one. Saved values (file names) are accepted and ignored."""
+    return [PIH3_BASE_FROM_INPUT]
 
 
 class MiniMaxH3MasterExtender:
@@ -618,9 +614,9 @@ class MiniMaxH3MasterExtender:
                 "pass1_steps": ("INT", {"default": 0, "min": 0, "max": 8, "step": 1, "tooltip": "Early stop of pass 1. HyperFlow 8-step (legacy, workflows saved before 2026-11-17), AnyFlow 2.0 and a two-pass pi-H3 (pi-H3 refine as pass 2; not UltraFrame, which already stops at pih3_steps - pih3_refine_tail) only (ignored with dual sampling and in every other mode). 0 = the full pass 1. k: pass 1 stops after k steps of its grid, its clean x0 estimate is upscaled, and the normal pass-2 refine runs on the rest. HyperFlow: k = 1..7 of 8, the refine runs unchanged (same LoRA, windows and denoise). pi-H3: k below pih3_steps (3 for a 3+1 with pih3_steps 4 and pih3_refine_tail 1; k >= pih3_steps is an error). AnyFlow 2.0: k = 1..3 of 4, e.g. 2 for a 2+2 with pass2_denoise 0.5 (pass 2 = the last 2 steps of AnyFlow's grid, re-noised with its own seed). Saves the skipped pass-1 steps."}),
                 "chain_memory": (["off", "picture", "context", "picture + context"], {"default": "picture + context", "tooltip": "Carry the state of the scene across a cut-away. picture: the previous clip's last frame that shows the people becomes one extra reference picture with a generic continuity line in the prompt (one picture slot, a face-detection pass per clip). context: the motion context is taken from the latest shot that shows the people, dropping a trailing insert from the previous clip's end (in whole 17-frame steps). picture + context: both (the default for a new node). off turns it off. Workflows saved before this input existed, and API graphs that do not send it, render with it off, so their cached clips stay valid."}),
                 # --- pi-H3 (appended after chain_memory, before the time_gate_json socket) ---
-                "pih3_base_file": (_pih3_base_files(), {"default": PIH3_BASE_DEFAULT, "tooltip": "pi-H3 mode only: the MiniMax H3 FL2VA base model that the pi-H3 adapter is patched onto for pass 1 (default minimax_h3_fl2va_pruned_int8_convrot.safetensors). Conditioning is still the extender's Ref2VA one. The base model input is used for pass 2 only in this mode."}),
+                "pih3_base_file": (_pih3_base_files(), {"default": PIH3_BASE_DEFAULT, "tooltip": "Fixed: pi-H3 patches its adapter onto the diffusion model wired into the model input (the UNETLoader), for pass 1, the pi-H3 refine and audio refine. To change the pi-H3 base, load a different file in that node. A file name saved here by an older workflow is ignored."}),
                 "pih3_steps": ("INT", {"default": 2, "min": 2, "max": 4, "step": 1, "tooltip": "pi-H3 mode only: 2 or 4 steps (3 for the UltraFrame version only). Picks the adapter (pi_h3_2step_dwd_adapter_int8_convrot / pi_h3_4step_dwd_adapter_int8_convrot) and the pi-Flow schedule (max_raw_t 0.93 / 0.96, final step scale 0.6). Euler, CFG 1. pdd_nfe does not apply."}),
-                "pass2_engine": (PASS2_ENGINES, {"default": PASS2_ENGINE_LORA, "tooltip": "Pass-2 refine engine. LoRA refine (default): the base model + the pass-2 LoRA (DMAD), then the video VAE decodes the clip. pi-H3 refine (DWD, no VAE decode): pass 2 is ONE step, the last step of the pi-H3 2-step pi-Flow grid, on the FL2VA base (pih3_base_file) + pi_h3_2step_dwd_adapter_int8_convrot with its DWD head kept; the head's pixels are the clip's frames and the video VAE decode is skipped (the audio VAE still decodes the audio; the latent is stored as always, so chaining and caches work). Pass 1 is independent. Needs ComfyUI-piFlow. pass2_denoise, pass2_steps, the pass-2 LoRA and windowed pass 2 do not apply; an X2 final_decode is rejected. upscale only (no Pass 2): pass 1 runs to sigma 0, the latent upscaler (Steppe or the 3D upscaler) takes it to the pass-2 size and the video VAE decodes it: NO pass-2 sampling, no pass-2 model load and no pass-2 text encode (fast draft / preview; with pi-H3 the pass-1 model stays resident between clips). Not combinable with handover_pass1_steps, pass1_steps or dual sampling."}),
+                "pass2_engine": (PASS2_ENGINES, {"default": PASS2_ENGINE_LORA, "tooltip": "Pass-2 refine engine. LoRA refine (default): the base model + the pass-2 LoRA (DMAD), then the video VAE decodes the clip. pi-H3 refine (DWD, no VAE decode): pass 2 is ONE step, the last step of the pi-H3 2-step pi-Flow grid, on the diffusion model wired into the model input + pi_h3_2step_dwd_adapter_int8_convrot with its DWD head kept; the head's pixels are the clip's frames and the video VAE decode is skipped (the audio VAE still decodes the audio; the latent is stored as always, so chaining and caches work). Pass 1 is independent. Needs ComfyUI-piFlow. pass2_denoise, pass2_steps, the pass-2 LoRA and windowed pass 2 do not apply; an X2 final_decode is rejected. upscale only (no Pass 2): pass 1 runs to sigma 0, the latent upscaler (Steppe or the 3D upscaler) takes it to the pass-2 size and the video VAE decodes it: NO pass-2 sampling, no pass-2 model load and no pass-2 text encode (fast draft / preview; with pi-H3 the pass-1 model stays resident between clips). Not combinable with handover_pass1_steps, pass1_steps or dual sampling."}),
                 "pih3_refine_steps": ("INT", {"default": 2, "min": 2, "max": 4, "step": 1, "tooltip": "pi-H3 refine only (pass2_engine): which pi-H3 DWD adapter pass 2 runs, 2 or 4 steps (3 for UltraFrame only; UltraFrame 3+1 / 2+1 needs the same value as pih3_steps and tail 1) (pi_h3_2step_dwd_adapter_int8_convrot / pi_h3_4step_dwd_adapter_int8_convrot). Its pi-Flow grid is computed on the shifted pass-2 model: 2-step [0.9938, 0.8653, 0], 4-step [0.9965, 0.9645, 0.8993, 0.6957, 0] on the box."}),
                 "pih3_refine_tail": ("INT", {"default": 1, "min": 1, "max": 4, "step": 1, "tooltip": "pi-H3 refine only: pass 2 runs the LAST this-many steps of the refine adapter's grid (1..steps), re-noising the upscaled pass-1 latent to the first sigma of that tail. 2-step/1 = [0.8653, 0]; 4-step/1 = [0.6957, 0]; 4-step/2 = [0.8993, 0.6957, 0]. The DWD head fires once, on the last step."}),
                 "diversity_lora": (["none"] + folder_paths.get_filename_list("loras"), {"default": "none", "tooltip": "First-step diversity LoRA (e.g. ReDiverse-Pika-H3-Flex): applied ON TOP of turbo_lora for the first diversity_steps steps of pass 1 only, then the turbo LoRA alone finishes the schedule from that noise level (same seed, no added noise). It restores generation diversity that distillation removes. Turbo LoRA mode only (ignored, with a log line, in every other accel_mode). none = off, and the render is exactly as before. Part of the pass-1 cache key when on."}),
@@ -700,8 +696,6 @@ class MiniMaxH3MasterExtender:
         version = pih3_version if pih3_version in PIH3_VERSIONS else PIH3_VERSION_DEFAULT
         version_steps = list(pih3_steps_for(version))
         if normalize_accel_mode(accel_mode) == PIH3_ACCEL_MODE:
-            if pih3_base_file and pih3_base_file not in _pih3_base_files():
-                return f"pih3_base_file: '{pih3_base_file}' not in {_pih3_base_files()}"
             if isinstance(pih3_steps, (int, float)) and not isinstance(pih3_steps, bool) and int(pih3_steps) not in version_steps:
                 return f"pih3_steps: {pih3_steps!r} not in {version_steps}"
         # pass2_engine is appended after pih3_steps: "" (master_ui's slot in an older workflow) / None = LoRA refine.
@@ -711,8 +705,6 @@ class MiniMaxH3MasterExtender:
             if final_decode not in (None, "", "standard") and normalize_final_decode(final_decode) != "standard":
                 return ("pass2_engine: pi-H3 refine outputs the DWD head's 1x pixels and skips the video VAE decode, so it cannot "
                         f"be combined with final_decode '{final_decode}' (X2 / upscaling decodes). Set final_decode to standard.")
-            if pih3_base_file and pih3_base_file not in _pih3_base_files():
-                return f"pih3_base_file: '{pih3_base_file}' not in {_pih3_base_files()}"
             num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
             if num(pih3_refine_steps) and int(pih3_refine_steps) not in version_steps:
                 return f"pih3_refine_steps: {pih3_refine_steps!r} not in {version_steps}"
@@ -826,14 +818,14 @@ class MiniMaxH3MasterExtender:
             if normalize_final_decode(kwargs.get("final_decode")) != "standard":
                 raise ValueError("pass2_engine pi-H3 refine skips the video VAE decode, so final_decode must be standard "
                                  "(an X2 / upscaling final decode needs the VAE decode)")
-            pih3_base = kwargs.get("pih3_base_file") or PIH3_BASE_DEFAULT
+            pih3_base = pih3_base_name(model)
             refine_steps = check_pih3_steps(kwargs.get("pih3_refine_steps") or 2, pih3_version)
             refine_tail = check_pih3_tail(kwargs.get("pih3_refine_tail") or 1, refine_steps)
             _LOG.info("pi-H3 refine: pass 2 is the last %d step(s) of the %d-step DWD adapter's grid; pass2_denoise, pass2_steps, the pass-2 LoRA and windowed pass 2 are ignored", refine_tail, refine_steps)
         if accel_mode == PIH3_ACCEL_MODE:
             if pih3_pack_module() is None:
                 raise pih3_missing_pack_error()
-            pih3_base = kwargs.get("pih3_base_file") or PIH3_BASE_DEFAULT
+            pih3_base = pih3_base_name(model)
             pih3_steps = check_pih3_steps(kwargs.get("pih3_steps") or 2, pih3_version)
             if dual_mode or kwargs.get("dual_sampling") or kwargs.get("pass1_steps"):
                 _LOG.warning("pi-H3: dual sampling and pass1_steps are HyperFlow 8-step features and are ignored")
@@ -1140,7 +1132,7 @@ class MiniMaxH3MasterExtender:
             hyperflow_flash_steps=flash_steps,
             hyperflow_flash_lora=flash_lora,
             hyperflow_flash_lora_strength=flash_lora_strength,
-            pih3_base_file=pih3_base,
+            pih3_base_file=kwargs.get("pih3_base_file"),
             pih3_steps=pih3_steps,
             pass2_engine=pass2_engine,
             pih3_refine_steps=refine_steps,

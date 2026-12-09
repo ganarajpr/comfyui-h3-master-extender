@@ -601,8 +601,8 @@ class Pih3SharedModelStaysHot(unittest.TestCase):
         # initialize_pih3_model: keep_dwd when the refine adapter equals pass 1's; both build (base, adapter, True, adapter_key)
         self.assertIn("keep_dwd = bool(keep_head) or (self.pih3_refine and adapter == pih3_adapter_file(self.pih3_refine_steps, self.pih3_version))",
                       ENGINE_SRC)
-        self.assertEqual(ENGINE_SRC.count('key = (self.pih3_base_file, adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))'), 1)
-        self.assertEqual(ENGINE_SRC.count('key = (self.pih3_base_file, adapter, True, getattr(self, "pih3_adapter_key", ""))'), 1)
+        self.assertEqual(ENGINE_SRC.count('key = (pih3_base_key(self.raw_model), adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))'), 1)
+        self.assertEqual(ENGINE_SRC.count('key = (pih3_base_key(self.raw_model), adapter, True, getattr(self, "pih3_adapter_key", ""))'), 1)
 
     def test_preset_recipe_and_two_pass_shape(self):
         preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
@@ -1446,12 +1446,12 @@ class SparkAttention(unittest.TestCase):
         self.assertIn("self.pih3_model = self._finish_model(shifted, tst=True, pih3=True)", ENGINE_SRC)
         self.assertLess(ENGINE_SRC.index("patcher, hit = cache_pih3_model(key, lambda: load_pih3_model("),
                         ENGINE_SRC.index("self.pih3_model = self._finish_model(shifted, tst=True, pih3=True)"))
-        key_line = 'key = (self.pih3_base_file, adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))'
+        key_line = 'key = (pih3_base_key(self.raw_model), adapter, keep_dwd, getattr(self, "pih3_adapter_key", ""))'
         self.assertIn(key_line, ENGINE_SRC)                                                # (no sparse state in it, by design: the patch is on the clone)
 
 
 class UltraFrameRefineIsolation(unittest.TestCase):
-    """AnyFlow 2.0 pass 1 + UltraFrame refine: the refine model loads from pih3_base_file at audio shift 6.0 and never sees the AnyFlow head."""
+    """AnyFlow 2.0 pass 1 + UltraFrame refine: the refine model is the model input + the UltraFrame adapter at audio shift 6.0 and never sees the AnyFlow head."""
 
     UF = "UltraFrame DWD (Ref2VA)"
 
@@ -1462,7 +1462,7 @@ class UltraFrameRefineIsolation(unittest.TestCase):
         ns.update(pih3_ns)
         ns.update({"_pih3_pack": lambda: types.SimpleNamespace(LakonLabAdapterLoader=object, get_dwd_pixels=lambda *a: None),
                    "cache_pih3_model": lambda key, loader: (("patched", key), True), "load_pih3_model": lambda *a, **k: None,
-                   "_PIH3_BASE_CACHE": {}, "pih3_missing_pack_error": lambda: RuntimeError("no pack"),
+                   "pih3_base_key": lambda m: ("input", id(m), ""), "pih3_missing_pack_error": lambda: RuntimeError("no pack"),
                    "pih3_adapter_file": lambda s, v: "adapter.safetensors"})
         Engine = _methods(ns, "initialize_pih3_refine_model")
         e = Engine()
@@ -1470,6 +1470,7 @@ class UltraFrameRefineIsolation(unittest.TestCase):
         e.anyflow2_mode = True
         e.initialize_model = lambda: None
         e.pih3_base_file, e.pih3_refine_steps, e.pih3_version, e.pih3_refine_tail = "uf_base.safetensors", 4, self.UF, 1
+        e.raw_model = object()
         e.shift_audio, e.pih3_adapter_key, e.pih3_adapter_opts = 3.0, "", None
         shifts = []
         e._apply_sigma_shift = lambda model, shift_audio=None: (shifts.append(shift_audio), model)[1]
