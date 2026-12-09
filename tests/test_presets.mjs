@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET, REFINE_EXIT_RESETS, PASS1_STEPS_RESET } from "../web/presets.js";
+import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET, REFINE_EXIT_RESETS, PASS1_STEPS_RESET, SLA_ON_RESET } from "../web/presets.js";
 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
@@ -186,7 +186,7 @@ assert.deepEqual(af41.values, {
     accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, turbo_lora_strength: 1, pdd_nfe: "4", turbo_sampler: "euler", turbo_scheduler: "simple",
     pass1_resolution: "672x384 (16:9)", pass2_resolution: "1344x768 (16:9)", upscaler_model: "steppe_h3_video_259M_4step.safetensors",
     pass2_engine: "LoRA refine", pass2_lora: "none", pass2_denoise: 0.17, pass2_steps: 4,
-    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
+    sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
 }, "anyflow2_4p1 values");
 assert.equal(af41.values.upscaler_model, "steppe_h3_video_259M_4step.safetensors", "Steppe exact-2x upscaler");
 assert.equal(af41.values.pass2_resolution, "1344x768 (16:9)");
@@ -222,7 +222,7 @@ assert.deepEqual(single.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: "stock (adapter as shipped)",
     accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, turbo_lora_strength: 1, pdd_nfe: "4", turbo_sampler: "euler", turbo_scheduler: "simple",
     pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine",
-    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
+    sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
 }, "single values");
 assert(single.values.pass2_resolution === inputs.pass2_resolution.options.find(o => o.startsWith("off")), "the node's exact off option");
 // every other preset sets pass2_resolution, so leaving single-pass never leaves pass 2 off
@@ -252,7 +252,7 @@ assert.deepEqual(opt.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
     accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors", pih3_steps: 4,
     pih3_recipe: RECIPE, chain_memory: "picture + context", pass1_steps: 0, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine",
-    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1.3, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
+    sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
 }, "opt_v1_chain values");
 assert(opt.hint.includes("opt_v1_chain") && opt.hint.includes("hyb25") && opt.hint.includes("~105") && !opt.hint.includes("\n"));
 {
@@ -285,7 +285,7 @@ assert.deepEqual(fast.values, {
     accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
     pih3_steps: 4, pass1_steps: 3, pih3_refine_steps: 4, pih3_refine_tail: 1, pih3_recipe: RECIPE2, chain_memory: "picture + context",
     pass1_resolution: "864x480 (16:9)", pass2_resolution: "1280x720", pass2_engine: REFINE, upscaler_model: CONS5,
-    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1.3, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
+    sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
 }, "pih3_fast_4p1 values");
 assert(fast.hint.includes("[0.667 -> 0]") && fast.hint.includes("864x480") && fast.hint.includes("CONSERVATIVE_v5") && fast.hint.includes("kunoichi ~74 s") && fast.hint.includes("~83 s/clip") && !fast.hint.includes("\n"));
 {
@@ -340,14 +340,14 @@ assert.deepEqual(afFast.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: "stock (adapter as shipped)",
     accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, turbo_lora_strength: 1, pdd_nfe: "4", turbo_sampler: "euler", turbo_scheduler: "simple",
     pass1_resolution: "672x384 (16:9)", pass2_resolution: "1344x768 (16:9)", upscaler_model: STEPPE, pass2_engine: UPONLY,
-    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
+    sla_enabled: false,
 }, "anyflow2_steppe_fast values");
 assert.deepEqual(piFast.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
     accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_base_file: "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors", pih3_steps: 4,
     pih3_recipe: "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)", chain_memory: "picture + context", pass1_steps: 0,
     pass1_resolution: "672x384 (16:9)", pass2_resolution: "1344x768 (16:9)", upscaler_model: STEPPE, pass2_engine: UPONLY,
-    sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1.3, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
+    sla_enabled: false,
 }, "pih3_steppe_fast values");
 for (const p of [afFast, piFast]) {
     assert.equal(p.group, "primary");
@@ -372,6 +372,68 @@ for (const fastP of [afFast, piFast]) {
 }
 assert.notEqual(afFast.values.accel_mode, piFast.values.accel_mode);
 assert.equal(MASTER_PRESETS.every(p => p.id === "anyflow2_steppe_fast" || p.id === "pih3_steppe_fast" || p.values.pass2_engine !== UPONLY), true);
+
+// Spark-Attn defaults: the 720p / 768p primary presets use ComfyUI-Spark-H3; the two low-res Fast No-Pass-2 presets run dense
+const SPARK = { sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto" };
+const SPARK_IDS = ["pih3_opt_v1_clean", "pih3_fast_4p1", "anyflow2_4p1", "anyflow2_single"];
+const DENSE_IDS = ["anyflow2_steppe_fast", "pih3_steppe_fast"];
+for (const id of SPARK_IDS) {
+    const v = byId(id).values;
+    assert.deepEqual({ sla_enabled: v.sla_enabled, sparse_method: v.sparse_method, sparse_tau: v.sparse_tau, sparse_start_percent: v.sparse_start_percent,
+        sparse_dense_blocks: v.sparse_dense_blocks, sparse_sink: v.sparse_sink }, SPARK, `${id}: spark-attn`);
+    assert(byId(id).hint.includes("Spark-Attn") && byId(id).hint.includes("ComfyUI-Spark-H3") && !/Sol-Attn|sol-attn/.test(byId(id).hint), `${id}: hint says Spark-Attn`);
+}
+for (const id of DENSE_IDS) {
+    const v = byId(id).values;
+    assert.equal(v.sla_enabled, false, `${id}: dense`);
+    for (const k of ["sparse_method", "sparse_tau", "sparse_start_percent", "sparse_dense_blocks", "sparse_sink"]) assert(!(k in v), `${id}: no ${k}`);
+    assert(byId(id).hint.includes("dense attention") && byId(id).hint.includes("672x384"), `${id}: hint notes dense 672x384`);
+}
+// untouched: UltraFrame presets, anyflow2_uf_refine and Standard keep their sparse settings
+for (const id of ["uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine"]) {
+    assert.equal(byId(id).values.sparse_method, "sol-attn", `${id} stays sol-attn`);
+}
+assert.equal(byId("standard").values.sparse_method, "sla");
+assert.equal("sla_enabled" in byId("standard").values, false);
+assert.deepEqual(SLA_ON_RESET, { sla_enabled: true });
+const std2 = byId("standard");
+for (const id of DENSE_IDS) {
+    // dense -> a preset that omits sla_enabled restores it; the end state IS the target
+    const out = presetValuesToApply(byId(id), std2);
+    assert.equal(out.sla_enabled, true, `${id} -> standard: sla_enabled back on`);
+    const node = { ...byId(id).values, ...out };
+    assert.equal(matchPreset((n) => node[n])?.id, "standard", `${id} -> standard`);
+    for (const p of MASTER_PRESETS) {
+        if (p.id === id) continue;
+        const left = { ...byId(id).values, ...presetValuesToApply(byId(id), p) };
+        assert.equal(left.sla_enabled, p.values.sla_enabled ?? true, `${id} -> ${p.id}: sla_enabled`);
+        const back = { ...p.values, ...presetValuesToApply(p, byId(id)) };
+        assert.equal(matchPreset((n) => back[n])?.id, id, `${p.id} -> ${id}`);
+    }
+}
+for (const id of SPARK_IDS) {
+    // spark-attn -> standard resets the tuning widgets exactly like sol-attn does; and standard -> spark sets them
+    const out = presetValuesToApply(byId(id), std2);
+    for (const [k, v] of Object.entries(SOL_ATTN)) assert.equal(out[k], v, `${id} -> standard: ${k}`);
+    assert.equal(out.sparse_method, "sla");
+    const node = { ...byId(id).values, ...out };
+    assert.equal(matchPreset((n) => node[n])?.id, "standard");
+    const there = { ...std2.values, ...presetValuesToApply(std2, byId(id)) };
+    assert.equal(matchPreset((n) => there[n])?.id, id, `standard -> ${id}`);
+    assert.equal(there.sparse_method, "spark-attn");
+}
+// spark <-> dense preset <-> sol-attn UltraFrame: every ordered pair lands exactly on the target (the generic loop above covers all pairs too)
+for (const a of [...SPARK_IDS, ...DENSE_IDS]) for (const b of ["uf_fast_3p1", "anyflow2_uf_refine", "standard", ...SPARK_IDS, ...DENSE_IDS]) {
+    if (a === b) continue;
+    const node = { ...byId(a).values, ...presetValuesToApply(byId(a), byId(b)) };
+    assert.equal(matchPreset((n) => node[n])?.id, b, `${a} -> ${b}`);
+    assert.equal(node.sla_enabled, byId(b).values.sla_enabled ?? true, `${a} -> ${b}: sla_enabled`);
+}
+{
+    // no collisions: each preset matches only itself
+    const ids = MASTER_PRESETS.map(p => p.id);
+    for (const p of MASTER_PRESETS) assert.deepEqual(ids.filter(id => matchPreset((n) => p.values[n], [byId(id)])), [p.id], `${p.id} matches only itself`);
+}
 
 // Standard keeps its exact values
 const standard = byId("standard");

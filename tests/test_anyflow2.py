@@ -1410,6 +1410,25 @@ class SparkAttention(unittest.TestCase):
         ns, _ = self.ns()
         self.assertIsNone(self.engine(ns, pass2_sla_sparsity=0.5)._pass2_sla_override())          # keep-percent override does not apply
 
+    def test_presets_default_to_spark_attn_or_dense(self):
+        preset = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
+        self.assertIn('const SPARK_SPARSE = { sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, '
+                      'sparse_dense_blocks: "auto", sparse_sink: "auto" };', preset)
+
+        def block(pid):
+            i = preset.index(f'id: "{pid}"')
+            return preset[i:preset.index("\n    },\n", i)]
+        for pid in ("pih3_opt_v1_clean", "pih3_fast_4p1", "anyflow2_4p1", "anyflow2_single"):
+            self.assertIn("...SPARK_SPARSE,", block(pid), pid)
+            self.assertNotIn("UF_SPARSE", block(pid), pid)
+        for pid in ("anyflow2_steppe_fast", "pih3_steppe_fast"):
+            self.assertIn("sla_enabled: false,", block(pid), pid)
+            self.assertNotIn("sparse_method", block(pid), pid)
+        for pid in ("uf_best_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine"):
+            self.assertNotIn("SPARK_SPARSE", block(pid), pid)
+        self.assertNotIn("SPARK_SPARSE", block("standard"))
+        self.assertIn('"spark-attn"', NODE_SRC)
+
     def test_other_methods_are_unchanged_and_the_option_is_appended_last(self):
         self.assertIn('"sparse_method": (["sla", "sol-attn", "vsa", "spark-attn"]', NODE_SRC)
         fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))

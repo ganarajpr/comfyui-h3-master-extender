@@ -21,6 +21,8 @@ const REFINE = "pi-H3 refine (DWD, no VAE decode)";
 const UF_LMS = "h3_upscaler_lms_v0.1.safetensors";
 const UF_V2 = "UltraFrame \u00b7 v3 clean chain + polish (recommended)";
 const UF_V2_REAL = "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)";
+// Spark-Attn (ComfyUI-Spark-H3, v0.2.0+): the default sparse attention of the 720p / 768p primary presets (falls back to dense when not installed).
+const SPARK_SPARSE = { sla_enabled: true, sparse_method: "spark-attn", sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto" };
 const UF_SPARSE = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows" };
 // MoreDense10: dense attention in the first 4 and last 6 blocks, later start, tighter tau (benchmarked 2+2 winner)
 const UF_DENSE10 = { sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 0.7, sparse_start_percent: 0.25, sparse_dense_blocks: "0, 1, 2, 3, 44, 45, 46, 47, 48, 49", sparse_sink: "exact_kv_and_rows" };
@@ -29,7 +31,7 @@ const UF_TWO_PASS = { ...UF_COMMON, pass1_resolution: "608x352 (16:9)", pass2_re
 // What leaving an UltraFrame preset puts back (widgets the non-UltraFrame presets do not set themselves). sparse_start_percent -1 / sink auto = piFlow's own.
 export const UF_EXIT_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto", pih3_base_file: "minimax_h3_fl2va_pruned_int8_convrot.safetensors", pih3_refine_steps: 2, pih3_refine_tail: 1, pass2_engine: "LoRA refine" };
 
-// The sol-attn tuning widgets alone: what leaving ANY sol-attn preset (UltraFrame or AnyFlow 2.0 single-pass) for a sparse-less preset puts back.
+// The sol-attn / spark-attn tuning widgets alone: what leaving ANY sol-attn or spark-attn preset (UltraFrame or AnyFlow 2.0 single-pass) for a sparse-less preset puts back.
 export const SOL_ATTN_RESETS = { sparse_tau: 1.3, sparse_dense_blocks: "auto", sparse_start_percent: -1, sparse_sink: "auto" };
 
 export const MASTER_PRESETS = [
@@ -116,7 +118,7 @@ export const MASTER_PRESETS = [
         id: "anyflow2_4p1",
         group: "primary",
         label: "AnyFlow 2.0 \u00b7 4+1 Steppe 768p \u00b7 ~80 s",
-        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps at 672x384, exact-2x Steppe generative latent upscale (steppe_h3_video_259M_4step.safetensors, needs ComfyUI-Steppe v1.4.1+) to 1344x768 with zero latent resize, then a 1-step AnyFlow 2.0 native refine ([0.605 -> 0], pass2_denoise 0.17; raise to 0.25 for the full 0.706 grid step or 0.5 for 2-step 4+2) with Sol-Attn, same model (no second load), decoded through the video VAE. ~80 s per 15 s clip at 768p. For the faster LMS route pick h3_upscaler_lms_v0.1.safetensors with 608x352 -> 1280x720. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
+        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps at 672x384, exact-2x Steppe generative latent upscale (steppe_h3_video_259M_4step.safetensors, needs ComfyUI-Steppe v1.4.1+) to 1344x768 with zero latent resize, then a 1-step AnyFlow 2.0 native refine ([0.605 -> 0], pass2_denoise 0.17; raise to 0.25 for the full 0.706 grid step or 0.5 for 2-step 4+2) with Spark-Attn (ComfyUI-Spark-H3), same model (no second load), decoded through the video VAE. ~80 s per 15 s clip at 768p. For the faster LMS route pick h3_upscaler_lms_v0.1.safetensors with 608x352 -> 1280x720. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
             accel_mode: "AnyFlow 2.0",
@@ -132,14 +134,14 @@ export const MASTER_PRESETS = [
             pass2_lora: "none",
             pass2_denoise: 0.17,
             pass2_steps: 4,
-            ...UF_SPARSE,
+            ...SPARK_SPARSE,
         },
     },
     {
         id: "anyflow2_steppe_fast",
         group: "primary",
         label: "AnyFlow 2.0 \u00b7 Fast Steppe 768p (no Pass 2) \u00b7 ~45 s",
-        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps at 672x384, exact-2x Steppe generative latent upscale (steppe_h3_video_259M_4step.safetensors, needs ComfyUI-Steppe v1.4.1+) to 1344x768, then a direct video VAE decode: no Pass-2 sampling. Fast draft / preview mode, ~45 s per 15 s clip. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
+        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps at 672x384 (dense attention, no sparse patch at this size), exact-2x Steppe generative latent upscale (steppe_h3_video_259M_4step.safetensors, needs ComfyUI-Steppe v1.4.1+) to 1344x768, then a direct video VAE decode: no Pass-2 sampling. Fast draft / preview mode, ~45 s per 15 s clip. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
             accel_mode: "AnyFlow 2.0",
@@ -152,14 +154,14 @@ export const MASTER_PRESETS = [
             pass2_resolution: "1344x768 (16:9)",
             upscaler_model: "steppe_h3_video_259M_4step.safetensors",
             pass2_engine: UPSCALE_ONLY,
-            ...UF_SPARSE,
+            sla_enabled: false,
         },
     },
     {
         id: "anyflow2_single",
         group: "primary",
         label: "AnyFlow 2.0 \u00b7 Single-Pass (4-step)",
-        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps, euler, one pass at 1280x720 (no pass 2) with Sol-Attn sparse attention, decoded through the video VAE. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
+        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps, euler, one pass at 1280x720 (no pass 2) with Spark-Attn sparse attention (ComfyUI-Spark-H3), decoded through the video VAE. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
             accel_mode: "AnyFlow 2.0",
@@ -171,14 +173,14 @@ export const MASTER_PRESETS = [
             pass1_resolution: "1280x720 (16:9)",
             pass2_resolution: "off (pass 1 only)",
             pass2_engine: "LoRA refine",
-            ...UF_SPARSE,
+            ...SPARK_SPARSE,
         },
     },
     {
         id: "pih3_opt_v1_clean",
         group: "primary",
         label: "pi-H3 1.5 \u00b7 720p Chainable (hyb25 \u00b7 opt_v1_chain) \u00b7 ~105 s",
-        hint: "pi-H3 1.5 DWD 4-step single-pass at 1280x720 on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49) with opt_v1_chain (step-4 anti-carving video_token_mlp 40-49 0.5, chain-safe clean audio, closed-loop DWD chain_overlap_stab + softened feedback refs) and chain_memory picture + context. Best overall quality for fights, multi-ref scenes and multi-clip chains: crisp DWD detail and clean skin across clips. ~105-115 s per 15 s 720p clip.",
+        hint: "pi-H3 1.5 DWD 4-step single-pass at 1280x720 on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49) with opt_v1_chain (step-4 anti-carving video_token_mlp 40-49 0.5, chain-safe clean audio, closed-loop DWD chain_overlap_stab + softened feedback refs) and chain_memory picture + context. Best overall quality for fights, multi-ref scenes and multi-clip chains: crisp DWD detail and clean skin across clips. Spark-Attn sparse attention (ComfyUI-Spark-H3). ~105-115 s per 15 s 720p clip.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
             accel_mode: "pi-H3 (FL2VA adapter)",
@@ -191,19 +193,14 @@ export const MASTER_PRESETS = [
             pass1_resolution: "1280x720 (16:9)",
             pass2_resolution: "off (pass 1 only)",
             pass2_engine: "LoRA refine",
-            sla_enabled: true,
-            sparse_method: "sol-attn",
-            sparse_tau: 1.3,
-            sparse_start_percent: -1,
-            sparse_dense_blocks: "auto",
-            sparse_sink: "auto",
+            ...SPARK_SPARSE,
         },
     },
     {
         id: "pih3_fast_4p1",
         group: "primary",
         label: "pi-H3 1.5 \u00b7 Fast 480p 3+1 Chainable (hyb25 \u00b7 cons5) \u00b7 ~75 s",
-        hint: "pi-H3 1.5 DWD 3+1 early-stop on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49): 3 steps at 864x480 (pass1_steps 3), CONSERVATIVE_v5 3D latent upscale, then 1-step DWD refine ([0.667 -> 0]) at 1280x720 on the same hot model with opt_v1_chain (chain_overlap_stab + softened feedback refs + clean Pass-1 DWD context) and chain_memory picture + context. Fast chainable preset for both fights (kunoichi ~74 s, demon_h3fight) and multi-clip skin chains (~83 s/clip). Swap pih3_base_file to H3_NSFW_PiH3_CleanB49_int8 for NSFW.",
+        hint: "pi-H3 1.5 DWD 3+1 early-stop on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49): 3 steps at 864x480 (pass1_steps 3), CONSERVATIVE_v5 3D latent upscale, then 1-step DWD refine ([0.667 -> 0]) at 1280x720 on the same hot model with opt_v1_chain (chain_overlap_stab + softened feedback refs + clean Pass-1 DWD context) and chain_memory picture + context. Spark-Attn sparse attention (ComfyUI-Spark-H3). Fast chainable preset for both fights (kunoichi ~74 s, demon_h3fight) and multi-clip skin chains (~83 s/clip). Swap pih3_base_file to H3_NSFW_PiH3_CleanB49_int8 for NSFW.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
             accel_mode: "pi-H3 (FL2VA adapter)",
@@ -219,19 +216,14 @@ export const MASTER_PRESETS = [
             pass2_resolution: "1280x720",
             pass2_engine: REFINE,
             upscaler_model: "minimax_h3_bf16_CONSERVATIVE_v5.safetensors",
-            sla_enabled: true,
-            sparse_method: "sol-attn",
-            sparse_tau: 1.3,
-            sparse_start_percent: -1,
-            sparse_dense_blocks: "auto",
-            sparse_sink: "auto",
+            ...SPARK_SPARSE,
         },
     },
     {
         id: "pih3_steppe_fast",
         group: "primary",
         label: "pi-H3 1.5 \u00b7 Fast Steppe 768p (no Pass 2) \u00b7 ~45 s",
-        hint: "pi-H3 1.5 DWD 4-step on the hyb25 base with opt_v1_chain at 672x384, exact-2x Steppe generative latent upscale (steppe_h3_video_259M_4step.safetensors, needs ComfyUI-Steppe v1.4.1+) to 1344x768, then a direct H3 video VAE decode: no Pass-2 sampling. Fast draft / preview mode, ~45 s per 15 s clip.",
+        hint: "pi-H3 1.5 DWD 4-step on the hyb25 base with opt_v1_chain at 672x384 (dense attention, no sparse patch at this size), exact-2x Steppe generative latent upscale (steppe_h3_video_259M_4step.safetensors, needs ComfyUI-Steppe v1.4.1+) to 1344x768, then a direct H3 video VAE decode: no Pass-2 sampling. Fast draft / preview mode, ~45 s per 15 s clip.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
             accel_mode: "pi-H3 (FL2VA adapter)",
@@ -245,12 +237,7 @@ export const MASTER_PRESETS = [
             pass2_resolution: "1344x768 (16:9)",
             upscaler_model: "steppe_h3_video_259M_4step.safetensors",
             pass2_engine: UPSCALE_ONLY,
-            sla_enabled: true,
-            sparse_method: "sol-attn",
-            sparse_tau: 1.3,
-            sparse_start_percent: -1,
-            sparse_dense_blocks: "auto",
-            sparse_sink: "auto",
+            sla_enabled: false,
         },
     },
     {
@@ -300,6 +287,8 @@ export function presetSelectEntries(matched, presets = MASTER_PRESETS) {
 // pass2_audio "pass 1" (set by anyflow2_uf_refine) must never stay on after leaving it for a preset that does not set pass2_audio itself.
 export const PASS2_AUDIO_RESET = { pass2_audio: "pass 2 (refined)" };
 
+export const SLA_ON_RESET = { sla_enabled: true };
+
 // What leaving a pi-H3 refine preset that is NOT UltraFrame (pih3_fast_4p1) for a non-refine preset puts back (UltraFrame has UF_EXIT_RESETS).
 export const REFINE_EXIT_RESETS = { pih3_refine_steps: 2, pih3_refine_tail: 1 };
 
@@ -308,11 +297,14 @@ export const PASS1_STEPS_RESET = { pass1_steps: 0 };
 
 export function presetValuesToApply(previous, target) {
     const leavingUf = previous && previous.values.pih3_version === UF && target.values.pih3_version !== UF;
-    const leavingSol = previous && previous.values.sparse_method === "sol-attn" && target.values.sparse_method !== "sol-attn";
+    const isSparse = (m) => m === "sol-attn" || m === "spark-attn";
+    const leavingSol = previous && isSparse(previous.values.sparse_method) && !isSparse(target.values.sparse_method);
+    // the dense presets set sla_enabled false: a target that does not set sla_enabled gets it back on
+    const leavingDense = previous && previous.values.sla_enabled === false && target.values.sla_enabled === undefined;
     const leavingP1Audio = previous && previous.values.pass2_audio === "pass 1" && target.values.pass2_audio === undefined;
     const leavingRefine = !leavingUf && previous && previous.values.pass2_engine === REFINE && target.values.pass2_engine !== REFINE;
     const leavingP1Steps = previous && previous.values.pass1_steps > 0 && !("pass1_steps" in target.values);
-    return { ...(leavingP1Steps ? PASS1_STEPS_RESET : {}), ...(leavingRefine ? REFINE_EXIT_RESETS : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
+    return { ...(leavingDense ? SLA_ON_RESET : {}), ...(leavingP1Steps ? PASS1_STEPS_RESET : {}), ...(leavingRefine ? REFINE_EXIT_RESETS : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
 }
 
 const same = (a, b) => (typeof b === "number" ? Number(a) === b : typeof b === "boolean" ? a === b : String(a) === String(b));
