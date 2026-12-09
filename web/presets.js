@@ -114,8 +114,8 @@ export const MASTER_PRESETS = [
     {
         id: "anyflow2_4p1",
         group: "primary",
-        label: "AnyFlow 2.0 \u00b7 4+1 Refine \u00b7 ~62 s",
-        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps at 608x352, LMS 3D latent upscale, then a 1-step AnyFlow 2.0 native refine ([0.605 -> 0], pass2_denoise 0.17; raise to 0.25 for the full 0.706 grid step or 0.5 for 2-step 4+2) at 1280x720 with Sol-Attn: the same model (no second load), decoded through the video VAE. ~62 s per 15 s 720p clip. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
+        label: "AnyFlow 2.0 \u00b7 4+1 Steppe 768p \u00b7 ~80 s",
+        hint: "AnyFlow 2.0 H3 Ref2VA, 4 steps at 672x384, exact-2x Steppe generative latent upscale (steppe_h3_video_259M_4step.safetensors, needs ComfyUI-Steppe v1.4.1+) to 1344x768 with zero latent resize, then a 1-step AnyFlow 2.0 native refine ([0.605 -> 0], pass2_denoise 0.17; raise to 0.25 for the full 0.706 grid step or 0.5 for 2-step 4+2) with Sol-Attn, same model (no second load), decoded through the video VAE. ~80 s per 15 s clip at 768p. For the faster LMS route pick h3_upscaler_lms_v0.1.safetensors with 608x352 -> 1280x720. Needs the NVlabs/AnyFlow anyflow2-comfyui nodes.",
         values: {
             ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: NO_RECIPE,
             accel_mode: "AnyFlow 2.0",
@@ -124,9 +124,9 @@ export const MASTER_PRESETS = [
             pdd_nfe: "4",
             turbo_sampler: "euler",
             turbo_scheduler: "simple",
-            pass1_resolution: "608x352 (16:9)",
-            pass2_resolution: "1280x720",
-            upscaler_model: UF_LMS,
+            pass1_resolution: "672x384 (16:9)",
+            pass2_resolution: "1344x768 (16:9)",
+            upscaler_model: "steppe_h3_video_259M_4step.safetensors",
             pass2_engine: "LoRA refine",
             pass2_lora: "none",
             pass2_denoise: 0.17,

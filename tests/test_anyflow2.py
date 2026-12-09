@@ -296,7 +296,13 @@ class Pass2Sigmas(unittest.TestCase):
         block = self.preset_block()
         self.assertIn("pass2_denoise: 0.17,", block)
         self.assertIn('pdd_nfe: "4"', block)
-        self.assertIn("h3_upscaler_lms_v0.1.safetensors", ENGINE_SRC + (ROOT / "web" / "presets.js").read_text(encoding="utf-8"))
+        # exact-2x Steppe: 672x384 -> steppe_h3_video_259M_4step -> 1344x768
+        for needle in ('pass1_resolution: "672x384 (16:9)"', 'pass2_resolution: "1344x768 (16:9)"',
+                       'upscaler_model: "steppe_h3_video_259M_4step.safetensors"', "pass2_steps: 4", 'pass2_engine: "LoRA refine"', 'pass2_lora: "none"'):
+            self.assertIn(needle, block)
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))
+        self.assertIn("steppe_h3_video_259M_4step.safetensors", fixture["upscaler_model"]["options"])
+        self.assertEqual(ns_steppe()("steppe_h3_video_259M_4step.safetensors"), True)
         e = self.engine()
         e.pass2_lora = None
         tail = e._pass2_sigmas(None, 0.17)
@@ -948,6 +954,14 @@ class FakeShape:
 
     def unsqueeze(self, dim):
         return FakeShape(1, *self.shape, dtype=self.dtype)
+
+
+def ns_steppe():
+    tree = ast.parse(ENGINE_SRC)
+    ns = {"os": __import__("os")}
+    exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_is_steppe_upscaler"], type_ignores=[]),
+                 "pdd_pure_engine.py", "exec"), ns)
+    return ns["_is_steppe_upscaler"]
 
 
 class SteppeUpscalerRouting(unittest.TestCase):

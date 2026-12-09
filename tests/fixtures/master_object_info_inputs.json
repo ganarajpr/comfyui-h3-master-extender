@@ -22,7 +22,8 @@
    "minimax_h3_bf16_CONSERVATIVE_v5.safetensors",
    "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
    "minimax_h3_latent_upscaler_3d_fp16.safetensors",
-   "zz_actiongraft_eval\\1a725cc9e475b94bc70c7845\\3238947b064f6b7ae65d997cfec2645cbea05fe2086c725f3f595f0064de02d5\\minimax_h3_bf16_CONSERVATIVE_v5.safetensors"
+   "zz_actiongraft_eval\\1a725cc9e475b94bc70c7845\\3238947b064f6b7ae65d997cfec2645cbea05fe2086c725f3f595f0064de02d5\\minimax_h3_bf16_CONSERVATIVE_v5.safetensors",
+   "steppe_h3_video_259M_4step.safetensors"
   ]
  },
  "run_mode": {

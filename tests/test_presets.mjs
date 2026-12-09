@@ -19,7 +19,7 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     uf_fast_3p1: "UltraFrame · Fast (3+1) · ~62 s",
     pika_uf_refine: "Pika + UltraFrame Refine (6+1) · ~68 s",
     anyflow2_uf_refine: "AnyFlow 2.0 + UltraFrame Refine (4+1)",
-    anyflow2_4p1: "AnyFlow 2.0 · 4+1 Refine · ~62 s",
+    anyflow2_4p1: "AnyFlow 2.0 · 4+1 Steppe 768p · ~80 s",
     anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
     pih3_opt_v1_clean: "pi-H3 1.5 · 720p Chainable (hyb25 · opt_v1_chain) · ~105 s",
     pih3_fast_4p1: "pi-H3 1.5 · Fast 480p 3+1 Chainable (hyb25 · cons5) · ~75 s",
@@ -182,13 +182,15 @@ const af41 = byId("anyflow2_4p1");
 assert.deepEqual(af41.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0, pih3_version: "1.0 DWD", pih3_recipe: "stock (adapter as shipped)",
     accel_mode: "AnyFlow 2.0", turbo_lora: ANYFLOW2, turbo_lora_strength: 1, pdd_nfe: "4", turbo_sampler: "euler", turbo_scheduler: "simple",
-    pass1_resolution: "608x352 (16:9)", pass2_resolution: "1280x720", upscaler_model: "h3_upscaler_lms_v0.1.safetensors",
+    pass1_resolution: "672x384 (16:9)", pass2_resolution: "1344x768 (16:9)", upscaler_model: "steppe_h3_video_259M_4step.safetensors",
     pass2_engine: "LoRA refine", pass2_lora: "none", pass2_denoise: 0.17, pass2_steps: 4,
     sla_enabled: true, sparse_method: "sol-attn", sparse_tau: 1, sparse_start_percent: 0, sparse_dense_blocks: "0, 1", sparse_sink: "exact_kv_and_rows",
 }, "anyflow2_4p1 values");
-assert.equal(af41.values.upscaler_model, "h3_upscaler_lms_v0.1.safetensors", "the LMS upscaler is unchanged");
+assert.equal(af41.values.upscaler_model, "steppe_h3_video_259M_4step.safetensors", "Steppe exact-2x upscaler");
+assert.equal(af41.values.pass2_resolution, "1344x768 (16:9)");
+assert.equal(af41.values.pass1_resolution, "672x384 (16:9)", "exact half of pass 2: 672x384 -> 1344x768, no latent resize");
 assert(af41.values.pass2_denoise < 0.25 && af41.values.pass2_denoise > 0, "pass2_denoise is below the one-step grid point 0.25 (continuous sub-tail)");
-assert(af41.hint.includes("[0.605 -> 0]") && af41.hint.includes("pass2_denoise 0.17") && af41.hint.includes("0.25") && af41.hint.includes("0.5 for 2-step 4+2") && af41.hint.includes("~62 s") && !af41.hint.includes("\n"));
+assert(af41.hint.includes("[0.605 -> 0]") && af41.hint.includes("pass2_denoise 0.17") && af41.hint.includes("0.25") && af41.hint.includes("0.5 for 2-step 4+2") && af41.hint.includes("~80 s") && af41.hint.includes("672x384") && af41.hint.includes("1344x768") && af41.hint.includes("ComfyUI-Steppe v1.4.1+") && af41.hint.includes("steppe_h3_video_259M_4step.safetensors") && af41.hint.includes("h3_upscaler_lms_v0.1.safetensors") && !af41.hint.includes("\n"));
 for (const p of MASTER_PRESETS) {
     if (p.id === af41.id) continue;
     // round trip in both directions lands exactly on the target
