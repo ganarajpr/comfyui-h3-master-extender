@@ -2970,6 +2970,15 @@ def _spark_dense_layers(dense_blocks):
     return len(parts) if parts == list(range(len(parts))) else 0
 
 
+def _core_supports_spark_attn(native):
+    """True when core's BlockSparseAttention (ComfyUI >= 0.48) has the spark-attn selection: its apply_block_sparse_attention takes `spark_attn`."""
+    try:
+        fn = getattr(sys.modules.get(getattr(native, "__module__", "")), "apply_block_sparse_attention", None)
+        return fn is not None and "spark_attn" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def vram_keep_models(loaded_models, model_patcher):
     """The loaded models a sampling pass must NOT evict: the sampling patcher, any CLONE of it (pass 1 and pass 2 usually share one
     underlying MiniMaxH3: a clone's `lm.model is model_patcher` is False, yet evicting it re-stages ~20 GB), and the additional models
@@ -4620,7 +4629,52 @@ class MasterEngine:
         return model
 
     def _apply_spark_attention(self, model, sparsity=None):
-        """sparse_method spark-attn: ComfyUI-Spark-H3 block-sparse attention (the closest to dense for MiniMax-H3) with Lakonik's "speed"
+        """sparse_method spark-attn: core's native BlockSparseAttention (ComfyUI >= 0.48) when it has the spark-attn selection, else the
+        ComfyUI-Spark-H3 custom node, else dense."""
+        native = nodes.NODE_CLASS_MAPPINGS.get("BlockSparseAttention")
+        if native is not None and _core_supports_spark_attn(native):
+            return self._apply_native_spark_attention(native, model, sparsity)
+        return self._apply_spark_custom_node(model, sparsity)
+
+    def _apply_native_spark_attention(self, native, model, sparsity=None):
+        """spark-attn on core's BlockSparseAttention. keep_percent = (1 - sparsity) * 100 (sla_sparsity, or the pass-2 override), clamped
+        0.5..95. Conditioning rows stay dense and exact (sink exact_kv_and_rows, the old target-video scope) unless the panel sink or the
+        H3_SPARK_SCOPE A/B hook says otherwise. Any error: dense."""
+        try:
+            sp = float(self.sla_sparsity if sparsity is None else sparsity)
+            keep_percent = max(0.5, min(95.0, (1.0 - sp) * 100.0))
+            start = float(getattr(self, "sparse_start_percent", -1.0) or 0.0)
+            start = min(1.0, start) if start > 0.0 else 0.0
+            blocks = str(getattr(self, "sparse_dense_blocks", "auto") or "").strip()
+            blocks = "" if blocks.lower() == "auto" else blocks
+            sink = getattr(self, "sparse_sink", None)
+            sink = "exact_kv_and_rows" if sink is None or str(sink) == "auto" else str(sink)
+            scope = os.environ.get("H3_SPARK_SCOPE", "").strip().lower()
+            if scope == "joint-video":
+                sink = "text_and_audio"
+            elif scope == "target-video":
+                sink = "exact_kv_and_rows"
+            elif scope:
+                _LOG.warning("H3_SPARK_SCOPE=%r ignored (expected one of target-video/joint-video)", scope)
+            if os.environ.get("H3_SPARK_TAIL_GRANULARITY", "").strip():
+                _LOG.warning("H3_SPARK_TAIL_GRANULARITY ignored: core's native spark-attn has no tail granularity option")
+            res = native.execute(
+                model, selection={"selection": "spark-attn", "keep_percent": keep_percent},
+                start_percent=start, end_percent=1.0, dense_blocks=blocks, min_tokens=self.SPARSE_MIN_TOKENS,
+                extra_tokens=0, sink_conditioning=sink, verbose=False)
+            out = _safe_get_output(res, 0, "model")
+            if out is None:
+                raise RuntimeError("core BlockSparseAttention returned no model")
+            _LOG.info("Sparse attention (core BlockSparseAttention, spark-attn): keep=%.1f%% (sparsity %.2f), dense before %.0f%%, "
+                      "dense_blocks '%s', sink %s, min_tokens %d, dense fall-through = %s", keep_percent, sp, start * 100, blocks, sink,
+                      self.SPARSE_MIN_TOKENS, self.attention_backend)
+            return out
+        except Exception as exc:
+            _LOG.warning("Core spark-attn could not be applied (%s); continuing dense", exc)
+            return model
+
+    def _apply_spark_custom_node(self, model, sparsity=None):
+        """Fallback for cores without spark-attn: ComfyUI-Spark-H3 block-sparse attention (the closest to dense for MiniMax-H3) with Lakonik's "speed"
         settings, on the node built for this GPU's SM. The kept fraction follows the panel: topk_ratio = 1 - sparsity (sla_sparsity, or the
         pass-2 override), so 0.90 -> 0.10, 0.85 -> 0.15, 0.80 -> 0.20. Not installed / wrong GPU / any error: dense."""
         name, cls = _resolve_spark_node()

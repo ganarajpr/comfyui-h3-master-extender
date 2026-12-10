@@ -1305,8 +1305,157 @@ class UpscaleOnlyPass2Engine(unittest.TestCase):
         self.assertIn('const UPSCALE_ONLY = "upscale only (no Pass 2)";', preset)
 
 
+class NativeSparkAttention(unittest.TestCase):
+    """sparse_method spark-attn on core >= 0.48's BlockSparseAttention; falls back to ComfyUI-Spark-H3, then dense."""
+    MOD = "fake_core_nodes_sparse_attention"
+
+    def setUp(self):
+        self._env = {k: os.environ.pop(k, None) for k in ("H3_SPARK_SCOPE", "H3_SPARK_TAIL_GRANULARITY")}
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        for k, v in self._env.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+        sys.modules.pop(self.MOD, None)
+
+    def make(self, spark=True, with_custom=False, raises=False, ret="native"):
+        calls = []
+        mod = types.ModuleType(self.MOD)
+        if spark:
+            mod.apply_block_sparse_attention = lambda model, selection, spark_attn=None: model
+        else:
+            mod.apply_block_sparse_attention = lambda model, selection: model
+        sys.modules[self.MOD] = mod
+
+        class Native:
+            @classmethod
+            def execute(cls, model, **kw):
+                calls.append((model, kw))
+                if raises:
+                    raise RuntimeError("boom")
+                return (ret,)
+        Native.__module__ = self.MOD
+        custom_calls = []
+        mappings = {"BlockSparseAttention": Native}
+        if with_custom:
+            mappings["MiniMaxH3SparkAttentionSM120"] = type("C", (), {"patch": lambda s_, model, **kw: (custom_calls.append(kw), ("custom",))[1]})
+        torch_stub = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True, get_device_capability=lambda: (12, 0)))
+        ns = _engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS=mappings), "torch": torch_stub, "os": os, "inspect": inspect})
+        tree = ast.parse(ENGINE_SRC)
+        wanted = [n for n in tree.body if (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("SPARK_NODES_BY_CAPABILITY", "SPARK_SPEED_SETTINGS"))
+                  or (isinstance(n, ast.FunctionDef) and n.name in ("_resolve_spark_node", "_spark_dense_layers", "_core_supports_spark_attn"))]
+        exec(compile(ast.Module(body=wanted, type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
+        return ns, calls, custom_calls
+
+    def engine(self, ns, **attrs):
+        Engine = _methods(ns, "_apply_spark_attention", "_apply_native_spark_attention", "_apply_spark_custom_node", "_apply_sla", "_pass2_sla_override")
+        e = Engine()
+        e.SPARSE_MIN_TOKENS, e.attention_backend, e.sparse_sink = 12288, "comfy kitchen attention", None
+        e.sla_enabled, e.sparse_method, e.sparse_start_percent, e.sparse_dense_blocks = True, "spark-attn", -1.0, "auto"
+        e.pass2_sla_sparsity, e.sla_sparsity = 0.0, 0.9
+        for k, v in attrs.items():
+            setattr(e, k, v)
+        return e
+
+    def test_exact_call_and_log_line(self):
+        ns, calls, _ = self.make()
+        with self.assertLogs("test_anyflow2", level="INFO") as logs:
+            out = self.engine(ns, sla_sparsity=0.95)._apply_sla("MODEL")
+        self.assertEqual(out, "native")
+        model, kw = calls[0]
+        self.assertEqual(model, "MODEL")
+        self.assertEqual(kw["selection"]["selection"], "spark-attn")
+        self.assertEqual({k: v for k, v in kw.items() if k != "selection"},
+                         dict(start_percent=0.0, end_percent=1.0, dense_blocks="", min_tokens=12288, extra_tokens=0,
+                              sink_conditioning="exact_kv_and_rows", verbose=False))
+        self.assertAlmostEqual(kw["selection"]["keep_percent"], 5.0)
+        self.assertEqual(logs.output[-1].split(":", 2)[2],
+                         "Sparse attention (core BlockSparseAttention, spark-attn): keep=5.0% (sparsity 0.95), dense before 0%, dense_blocks '', "
+                         "sink exact_kv_and_rows, min_tokens 12288, dense fall-through = comfy kitchen attention")
+
+    def test_keep_percent_mapping_and_pass2_override(self):
+        for sparsity, keep in ((0.90, 10.0), (0.95, 5.0), (0.8, 20.0), (0.999, 0.5), (0.0, 95.0), (-1.0, 95.0)):
+            ns, calls, _ = self.make()
+            self.engine(ns, sla_sparsity=sparsity)._apply_sla("M")
+            self.assertAlmostEqual(calls[0][1]["selection"]["keep_percent"], keep, msg=str(sparsity))
+        ns, calls, _ = self.make()
+        e = self.engine(ns, sla_sparsity=0.95, pass2_sla_sparsity=0.9)
+        e._apply_sla("P2", sparsity=e._pass2_sla_override())
+        self.assertAlmostEqual(calls[0][1]["selection"]["keep_percent"], 10.0)
+
+    def test_start_percent_dense_blocks_and_sink(self):
+        ns, calls, _ = self.make()
+        self.engine(ns, sparse_start_percent=0.25, sparse_dense_blocks="0, 1", sparse_sink="text_and_audio")._apply_sla("M")
+        kw = calls[0][1]
+        self.assertEqual((kw["start_percent"], kw["dense_blocks"], kw["sink_conditioning"], kw["extra_tokens"]), (0.25, "0, 1", "text_and_audio", 0))
+        for start in (-1.0, 0.0, None):
+            ns, calls, _ = self.make()
+            self.engine(ns, sparse_start_percent=start, sparse_dense_blocks="AUTO", sparse_sink="auto")._apply_sla("M")
+            self.assertEqual((calls[0][1]["start_percent"], calls[0][1]["dense_blocks"], calls[0][1]["sink_conditioning"]), (0.0, "", "exact_kv_and_rows"))
+
+    def test_scope_env_hook_and_ignored_tail_granularity(self):
+        for env, want in (("joint-video", "text_and_audio"), ("target-video", "exact_kv_and_rows"), (" JOINT-VIDEO ", "text_and_audio")):
+            os.environ["H3_SPARK_SCOPE"] = env
+            ns, calls, _ = self.make()
+            self.engine(ns)._apply_sla("M")
+            self.assertEqual(calls[0][1]["sink_conditioning"], want, env)
+        os.environ["H3_SPARK_SCOPE"] = "target-video"
+        ns, calls, _ = self.make()
+        self.engine(ns, sparse_sink="text_and_audio")._apply_sla("M")
+        self.assertEqual(calls[0][1]["sink_conditioning"], "exact_kv_and_rows")
+        os.environ["H3_SPARK_SCOPE"] = "nonsense"
+        ns, calls, _ = self.make()
+        with self.assertLogs("test_anyflow2", level="WARNING") as logs:
+            self.engine(ns)._apply_sla("M")
+        self.assertIn("H3_SPARK_SCOPE='nonsense' ignored", logs.output[0])
+        self.assertEqual(calls[0][1]["sink_conditioning"], "exact_kv_and_rows")
+        os.environ.pop("H3_SPARK_SCOPE")
+        os.environ["H3_SPARK_TAIL_GRANULARITY"] = "block"
+        ns, calls, _ = self.make()
+        with self.assertLogs("test_anyflow2", level="WARNING") as logs:
+            self.engine(ns)._apply_sla("M")
+        self.assertIn("H3_SPARK_TAIL_GRANULARITY ignored", logs.output[0])
+        self.assertEqual(len(calls), 1)
+
+    def test_native_is_preferred_over_the_custom_node(self):
+        ns, calls, custom = self.make(with_custom=True)
+        self.assertEqual(self.engine(ns)._apply_sla("M"), "native")
+        self.assertEqual((len(calls), len(custom)), (1, 0))
+
+    def test_core_without_spark_falls_back_to_the_custom_node(self):
+        ns, calls, custom = self.make(spark=False, with_custom=True)
+        with self.assertLogs("test_anyflow2", level="INFO") as logs:
+            self.assertEqual(self.engine(ns)._apply_sla("M"), "custom")
+        self.assertEqual((len(calls), len(custom)), (0, 1))
+        self.assertEqual(custom[0]["topk_ratio"], 0.1)
+        self.assertIn("Sparse attention (Spark-H3 MiniMaxH3SparkAttentionSM120)", logs.output[-1])
+
+    def test_dense_when_neither_is_available(self):
+        ns, calls, _ = self.make(spark=False)
+        with self.assertLogs("test_anyflow2", level="WARNING") as logs:
+            self.assertEqual(self.engine(ns)._apply_sla("MODEL"), "MODEL")
+        self.assertIn("ComfyUI-Spark-H3", logs.output[0])
+        self.assertEqual(calls, [])
+
+    def test_native_errors_continue_dense(self):
+        ns, _, custom = self.make(raises=True, with_custom=True)
+        with self.assertLogs("test_anyflow2", level="WARNING") as logs:
+            self.assertEqual(self.engine(ns)._apply_sla("MODEL"), "MODEL")
+        self.assertIn("continuing dense", logs.output[0])
+        self.assertEqual(custom, [])
+        ns, _, _ = self.make(ret=None)
+        with self.assertLogs("test_anyflow2", level="WARNING"):
+            self.assertEqual(self.engine(ns)._apply_sla("MODEL"), "MODEL")
+
+    def test_tooltip_mentions_native_core(self):
+        self.assertIn("core's native BlockSparseAttention (ComfyUI >= 0.48", NODE_SRC)
+        self.assertIn("falls back to the ComfyUI-Spark-H3 custom node", NODE_SRC)
+
+
 class SparkAttention(unittest.TestCase):
-    """sparse_method spark-attn: ComfyUI-Spark-H3, one node per GPU SM, Lakonik's speed settings, dense when unavailable."""
+    """sparse_method spark-attn: the custom-node fallback (core without spark-attn): ComfyUI-Spark-H3, one node per GPU SM, Lakonik's speed settings, dense when unavailable."""
     EXPECTED = dict(steps=20, warmup_mode="warmup_ratio", warmup_ratio=0.0, warmup_steps=0, topk_mode="topk_ratio", topk_ratio=0.1, topk_blocks=228,
                     dense_layers=0, min_tokens=12288, strict=False, dense_backend="inherit", tail_granularity="query", reblock_layout="q_reuse_k",
                     sparse_scope="target-video", producer_chunk=16384, chunk_path="none", mode="speed")
@@ -1326,13 +1475,14 @@ class SparkAttention(unittest.TestCase):
         ns = _engine_ns({"nodes": types.SimpleNamespace(NODE_CLASS_MAPPINGS=mappings), "torch": torch_stub, "os": os, "inspect": inspect})
         tree = ast.parse(ENGINE_SRC)
         wanted = [n for n in tree.body if (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("SPARK_NODES_BY_CAPABILITY", "SPARK_SPEED_SETTINGS"))
-                  or (isinstance(n, ast.FunctionDef) and n.name in ("_resolve_spark_node", "_spark_dense_layers"))]
+                  or (isinstance(n, ast.FunctionDef) and n.name in ("_resolve_spark_node", "_spark_dense_layers", "_core_supports_spark_attn"))]
         exec(compile(ast.Module(body=wanted, type_ignores=[]), "pdd_pure_engine.py", "exec"), ns)
         return ns, calls
 
     def engine(self, ns, **attrs):
-        Engine = _methods(ns, "_apply_spark_attention", "_apply_sla", "_pass2_sla_override")
+        Engine = _methods(ns, "_apply_spark_attention", "_apply_native_spark_attention", "_apply_spark_custom_node", "_apply_sla", "_pass2_sla_override")
         e = Engine()
+        e.SPARSE_MIN_TOKENS, e.attention_backend, e.sparse_sink = 12288, "comfy kitchen attention", None
         e.sla_enabled, e.sparse_method, e.sparse_start_percent, e.sparse_dense_blocks = True, "spark-attn", -1.0, "auto"
         e.pass2_sla_sparsity = 0.0
         e.sla_sparsity = 0.9                                                    # the node default: 90% sparse
