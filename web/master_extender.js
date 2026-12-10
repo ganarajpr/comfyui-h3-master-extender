@@ -1,7 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { createProjectControls } from "./master_projects.js";
-import { migrateSavedValues, tstOffForSavedValues, chainMemoryOffForSavedValues, HYPERFLOW_WIDGETS, DUAL_WIDGETS, DUAL_MODE, isHyperflowMode, dualWidgetValue, hyperflowWidgetValue, normalizeReasoningBudget, pass2ChunkWhenValue, pass2SlaSparsityValue, pass2SchedulerValue, pass2AudioValue, flashStepsValue, flashFileValue, flashLoraValue, flashLoraStrengthValue, handoffStepValue, pih3StepsValue, pih3BaseFileValue, pih3RecipeValue, pass2EngineValue, cacheClipsValue, PASS2_ENGINE_PIH3, pih3RefineStepsValue, pih3RefineTailValue, visibleAccelModes, pass1CfgValue, cfgStepsValue, cfgHandoffStepsValue, negativePromptValue, diversityLoraValue, diversityStrengthValue, diversityStepsValue } from "./widget_migration.js";
+import { migrateSavedValues, tstOffForSavedValues, chainMemoryOffForSavedValues, HYPERFLOW_WIDGETS, DUAL_WIDGETS, DUAL_MODE, isHyperflowMode, dualWidgetValue, hyperflowWidgetValue, normalizeReasoningBudget, pass2ChunkWhenValue, pass2SlaSparsityValue, pass2SchedulerValue, pass2AudioValue, flashStepsValue, flashFileValue, flashLoraValue, flashLoraStrengthValue, handoffStepValue, pih3StepsValue, pih3BaseFileValue, pih3RecipeValue, pass2EngineValue, cacheClipsValue, PASS2_ENGINE_PIH3, pih3RefineStepsValue, pih3RefineTailValue, visibleAccelModes, pass1CfgValue, cfgStepsValue, cfgHandoffStepsValue, negativePromptValue, diversityLoraValue, diversityStrengthValue, diversityStepsValue, renderBackendValue, telaAttnValue } from "./widget_migration.js";
 
 // Optional: if presets.js fails to load the panel simply has no Preset row.
 let presetsMod = null;
@@ -526,6 +526,11 @@ function repairDualWidgets(node, defaults) {
     if (divStrength) divStrength.value = diversityStrengthValue(divStrength.value);
     const divSteps = node.widgets?.find(x => x.name === "diversity_steps");
     if (divSteps) divSteps.value = diversityStepsValue(divSteps.value);
+    // render_backend / tela_attn (appended after ref_codec_prune): a workflow saved before them loads with auto (tela) / fp4.
+    const renderBackend = node.widgets?.find(x => x.name === "render_backend");
+    if (renderBackend) renderBackend.value = renderBackendValue(renderBackend.value, comboValues(renderBackend));
+    const telaAttn = node.widgets?.find(x => x.name === "tela_attn");
+    if (telaAttn) telaAttn.value = telaAttnValue(telaAttn.value, comboValues(telaAttn));
 }
 
 // A workflow saved before TST existed has no value for tst_tau (its values stop at tst_enabled's slot, which holds master_ui's ""
@@ -1563,6 +1568,10 @@ app.registerExtension({
             }
 
             function buildPerformance(wrap) {
+                if (W("render_backend")) wrap.appendChild(uiRow("render backend", bindSelect("render_backend"),
+                    { hint: "auto (tela): Sfumato's tela CLI renders every run it supports (single-pass pi-H3 1.5 DWD, Turbo LoRA, AnyFlow 2.0 .safetensors) and ComfyUI renders the rest. tela: the same, but a run tela cannot do stops with the reason. comfyui: never use tela. Needs the tela binary (TELA_BIN, PATH or %LOCALAPPDATA%\\tela\\bin)." }));
+                if (W("tela_attn") && getW("render_backend", "auto (tela)") !== "comfyui") wrap.appendChild(uiRow("tela attention", bindSelect("tela_attn"),
+                    { indent: true, hint: "Attention precision inside tela. fp4 needs a Blackwell GPU (SM120) and falls back to fp8 on older cards." }));
                 wrap.appendChild(uiRow("attention", bindSelect("attention_backend", { render: (v) => String(v).replace(" attention", "") })));
                 wrap.appendChild(uiRow("sparse attention (SLA)", bindToggle("sla_enabled")));
                 if (getW("sla_enabled", false)) {

@@ -1232,15 +1232,6 @@
  "cache_clips": {
   "type": "BOOLEAN"
  },
- "time_gate_json": {
-  "type": "STRING"
- },
- "pih3_adapter_json": {
-  "type": "STRING"
- },
- "clips_in": {
-  "type": "STRING"
- },
  "pih3_version": {
   "options": [
    "1.0 DWD",
@@ -1283,5 +1274,28 @@
  },
  "ref_codec_prune": {
   "type": "BOOLEAN"
+ },
+ "render_backend": {
+  "options": [
+   "auto (tela)",
+   "tela",
+   "comfyui"
+  ]
+ },
+ "tela_attn": {
+  "options": [
+   "fp4",
+   "fp8",
+   "int8"
+  ]
+ },
+ "time_gate_json": {
+  "type": "STRING"
+ },
+ "pih3_adapter_json": {
+  "type": "STRING"
+ },
+ "clips_in": {
+  "type": "STRING"
  }
 }

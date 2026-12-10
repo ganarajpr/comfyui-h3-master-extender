@@ -377,3 +377,25 @@ console.log("legacy HyperFlow layout migration ok");
     assert.equal(chainMemoryOffForSavedValues(names, undefined), false, "no saved values (a new node): keep the default");
     assert.equal(chainMemoryOffForSavedValues(["a"], ["x"]), false, "a node without the input");
 }
+
+// render_backend / tela_attn are appended after ref_codec_prune: master_ui's "" or nothing in those slots loads as the defaults.
+{
+    const { renderBackendValue, telaAttnValue, RENDER_BACKENDS, TELA_ATTN_MODES } = await import("../web/widget_migration.js");
+    assert.deepEqual(RENDER_BACKENDS, ["auto (tela)", "tela", "comfyui"]);
+    assert.deepEqual(TELA_ATTN_MODES, ["fp4", "fp8", "int8"]);
+    for (const v of ["", undefined, null, 7, true, "nonsense", {}]) {
+        assert.equal(renderBackendValue(v), "auto (tela)", `render_backend ${JSON.stringify(v)}`);
+        assert.equal(telaAttnValue(v), "fp4", `tela_attn ${JSON.stringify(v)}`);
+    }
+    for (const v of RENDER_BACKENDS) assert.equal(renderBackendValue(v, RENDER_BACKENDS), v);
+    for (const v of TELA_ATTN_MODES) assert.equal(telaAttnValue(v, TELA_ATTN_MODES), v);
+    assert.equal(renderBackendValue("tela", ["comfyui"]), "auto (tela)", "a value the node does not offer falls back");
+    // no saved example workflow loses a widget value to the new inputs: they are not in any saved node, so they are filled from the defaults
+    for (const file of workflows) {
+        const node = JSON.parse(fs.readFileSync(new URL(`../example_workflows/${file}`, import.meta.url), "utf8")).nodes.find(n => n.type === "MiniMaxH3MasterExtender");
+        const names = node.inputs.filter(i => i.widget).map(i => i.name);
+        assert(!names.includes("render_backend") && !names.includes("tela_attn"), `${file}: predates the tela inputs`);
+        assert.equal(names.length + 1, node.widgets_values.length, `${file}: saved widget values line up with the saved inputs`);
+    }
+}
+console.log("tela widget migration ok");

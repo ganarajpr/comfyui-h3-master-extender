@@ -51,6 +51,7 @@ except Exception:  # static tests outside ComfyUI
     folder_paths = None
 
 from . import vram_release
+from .tela_engine import probe_media as _probe_media
 from .motion_context_ram import (
     FPS,
     _audio_exact_frames,
@@ -3276,6 +3277,12 @@ def _ensure_ref2va_final_segment_cache(
     if _final_segment_cache_meta_matches(desc, profile, adjustment, path):
         return manifest, path, False
 
+    if desc.get("source") == "tela":     # TELA_SEGMENT_SOURCE (a literal: tests exec this function on its own)
+        manifest = _ensure_tela_final_segment_cache(
+            data_path, manifest_path, manifest, idx, desc, ffmpeg, profile, adjustment, path
+        )
+        return manifest, path, False
+
     x2 = _profile_is_x2(profile)
     if x2:
         decoded_video = None
@@ -4244,6 +4251,230 @@ def cache_full_batch_ref2va_segment(
             pass
 
 
+# -----------------------------------------------------------------------------
+# Segments rendered outside ComfyUI (the tela backend): decoded MP4 + PCM, no latent.
+# -----------------------------------------------------------------------------
+
+TELA_SEGMENT_SOURCE = "tela"
+# A tela segment has no latent. The chain file still needs the descriptor fields every cache path reads
+# (video / audio offsets, segment_end), so a 1-element placeholder is written in their place; nothing decodes it.
+_PLACEHOLDER_VIDEO_SHAPE = (1, 1, 1, 1, 1)
+_PLACEHOLDER_AUDIO_SHAPE = (1, 1, 1)
+
+
+def _read_last_frame_tensor(ffmpeg, mp4_path, width, height, frames):
+    """The last frame of an MP4 as a (1, H, W, 3) float32 tensor in 0..1, the layout _load_guide_frame returns."""
+    cmd = [
+        str(ffmpeg), "-hide_banner", "-loglevel", "error", "-i", str(mp4_path), "-map", "0:v:0",
+        "-vf", f"select=eq(n\\,{int(frames) - 1})", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ]
+    proc = subprocess.run(cmd + ["-fps_mode", "passthrough"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    expected = int(width) * int(height) * 3
+    if proc.returncode != 0 or len(proc.stdout) < expected:
+        # Builds without -fps_mode.
+        proc = subprocess.run(cmd + ["-vsync", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0 or len(proc.stdout) < expected:
+        raise RuntimeError("tela segment: could not read the last frame: " + proc.stderr.decode("utf-8", "replace")[-300:])
+    arr = np.frombuffer(proc.stdout[:expected], dtype=np.uint8).reshape(1, int(height), int(width), 3)
+    return torch.from_numpy(arr.astype(np.float32) / 255.0)
+
+
+def _read_segment_pcm(ffmpeg, mp4_path, sample_rate, channels, frames, fps):
+    """Decoded stereo float32 PCM of an MP4 as a (1, 2, N) tensor; silence of the clip's length when it has no audio."""
+    samples = int(round(float(frames) / float(fps) * int(sample_rate)))
+    cmd = [
+        str(ffmpeg), "-hide_banner", "-loglevel", "error", "-i", str(mp4_path), "-map", "0:a:0",
+        "-f", "f32le", "-ac", str(int(channels)), "-ar", str(int(sample_rate)), "pipe:1",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0 or not proc.stdout:
+        return torch.zeros((1, int(channels), samples), dtype=torch.float32)
+    data = np.frombuffer(proc.stdout, dtype="<f4")
+    data = data[: (data.size // int(channels)) * int(channels)].reshape(-1, int(channels)).T
+    # Exactly frames / fps of audio: AAC padding past the last frame is cut, a short track is padded with silence, so
+    # the cached PCM never drifts against the cached video.
+    if data.shape[1] > samples:
+        data = data[:, :samples]
+    elif data.shape[1] < samples:
+        data = np.pad(data, ((0, 0), (0, samples - data.shape[1])))
+    return torch.from_numpy(np.ascontiguousarray(data)).unsqueeze(0)
+
+
+def _normalize_segment_video(ffmpeg, source, target, passthrough=False):
+    """Video-only H.264 yuv420p copy of ``source`` so every cached segment concatenates with stream copy."""
+    cmd = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-i", str(source), "-map", "0:v:0", "-an"]
+    if passthrough:
+        cmd += ["-c:v", "copy"]
+    else:
+        cmd += _h264_encode_args(ffmpeg, 16, "fast", force_cpu=True)
+    cmd += ["-movflags", "+faststart", str(target)]
+    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        raise RuntimeError("tela segment: video encode failed: " + proc.stderr.decode("utf-8", "replace")[-400:])
+
+
+def store_predecoded_mp4_segment(
+    data_path,
+    manifest_path,
+    clip_index,
+    mp4_path,
+    fps,
+    export_profile=None,
+    trim_frames=0,
+    *,
+    validated=False,
+    computed=False,
+    video_passthrough=False,
+):
+    """Cache one finished MP4 (video + audio) as chain segment ``clip_index`` with no VAE and no latent.
+
+    Writes what a decoded Ref2VA segment has: the neutral H.264 ``decoded_mp4_blob``, the decoded stereo PCM in the
+    primary audio cache, the last frame as the guide frame, and (with ``export_profile``) the exact-final sidecar. The
+    descriptor carries ``source = "tela"`` and a 1-element placeholder where the latent would be, so Final Decode, the
+    live preview and the cache-reuse paths treat it like any decoded clip. A segment already stored at ``clip_index``
+    (and everything after it) is replaced.
+
+    ``video_passthrough`` stores the MP4's video stream as it is (use it for files this pack already encoded as
+    H.264 yuv420p); otherwise the video is re-encoded once to the cache's neutral H.264.
+    Returns ``(manifest, info)``; info has ``frames`` and ``last_frame`` ((1, H, W, 3) float32).
+    """
+    data_path = Path(data_path)
+    manifest_path = Path(manifest_path)
+    idx = int(clip_index)
+    manifest = _load_manifest_from_paths(data_path, manifest_path)
+    if manifest is None:
+        raise FileNotFoundError("tela segment: the chain manifest does not exist.")
+    segments = [dict(x) for x in manifest.get("segments", [])]
+    if idx < 0 or idx > len(segments):
+        raise IndexError(f"tela segment: clip {idx + 1} cannot be stored after {len(segments)} cached clip(s).")
+    if idx < len(segments):
+        manifest = _truncate_chain(data_path, manifest_path, manifest, idx)
+        segments = [dict(x) for x in manifest.get("segments", [])]
+
+    ffmpeg = _find_ffmpeg()
+    info = _probe_media(ffmpeg, mp4_path)
+    frames = int(info["frames"])
+    if frames <= 0 or info["width"] <= 0 or info["height"] <= 0:
+        raise ValueError(f"tela segment: {Path(mp4_path).name} has no video frames.")
+    trim = 0 if idx == 0 else int(trim_frames)
+    if trim < 0 or trim >= frames:
+        raise ValueError(f"tela segment: trim_frames={trim} is invalid for a {frames}-frame clip.")
+
+    # Every clip in a chain shares the first clip's audio format.
+    sample_rate, channels = 0, 2
+    for desc in segments:
+        meta = desc.get("decoded_audio")
+        if isinstance(meta, dict) and meta.get("sample_rate"):
+            sample_rate = int(meta["sample_rate"])
+            break
+    sample_rate = sample_rate or int(info["sample_rate"]) or 32000
+    wave = _read_segment_pcm(ffmpeg, mp4_path, sample_rate, channels, frames, fps)
+    last_frame = _read_last_frame_tensor(ffmpeg, mp4_path, info["width"], info["height"], frames)
+
+    root = _ensure_cache_root()
+    temp_mp4 = root / f"_tela_segment_{idx}_{uuid.uuid4().hex[:8]}.mp4"
+    try:
+        _normalize_segment_video(ffmpeg, mp4_path, temp_mp4, passthrough=bool(video_passthrough))
+        placeholder_video = torch.zeros(_PLACEHOLDER_VIDEO_SHAPE, dtype=torch.uint8)
+        placeholder_audio = torch.zeros(_PLACEHOLDER_AUDIO_SHAPE, dtype=torch.uint8)
+        _ensure_data_file(data_path)
+        with open(data_path, "ab", buffering=0) as f:
+            video_spec = _write_tensor_raw(f, placeholder_video)
+            audio_spec = _write_tensor_raw(f, placeholder_audio)
+            latent_end = int(f.tell())
+            blob_spec = _write_blob_raw(f, temp_mp4)
+            segment_end = int(f.tell())
+            f.flush()
+            os.fsync(f.fileno())
+        audio_path = _decoded_audio_cache_path(data_path)
+        _ensure_audio_cache_file(audio_path)
+        with open(audio_path, "ab", buffering=0) as af:
+            audio_meta = _decoded_audio_meta_from_waveform(af, {"waveform": wave, "sample_rate": sample_rate})
+            af.flush()
+            os.fsync(af.fileno())
+    finally:
+        try:
+            temp_mp4.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    desc = {
+        "index": idx,
+        "validated": bool(validated),
+        "frames": frames,
+        "trim_frames": trim,
+        "video": video_spec,
+        "audio": audio_spec,
+        "latent_end": latent_end,
+        "decoded_mp4_blob": blob_spec,
+        "decoded_audio": audio_meta,
+        "decoded_seam_shift": 0,
+        "segment_end": segment_end,
+        "source": TELA_SEGMENT_SOURCE,
+        "width": int(info["width"]),
+        "height": int(info["height"]),
+    }
+    if computed and not validated:
+        desc["computed"] = True
+    segments.append(desc)
+    updated = dict(manifest)
+    if updated.get("geometry") is None:
+        updated["geometry"] = _geometry(placeholder_video, placeholder_audio)
+    updated["segments"] = segments
+    updated["final_frame_count"] = _final_frame_count(segments)
+    updated["build"] = BUILD
+    updated["updated_at"] = time.time()
+    _write_json_atomic(manifest_path, updated)
+
+    updated = _cache_guide_frame(data_path, manifest_path, updated, idx, last_frame)
+    if export_profile is not None:
+        updated, _, _ = _ensure_ref2va_final_segment_cache(
+            data_path, manifest_path, updated, idx, None, float(fps), ffmpeg, export_profile,
+        )
+    return updated, {"frames": frames, "last_frame": last_frame, "sample_rate": sample_rate}
+
+
+def _ensure_tela_final_segment_cache(data_path, manifest_path, manifest, idx, desc, ffmpeg, profile, adjustment, path):
+    """The exact-final sidecar of a tela segment, built from its decoded MP4 blob (there is no latent to decode)."""
+    if _profile_is_x2(profile):
+        raise ValueError("H3 final cache: an X2 detail final decode needs the video latent; tela segments have none. Render this chain with the ComfyUI backend.")
+    blob = desc.get("decoded_mp4_blob")
+    if not isinstance(blob, dict):
+        raise RuntimeError(f"H3 final cache: tela clip {idx + 1} has no decoded video.")
+    root = _ensure_cache_root()
+    token = uuid.uuid4().hex[:8]
+    source = root / f"_tela_final_src_{idx}_{token}.mp4"
+    temp = path.with_name(path.stem + f".tmp_{token}" + path.suffix)
+    try:
+        _copy_blob_to_file(data_path, blob, source)
+        h264 = str(profile["codec"]) in ("H.264", "H.264 CPU (libx264)")
+        cmd = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-i", str(source), "-map", "0:v:0", "-an"]
+        if h264 and _color_is_neutral(adjustment):
+            # The stored blob already is neutral H.264 at CRF 16: no further generation.
+            cmd += ["-c:v", "copy"]
+        else:
+            duration = max(1.0 / float(FPS), float(desc.get("frames", 1)) / float(FPS))
+            if not _color_is_neutral(adjustment):
+                cmd += ["-vf", _ffmpeg_color_filter([{
+                    "index": 0, "start": 0.0, "end": duration + (1.0 / float(FPS)),
+                    "adjustment": adjustment, "modified": True,
+                }])]
+            cmd += _video_reencode_args(ffmpeg, profile["codec"], int(profile["crf"]), str(profile["preset"]))
+        cmd.append(str(temp))
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if proc.returncode != 0:
+            raise RuntimeError("H3 final cache: tela segment encode failed: " + proc.stderr.decode("utf-8", "replace")[-400:])
+        os.replace(temp, path)
+        manifest, _ = _tag_ref2va_final_segment_cache(manifest_path, manifest, idx, profile, adjustment)
+        return manifest
+    finally:
+        for item in (source, temp):
+            try:
+                Path(item).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _ensure_ref2va_audio_cache(
     data_path,
     manifest_path,
@@ -4284,6 +4515,12 @@ def _ensure_ref2va_audio_cache(
             if cached is not None:
                 del cached
                 continue
+
+            if desc.get("source") == "tela":     # TELA_SEGMENT_SOURCE
+                raise RuntimeError(
+                    f"H3 Final Decode: tela clip {i + 1} has no cached audio and there is no latent to decode it from; "
+                    "re-render this clip."
+                )
 
             if i == 0:
                 seam_shift = 0
