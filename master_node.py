@@ -1031,6 +1031,8 @@ class MiniMaxH3MasterExtender:
                 pass1_cfg=kwargs.get("pass1_cfg", 1.0) if accel_mode in (CFG_ACCEL_MODE, CFG_HANDOFF_ACCEL_MODE) else 1.0)
             use_tela = tela_engine.use_tela(render_backend, tela_ok, tela_why)
             _LOG.info("Render backend %s: %s (%s)", render_backend, "tela" if use_tela else "ComfyUI", tela_why)
+        if not use_tela:
+            tela_engine.free_serve_vram()      # a resident tela serve gives its ~30 GiB back before ComfyUI loads anything
         if not use_tela and pack_errors:
             raise pack_errors[0]
 
@@ -1098,7 +1100,7 @@ class MiniMaxH3MasterExtender:
                 _write_json_atomic(mp, state)
         manifest = _load_manifest_from_paths(data_path, manifest_path)
         # A chain belongs to one backend (and one tela attention): clips are not mixed across a switch, as the fingerprints already say.
-        chain_backend = tela_engine.backend_signature(use_tela, tela_attn)
+        chain_backend = tela_engine.backend_signature(use_tela, tela_attn, f1_audio=use_tela and tela_engine.f1_audio_enabled(accel_mode, pih3_steps))
         if (manifest.get("render_backend") or None) != chain_backend:
             if manifest.get("segments"):
                 _LOG.info("Disk cache chain: render backend changed (%s -> %s); cached clips dropped, re-rendering from clip 1",
@@ -1738,15 +1740,16 @@ class MiniMaxH3MasterExtender:
         exact per-clip files so every clip keeps its own cache entry, fingerprint and last frame.
         """
         w, h = size
-        backend = tela_engine.backend_signature(True, tela_attn)
+        f1_audio = tela_engine.f1_audio_enabled(accel_mode, pih3_steps)
+        backend = tela_engine.backend_signature(True, tela_attn, f1_audio=f1_audio)
         tela_bin = tela_engine.find_tela_bin()
         ffmpeg = motion_context_disk._find_ffmpeg()
         models_root = tela_engine.resolve_comfyui_models_root()
         checkpoint = tela_engine.resolve_checkpoint_name(prompt, unique_id)
         text_encoder = tela_engine.resolve_text_encoder_name(prompt, unique_id)
         _LOG.info("tela backend: %d clip(s) at %dx%d, checkpoint %s, text encoder %s, attention %s. tela chains clips through first_frame + references "
-                  "and runs the stock DWD adapter until the F1 patch lands: it does not apply chain_memory, identity_continuity, ref_codec_prune, TST%s.",
-                  len(clips), w, h, checkpoint, text_encoder or "(tela default)", tela_attn,
+                  "and runs the stock DWD adapter (F1 audio fix %s): it does not apply chain_memory, identity_continuity, ref_codec_prune, TST%s.",
+                  len(clips), w, h, checkpoint, text_encoder or "(tela default)", tela_attn, "on" if f1_audio else "off",
                   ", semantic_bridge (%s)" % semantic_bridge if semantic_bridge not in (None, "", "none") else "")
 
         def fingerprint(previous, clip_cfg, seed):
@@ -1834,7 +1837,8 @@ class MiniMaxH3MasterExtender:
                         _LOG.info("Clip %d: per-clip refs %s -> %d of %d job pictures", job["index"] + 1, clip_cfg.get("refs"), len(job["refs"]), len(ref_paths))
                 media = tela_engine.resolve_media_refs(refs_json, ref_videos, ref_video_audios, ref_audios, work / "refs", ffmpeg)
                 flags = (tela_engine.mode_flags(accel_mode, pih3_steps=pih3_steps, turbo_lora=turbo_lora, turbo_lora_strength=turbo_lora_strength,
-                                                turbo_sampler=turbo_sampler, pdd_nfe=pdd_nfe, checkpoint_name=checkpoint, resolve_lora=_resolve_lora_path)
+                                                turbo_sampler=turbo_sampler, pdd_nfe=pdd_nfe, checkpoint_name=checkpoint, resolve_lora=_resolve_lora_path,
+                                                f1_audio=f1_audio)
                          + tela_engine.quant_flags(checkpoint, models_root, tela_attn, text_encoder)
                          + tela_engine.spark_flags(sla_enabled, sparse_method, sla_sparsity))
                 first_frame_png = None
@@ -1852,17 +1856,20 @@ class MiniMaxH3MasterExtender:
                         current["i"] = min(len(clips) - 1, pending_start + int(message.split()[1].split("/")[0]) - 1)
                     _send_progress(owner, current["i"], len(clips), stage, message, pct)
 
-                paths = tela_engine.render_pending(
-                    tela_bin, ffmpeg, jobs=jobs, work_dir=work / "render", models_root=models_root, first_frame_png=first_frame_png,
+                results = tela_engine.render_pending_rich(
+                    tela_bin, ffmpeg, serve=tela_engine.get_serve_manager() if tela_engine.serve_enabled() else None, jobs=jobs, work_dir=work / "render", models_root=models_root, first_frame_png=first_frame_png,
                     settings={"checkpoint": checkpoint, "width": w, "height": h, "flags": flags, "pictures": list(ref_paths.values()),
                               "media_refs": media, "text_encoder": text_encoder},
                     progress_hook=progress_hook)
-                for job, path in zip(jobs, paths):
+                for job, result in zip(jobs, results):
                     i = job["index"]
+                    info = result.get("media_info") or {}
                     _send_progress(owner, i, len(clips), "decode", f"Clip {i + 1} - caching the decoded clip...", 0.9)
                     store_predecoded_mp4_segment(
-                        data_path, manifest_path, i, path, float(FPS), export_profile=export_profile, trim_frames=0, validated=False,
-                        computed=(run_mode == "full_batch"), video_passthrough=len(jobs) > 1)
+                        data_path, manifest_path, i, result["mp4"], float(FPS), export_profile=export_profile, trim_frames=0, validated=False,
+                        computed=(run_mode == "full_batch"), video_passthrough=True, media_info=result.get("media_info"),
+                        last_frame_png=result.get("last_frame_png"), audio_pcm_f32=result.get("audio_pcm_f32"),
+                        audio_pcm_rate=info.get("sample_rate") or None)
                     _store_fingerprints(data_path, manifest_path, fingerprints)
                     rendered += 1
                     _send_progress(owner, i, len(clips), "done", f"Clip {i + 1} completed!", 1.0)

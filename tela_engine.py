@@ -16,15 +16,20 @@ quant / attention flags only.
 
 from __future__ import annotations
 
+import atexit
+import collections
 import json
 import logging
 import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -366,11 +371,41 @@ def use_tela(render_backend, ok, reason):
     return False
 
 
-def backend_signature(used_tela, tela_attn):
-    """What a clip fingerprint records about the backend: None for ComfyUI (so old caches keep their fingerprints)."""
+_ENV_OFF = ("0", "off", "false", "no")
+_ENV_ON = ("1", "on", "true", "yes")
+
+
+def f1_audio_enabled(accel_mode, pih3_steps, env=None):
+    """Whether tela gets ``--pih3-f1-audio on``: the step-gated F1 audio fix of the pi-H3 1.5 DWD 4-step run.
+
+    On by default for pi-H3 at 4 steps; ``TELA_F1_AUDIO=off`` disables it and ``TELA_F1_AUDIO=on`` forces it for any pi-H3 step
+    count. Turbo LoRA and AnyFlow 2.0 never use it.
+    """
+    env = os.environ if env is None else env
+    if accel_mode != PIH3_ACCEL_MODE:
+        return False
+    flag = str(env.get("TELA_F1_AUDIO", "")).strip().lower()
+    if flag in _ENV_OFF:
+        return False
+    if flag in _ENV_ON:
+        return True
+    try:
+        return int(pih3_steps) == 4
+    except (TypeError, ValueError):
+        return False
+
+
+def backend_signature(used_tela, tela_attn, f1_audio=False):
+    """What a clip fingerprint records about the backend: None for ComfyUI (so old caches keep their fingerprints).
+
+    ``f1_audio`` appends ``"f1"``: clips rendered with the F1 audio fix get a different chain from those without it.
+    """
     if not used_tela:
         return None
-    return ["tela", tela_attn if tela_attn in TELA_ATTN_MODES else DEFAULT_TELA_ATTN]
+    signature = ["tela", tela_attn if tela_attn in TELA_ATTN_MODES else DEFAULT_TELA_ATTN]
+    if f1_audio:
+        signature.append("f1")
+    return signature
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -382,12 +417,18 @@ def _fmt_float(value):
 
 
 def mode_flags(accel_mode, *, pih3_steps=2, turbo_lora="none", turbo_lora_strength=1.0, turbo_sampler="euler", pdd_nfe=4,
-               checkpoint_name=FALLBACK_CHECKPOINT, resolve_lora=None):
-    """The sampling flags of one supported mode: adapter / LoRA, sampler, steps, shift, CFG."""
+               checkpoint_name=FALLBACK_CHECKPOINT, resolve_lora=None, f1_audio=False):
+    """The sampling flags of one supported mode: adapter / LoRA, sampler, steps, shift, CFG.
+
+    ``f1_audio`` (pi-H3 only) appends ``--pih3-f1-audio on``; the caller decides with ``f1_audio_enabled``.
+    """
     if accel_mode == PIH3_ACCEL_MODE:
         steps = int(pih3_steps)
-        return ["--dwd-adapter", PIH3_ADAPTER_FILE.format(steps=steps), "--sampler", "piflow", "--steps", str(steps),
-                "--shift", "12/3", "--cfg", "1.0", "--lora", "none"]
+        flags = ["--dwd-adapter", PIH3_ADAPTER_FILE.format(steps=steps), "--sampler", "piflow", "--steps", str(steps),
+                 "--shift", "12/3", "--cfg", "1.0", "--lora", "none"]
+        if f1_audio:
+            flags += ["--pih3-f1-audio", "on"]
+        return flags
     lora = resolve_lora(turbo_lora) if resolve_lora else str(turbo_lora)
     return ["--lora", f"{lora}:{_fmt_float(turbo_lora_strength)}:{lora_apply_mode(checkpoint_name)}",
             "--sampler", SAMPLER_MAP[turbo_sampler], "--steps", str(int(float(pdd_nfe))), "--cfg", "1.0"]
@@ -434,7 +475,7 @@ def build_render_cmd(tela_bin, *, checkpoint_name, width, height, out_path, flag
                      prompt_file=None, shots_file=None, seed=0, frames=None, first_frame=None, text_encoder=None):
     """``tela render`` for one clip (``prompt_file`` + ``frames`` + ``seed``) or a storyboard (``shots_file``)."""
     cmd = [str(tela_bin), "render", "--checkpoint", str(checkpoint_name), "--width", str(int(width)), "--height", str(int(height)),
-           "--audio", "generate", "--preview", "off"]
+           "--audio", "generate", "--preview", "off", "--crf", str(CLIP_VIDEO_CRF), "--pix-fmt", "yuv420p"]
     if text_encoder:
         cmd += ["--text-encoder", str(text_encoder)]
     cmd += list(flags)
@@ -692,20 +733,28 @@ def parse_progress(line, shot=(1, 1)):
     return None
 
 
+_PREPARE_DEPTH = 0
+
+
 def prepare_gpu():
     """Give tela the whole card: unload ComfyUI's models and empty the allocator caches."""
+    global _PREPARE_DEPTH
+    _PREPARE_DEPTH += 1
     try:
-        import comfy.model_management as mm
-        mm.unload_all_models()
-        mm.soft_empty_cache()
-    except Exception as exc:
-        _LOG.warning("tela: could not unload ComfyUI models (%s)", exc)
-    try:
-        import torch
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:
-        pass
+        try:
+            import comfy.model_management as mm
+            mm.unload_all_models()
+            mm.soft_empty_cache()
+        except Exception as exc:
+            _LOG.warning("tela: could not unload ComfyUI models (%s)", exc)
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+    finally:
+        _PREPARE_DEPTH -= 1
 
 
 def comfy_interrupted():
@@ -729,6 +778,7 @@ def tela_env(models_root, base=None):
     if models_root:
         env["COMFYUI_MODELS"] = str(models_root)
     env["TELA_OVERWRITE"] = "1"
+    env.setdefault("TELA_X264_PRESET", CLIP_VIDEO_PRESET)
     return env
 
 
@@ -812,24 +862,54 @@ def _terminate(proc):
         pass
 
 
-def render_pending(tela_bin, ffmpeg, *, jobs, settings, work_dir, models_root, first_frame_png=None, progress_hook=None,
-                   interrupted=None, popen=subprocess.Popen, prepare=prepare_gpu):
-    """Render pending clips with tela and return one finished MP4 path per clip.
+def render_pending(tela_bin, ffmpeg, **kwargs):
+    """``render_pending_rich`` reduced to one finished MP4 path per clip."""
+    return [item["mp4"] for item in render_pending_rich(tela_bin, ffmpeg, **kwargs)]
+
+
+def render_pending_rich(tela_bin, ffmpeg, *, jobs, settings, work_dir, models_root, first_frame_png=None, progress_hook=None,
+                        interrupted=None, popen=subprocess.Popen, prepare=prepare_gpu, serve=None):
+    """Render pending clips with tela and return one result dict per clip.
 
     ``jobs``: ordered list of ``{"prompt", "duration", "seed", "refs"}`` (``refs`` = that clip's picture paths).
     ``settings``: ``{"checkpoint", "width", "height", "flags", "pictures", "media_refs"}`` (flags from mode_flags / quant_flags / spark_flags).
-    One job runs ``tela render -o clip.mp4``; several run ONE warm process with ``--shots @storyboard.json`` and the batch
+    Result: ``{"mp4", "last_frame_png", "audio_pcm_f32", "media_info"}``; the last three are None for a CLI render (only
+    ``tela serve`` writes the lossless sidecars).
+    ``serve``: a ``TelaServeManager``: the clips are rendered by the persistent server (one request per clip, each continuing
+    from the lossless last frame of the one before). When the server cannot start or dies twice, the rest renders with the CLI.
+    CLI: one job runs ``tela render -o clip.mp4``; several run ONE warm process with ``--shots @storyboard.json`` and the batch
     file is cut into exact per-clip files with ``split_batch_mp4``.
     """
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
     frames = [h3_frame_count(job["duration"]) for job in jobs]
+    interrupted = interrupted or comfy_interrupted
+    _LOG.info("tela: %d clip(s), %dx%d, frames %s, checkpoint %s, flags %s", len(jobs), settings["width"], settings["height"], frames,
+              settings["checkpoint"], _loggable_flags(settings["flags"]))
+    done = []
+    if serve is not None:
+        try:
+            done = serve.render_jobs(tela_bin, jobs=jobs, frames=frames, settings=settings, work=work, models_root=models_root,
+                                     first_frame_png=first_frame_png, progress_hook=progress_hook, interrupted=interrupted, prepare=prepare)
+            return done
+        except ServeUnavailable as exc:
+            done = list(exc.done)
+            _LOG.warning("tela serve unavailable (%s); rendering %s with the tela CLI instead", str(exc).splitlines()[0][:300],
+                         "the remaining clip(s)" if done else "the clip(s)")
+    if done:
+        first_frame_png = done[-1].get("last_frame_png")
+        work = work / "cli"
+        work.mkdir(parents=True, exist_ok=True)
+    pending_jobs, pending_frames = jobs[len(done):], frames[len(done):]
+    return done + _render_cli(tela_bin, ffmpeg, pending_jobs, pending_frames, settings, work, models_root, first_frame_png,
+                              progress_hook, interrupted, popen, prepare)
+
+
+def _render_cli(tela_bin, ffmpeg, jobs, frames, settings, work, models_root, first_frame_png, progress_hook, interrupted, popen, prepare):
     prepare()
     env = tela_env(models_root)
     common = dict(checkpoint_name=settings["checkpoint"], width=settings["width"], height=settings["height"], flags=settings["flags"],
                   pictures=settings["pictures"], media_refs=settings.get("media_refs", ()), text_encoder=settings.get("text_encoder"))
-    _LOG.info("tela: %d clip(s), %dx%d, frames %s, checkpoint %s, flags %s", len(jobs), settings["width"], settings["height"], frames,
-              settings["checkpoint"], _loggable_flags(settings["flags"]))
     if len(jobs) == 1:
         job = jobs[0]
         prompt_file = work / "prompt_0.txt"
@@ -839,7 +919,7 @@ def render_pending(tela_bin, ffmpeg, *, jobs, settings, work_dir, models_root, f
         cmd = build_render_cmd(tela_bin, **{**common, "pictures": pictures}, out_path=out, prompt_file=prompt_file, seed=job["seed"],
                                frames=frames[0], first_frame=first_frame_png)
         run_tela(cmd, env, progress_hook=progress_hook, interrupted=interrupted, shots=1, popen=popen)
-        return [str(out)]
+        return [_cli_result(out)]
     storyboard = build_storyboard(
         [{"prompt": j["prompt"], "frames": f, "seed": j["seed"], "refs": j.get("refs")} for j, f in zip(jobs, frames)],
         first_frame=first_frame_png, pictures=settings["pictures"])
@@ -848,7 +928,489 @@ def render_pending(tela_bin, ffmpeg, *, jobs, settings, work_dir, models_root, f
     batch = work / "batch.mp4"
     cmd = build_render_cmd(tela_bin, **common, out_path=batch, shots_file=shots_file)
     run_tela(cmd, env, progress_hook=progress_hook, interrupted=interrupted, shots=len(jobs), popen=popen)
-    return split_batch_mp4(ffmpeg, batch, frames, work / "clips")
+    return [_cli_result(p) for p in split_batch_mp4(ffmpeg, batch, frames, work / "clips")]
+
+
+def _cli_result(path):
+    return {"mp4": str(path), "last_frame_png": None, "audio_pcm_f32": None, "media_info": None}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Persistent `tela serve`
+# ---------------------------------------------------------------------------------------------------------------------
+
+DEFAULT_SERVE_PORT = 8788
+DEFAULT_SERVE_IDLE_FREE_S = 600.0
+SERVE_STARTUP_TIMEOUT_S = 180.0
+_SERVE_DROPPED_OPTIONS = ("cfg",)       # sent as a top-level field of the render request
+
+
+class ServeUnavailable(RuntimeError):
+    """tela serve cannot start, lacks the patched endpoints, or died twice; ``done`` = the clips it finished before."""
+
+    def __init__(self, message, done=()):
+        super().__init__(message)
+        self.done = list(done)
+
+
+class _ServeConnectionError(RuntimeError):
+    pass
+
+
+def serve_enabled(env=None):
+    env = os.environ if env is None else env
+    return str(env.get("TELA_SERVE", "1")).strip().lower() not in _ENV_OFF
+
+
+def serve_idle_free_s(env=None):
+    env = os.environ if env is None else env
+    try:
+        return max(0.0, float(env.get("TELA_SERVE_IDLE_FREE_S", DEFAULT_SERVE_IDLE_FREE_S)))
+    except (TypeError, ValueError):
+        return DEFAULT_SERVE_IDLE_FREE_S
+
+
+def pick_port(preferred=DEFAULT_SERVE_PORT):
+    """``preferred`` when it can be bound on loopback, else an open ephemeral loopback port."""
+    for port in ([int(preferred)] if preferred else []) + [0]:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", port))
+            return sock.getsockname()[1]
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    raise OSError("no free loopback port for tela serve")
+
+
+def flags_to_serve_options(flags, checkpoint_name=None, text_encoder=None, first_frame=None):
+    """CLI-style ``--key value`` flags as the ``key=value`` strings of a render request's ``options``.
+
+    Repeated flags stay repeated (``--quant dit=int8 --quant text=auto`` -> ``quant=dit=int8``, ``quant=text=auto``); a flag with no
+    value becomes the bare key. ``cfg`` is dropped (it is a top-level field). Checkpoint, text encoder and first frame come first.
+    """
+    options = []
+    if checkpoint_name:
+        options.append(f"checkpoint={checkpoint_name}")
+    if text_encoder:
+        options.append(f"text-encoder={text_encoder}")
+    if first_frame:
+        options.append(f"first-frame={first_frame}")
+    items = [str(f) for f in flags]
+    i = 0
+    while i < len(items):
+        token = items[i]
+        if not token.startswith("--"):
+            i += 1
+            continue
+        key = token[2:]
+        if i + 1 < len(items) and not items[i + 1].startswith("--"):
+            value, i = items[i + 1], i + 2
+            if key not in _SERVE_DROPPED_OPTIONS:
+                options.append(f"{key}={value}")
+        else:
+            i += 1
+            if key not in _SERVE_DROPPED_OPTIONS:
+                options.append(key)
+    return options
+
+
+def build_serve_cmd(tela_bin, port, checkpoint_name, flags, text_encoder=None):
+    """``tela serve`` warm for the first render: checkpoint, text encoder, sampling / quant / spark flags, audio on, no preview."""
+    cmd = [str(tela_bin), "serve", "--listen", f"127.0.0.1:{int(port)}", "--allow-legacy-render", "--allow-local-paths",
+           "--checkpoint", str(checkpoint_name)]
+    if text_encoder:
+        cmd += ["--text-encoder", str(text_encoder)]
+    return cmd + list(flags) + ["--audio", "generate", "--preview", "off"]
+
+
+class TelaServeClient:
+    """Minimal JSON-over-HTTP client for one ``tela serve`` (loopback; system proxies are bypassed)."""
+
+    def __init__(self, base_url):
+        self.base_url = base_url.rstrip("/")
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request(self, method, path, payload=None, timeout=5.0):
+        """``(status, dict)``; connection problems raise OSError."""
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(self.base_url + path, data=data, method=method, headers=headers)
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                status, body = resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            status, body = exc.code, exc.read()
+        try:
+            parsed = json.loads(body or b"{}")
+        except ValueError:
+            parsed = {}
+        return status, parsed if isinstance(parsed, dict) else {}
+
+    def get(self, path, timeout=5.0):
+        return self.request("GET", path, None, timeout)
+
+    def post(self, path, payload=None, timeout=5.0):
+        return self.request("POST", path, {} if payload is None else payload, timeout)
+
+
+class TelaServeManager:
+    """Owns one persistent ``tela serve`` (a child process, or an external ``TELA_SERVE_URL``) and renders through it."""
+
+    def __init__(self, *, popen=subprocess.Popen, env=None, startup_timeout=SERVE_STARTUP_TIMEOUT_S, poll_interval=0.2,
+                 status_interval=0.15, idle_free_s=None):
+        self._popen = popen
+        self._env = env
+        self.startup_timeout = float(startup_timeout)
+        self.poll_interval = float(poll_interval)
+        self.status_interval = float(status_interval)
+        self._idle_free_s = idle_free_s
+        self._lock = threading.RLock()
+        self._proc = None
+        self._client = None
+        self._external = False
+        self._unsupported = False
+        self._rendering = False
+        self.vram_resident = False
+        self._idle_timer = None
+        self._atexit = False
+        self.output_tail = collections.deque(maxlen=_TAIL_LINES * 2)
+
+    # -- lifecycle -----------------------------------------------------------------------------------------------
+
+    def _environ(self):
+        return os.environ if self._env is None else self._env
+
+    def alive(self):
+        if self._client is None:
+            return False
+        if self._external:
+            try:
+                return self._client.get("/readyz", timeout=2.0)[0] == 200
+            except OSError:
+                return False
+        return self._proc is not None and self._proc.poll() is None
+
+    def _drain(self, proc):
+        def reader():
+            try:
+                for line in proc.stdout:
+                    line = line.rstrip("\r\n")
+                    if not line.strip():
+                        continue
+                    self.output_tail.append(line[:_TAIL_LINE_CHARS])
+                    if "[tela:perf]" in line or "f1_audio" in line:
+                        _LOG.info("%s", line.strip()[:400])
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=reader, daemon=True, name="tela-serve-output").start()
+
+    def _wait_ready(self, client, proc, progress_hook, interrupted):
+        deadline = time.time() + self.startup_timeout
+        while True:
+            if interrupted():
+                raise _interrupt_exception()
+            if proc is not None and proc.poll() is not None:
+                raise ServeUnavailable(f"tela serve exited with code {proc.returncode} while starting. Last output:\n" + "\n".join(self.output_tail))
+            try:
+                status, body = client.get("/readyz", timeout=2.0)
+                if status == 200 and body.get("ready"):
+                    return
+            except OSError:
+                pass
+            if time.time() > deadline:
+                raise ServeUnavailable(f"tela serve was not ready after {self.startup_timeout:.0f} s")
+            time.sleep(self.poll_interval)
+
+    def _verify_patched(self, client):
+        try:
+            status = client.get("/status", timeout=3.0)[0]
+        except OSError as exc:
+            raise ServeUnavailable(f"tela serve /status unreachable ({exc})")
+        if status != 200:
+            self._unsupported = True
+            raise ServeUnavailable(f"this tela build has no /status endpoint (HTTP {status}); the patched tela is needed for serve mode")
+
+    def ensure(self, tela_bin, *, checkpoint, flags, text_encoder, models_root, progress_hook=None, interrupted=None):
+        """The client of a live server, starting one when needed. Raises ServeUnavailable when there is none."""
+        interrupted = interrupted or comfy_interrupted
+        with self._lock:
+            if self._unsupported:
+                raise ServeUnavailable("tela serve unsupported by this tela build")
+            if self.alive():
+                return self._client
+            self._kill()
+            external = str(self._environ().get("TELA_SERVE_URL", "")).strip()
+            if external:
+                client = TelaServeClient(external)
+                self._external = True
+                if progress_hook:
+                    progress_hook("load", "connecting to tela server...", 0.05)
+                self._wait_ready(client, None, progress_hook, interrupted)
+                self._verify_patched(client)
+                self._client = client
+                self.vram_resident = True
+                install_free_memory_hook()
+                return client
+            try:
+                port = pick_port(int(self._environ().get("TELA_SERVE_PORT", DEFAULT_SERVE_PORT)))
+            except (OSError, ValueError) as exc:
+                raise ServeUnavailable(f"no port for tela serve ({exc})")
+            cmd = build_serve_cmd(tela_bin, port, checkpoint, flags, text_encoder)
+            if progress_hook:
+                progress_hook("load", "starting tela server...", 0.05)
+            _LOG.info("tela serve: starting on 127.0.0.1:%d, checkpoint %s, flags %s", port, checkpoint, _loggable_flags(flags))
+            try:
+                proc = self._popen(cmd, env=tela_env(models_root, base=self._environ()), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1)
+            except OSError as exc:
+                raise ServeUnavailable(f"could not start tela serve ({exc})")
+            self._proc, self._external = proc, False
+            self.output_tail.clear()
+            self._drain(proc)
+            if not self._atexit:
+                atexit.register(self.shutdown)
+                self._atexit = True
+            client = TelaServeClient(f"http://127.0.0.1:{port}")
+            try:
+                self._wait_ready(client, proc, progress_hook, interrupted)
+                self._verify_patched(client)
+            except BaseException:
+                self._kill()
+                raise
+            self._client = client
+            self.vram_resident = True
+            install_free_memory_hook()
+            return client
+
+    def _kill(self):
+        proc, self._proc, self._client = self._proc, None, None
+        self.vram_resident = False
+        if proc is not None:
+            if proc.poll() is None:
+                _terminate(proc)
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    def shutdown(self):
+        with self._lock:
+            self._cancel_idle()
+            if self._external:
+                self._client = None
+                self.vram_resident = False
+            else:
+                self._kill()
+
+    # -- VRAM ----------------------------------------------------------------------------------------------------
+
+    def free_vram(self):
+        """POST /free when the server holds the card and is not rendering. True when memory was given back."""
+        with self._lock:
+            if not self.vram_resident or self._rendering or not self.alive():
+                return False
+            client = self._client
+        try:
+            status, body = client.post("/free", {}, timeout=30.0)
+        except OSError as exc:
+            _LOG.warning("tela serve: /free failed (%s)", exc)
+            return False
+        if status != 200:
+            return False
+        self.vram_resident = False
+        _LOG.info("tela serve: gave back GPU memory (%s of %s MB free)", body.get("vram_free_mb"), body.get("vram_total_mb"))
+        return True
+
+    def _cancel_idle(self):
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _schedule_idle(self):
+        seconds = serve_idle_free_s(self._environ()) if self._idle_free_s is None else float(self._idle_free_s)
+        self._cancel_idle()
+        if seconds <= 0:
+            return
+        timer = threading.Timer(seconds, self.free_vram)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    # -- rendering -----------------------------------------------------------------------------------------------
+
+    def render_jobs(self, tela_bin, *, jobs, frames, settings, work, models_root, first_frame_png, progress_hook, interrupted, prepare):
+        """One POST /render per clip; clip k+1 starts from the lossless last frame of clip k. Returns the rich result per clip."""
+        results, restarts = [], 0
+        with self._lock:
+            self._cancel_idle()
+        prepare()
+        while True:
+            try:
+                client = self.ensure(tela_bin, checkpoint=settings["checkpoint"], flags=settings["flags"], text_encoder=settings.get("text_encoder"),
+                                     models_root=models_root, progress_hook=progress_hook, interrupted=interrupted)
+            except ServeUnavailable as exc:
+                raise ServeUnavailable(str(exc), results)
+            self._rendering = True
+            self.vram_resident = True
+            try:
+                while len(results) < len(jobs):
+                    idx = len(results)
+                    previous = results[-1]["last_frame_png"] if results else first_frame_png
+                    results.append(self._render_one(client, jobs, frames, idx, settings, work, previous, progress_hook, interrupted))
+                return results
+            except _ServeConnectionError as exc:
+                self._rendering = False
+                with self._lock:
+                    self._kill()
+                restarts += 1
+                if restarts > 1:
+                    raise ServeUnavailable(f"tela serve became unreachable twice ({exc})", results)
+                _LOG.warning("tela serve became unreachable (%s); restarting it once", exc)
+            finally:
+                self._rendering = False
+                self._schedule_idle()
+
+    def _render_one(self, client, jobs, frames, idx, settings, work, first_frame, progress_hook, interrupted):
+        job, total = jobs[idx], len(jobs)
+        out = work / f"clip_{idx:03d}.mp4"
+        last_png = work / f"clip_{idx:03d}_last.png"
+        pcm = work / f"clip_{idx:03d}.f32"
+        for stale in (out, last_png, pcm):
+            stale.unlink(missing_ok=True)
+        refs = job["refs"] if job.get("refs") is not None else settings["pictures"]
+        payload = {
+            "prompt": job["prompt"], "refs": [str(r) for r in list(refs) + list(settings.get("media_refs", ()))],
+            "width": int(settings["width"]), "height": int(settings["height"]), "frames": int(frames[idx]), "seed": int(job["seed"]),
+            "cfg": 1.0, "crf": CLIP_VIDEO_CRF, "pix_fmt": "yuv420p", "out": str(out), "last_frame_out": str(last_png),
+            "audio_pcm_out": str(pcm),
+            "options": flags_to_serve_options(settings["flags"], checkpoint_name=settings["checkpoint"], text_encoder=settings.get("text_encoder"),
+                                              first_frame=first_frame),
+        }
+        outcome = {}
+
+        def worker():
+            try:
+                outcome["response"] = client.post("/render", payload, timeout=None)
+            except BaseException as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=worker, daemon=True, name="tela-serve-render")
+        if progress_hook:
+            progress_hook("shot", f"shot {idx + 1}/{total}", idx / max(1, total))
+        thread.start()
+        last_seen = None
+        while thread.is_alive():
+            if interrupted():
+                try:
+                    client.post("/cancel", {}, timeout=2.0)
+                except OSError:
+                    pass
+                thread.join(timeout=5.0)
+                raise _interrupt_exception()
+            try:
+                status, body = client.get("/status", timeout=1.0)
+            except OSError:
+                status, body = 0, {}
+            if status == 200 and body.get("busy") and progress_hook:
+                event = serve_progress(body, idx, total)
+                if event and event[:2] != last_seen:
+                    last_seen = event[:2]
+                    progress_hook(*event)
+            thread.join(timeout=self.status_interval)
+        if "error" in outcome:
+            exc = outcome["error"]
+            if isinstance(exc, OSError):
+                raise _ServeConnectionError(type(exc).__name__)
+            raise exc
+        status, body = outcome["response"]
+        if status != 200 or not body.get("ok"):
+            raise RuntimeError(f"tela serve render failed (HTTP {status}): {str(body.get('error', ''))[:400]}")
+        if not out.is_file():
+            raise RuntimeError(f"tela serve reported success but wrote no file for clip {idx + 1}")
+        samples = int(body.get("audio_samples") or 0)
+        return {
+            "mp4": str(out),
+            "last_frame_png": str(last_png) if last_png.is_file() else None,
+            "audio_pcm_f32": str(pcm) if samples > 0 and pcm.is_file() else None,
+            "media_info": {"frames": int(body.get("frames") or frames[idx]), "width": int(body.get("width") or settings["width"]),
+                           "height": int(body.get("height") or settings["height"]), "fps": float(FPS),
+                           "sample_rate": int(body.get("audio_rate") or 0), "channels": 2 if samples > 0 else 0, "has_audio": samples > 0},
+        }
+
+
+def serve_progress(status, idx, total):
+    """``(stage, message, fraction)`` for a /status body, scaled across ``total`` clips; None when there is nothing to show."""
+    stage = str(status.get("stage") or "").lower()
+    step, steps = int(status.get("step") or 0), int(status.get("steps") or 0)
+    suffix = f" (shot {idx + 1}/{total})" if total > 1 else ""
+    if "encode" in stage:
+        inner, event = 0.05, ("encode", "encoding")
+    elif "decode" in stage:
+        inner, event = 0.95, ("decode", "decoding")
+    elif steps > 0:
+        inner, event = 0.1 + 0.8 * min(1.0, step / steps), ("sample", f"step {step}/{steps}{suffix}")
+    else:
+        return None
+    return event[0], event[1], max(0.0, min(0.95, (idx + inner) / max(1, total)))
+
+
+_MANAGER = None
+_MANAGER_LOCK = threading.Lock()
+_HOOK_INSTALLED = False
+
+
+def get_serve_manager():
+    global _MANAGER
+    with _MANAGER_LOCK:
+        if _MANAGER is None:
+            _MANAGER = TelaServeManager()
+        return _MANAGER
+
+
+def free_serve_vram():
+    """Ask a running tela serve to give back its GPU memory; a no-op (False) when there is none or it is not resident."""
+    manager = _MANAGER
+    if manager is None:
+        return False
+    try:
+        return manager.free_vram()
+    except Exception as exc:
+        _LOG.debug("tela serve: free skipped (%s)", exc)
+        return False
+
+
+def install_free_memory_hook():
+    """Wrap comfy.model_management.free_memory once: tela serve gives its VRAM back before ComfyUI asks for more.
+
+    Skipped inside prepare_gpu (tela is about to take the card), while tela renders, and on any error.
+    """
+    global _HOOK_INSTALLED
+    if _HOOK_INSTALLED:
+        return
+    try:
+        import comfy.model_management as mm
+        original = getattr(mm, "free_memory", None)
+        if not callable(original) or getattr(original, "_tela_hook", False):
+            _HOOK_INSTALLED = callable(original)
+            return
+
+        def free_memory(*args, **kwargs):
+            if not _PREPARE_DEPTH:
+                try:
+                    free_serve_vram()
+                except Exception:
+                    pass
+            return original(*args, **kwargs)
+
+        free_memory._tela_hook = True
+        free_memory.__wrapped__ = original
+        mm.free_memory = free_memory
+        _HOOK_INSTALLED = True
+    except Exception as exc:
+        _LOG.debug("tela serve: free_memory hook not installed (%s)", exc)
 
 
 def _loggable_flags(flags):
