@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import hashlib
 import threading
 import time
@@ -30,13 +31,16 @@ from . import chain_memory
 from . import shared_server
 from . import shot_writer
 from . import time_gate_lora
+from . import tela_engine
 
 from . import motion_context_disk
 from .motion_context_disk import (
     CACHE_TYPE,
     FPS,
     MiniMaxH3MotionContextDiskJoin,
+    _make_handle,
     _manifest_for_first,
+    store_predecoded_mp4_segment,
     _load_manifest_from_paths,
     _proxy_at,
     _truncate_chain,
@@ -630,6 +634,9 @@ class MiniMaxH3MasterExtender:
                 # --- CodecOPSD reference pictures (appended after pih3_recipe, before the time_gate_json socket) ---
                 "ref_image_size": (["match", "max"], {"default": "max", "tooltip": "Size of the reference pictures for the VAE reference latents. max (default): 2048 px short edge (never upscaled), full-detail reference tokens, made affordable by ref_codec_prune; Qwen3-VL still sees the pictures at match size, so only the VAE latents use max. match: each picture is scaled down to the generation's pixel area, as the core node does. Part of the clip cache key when not match."}),
                 "ref_codec_prune": ("BOOLEAN", {"default": True, "tooltip": "CodecOPSD (default on): drop the reference-picture tokens an H.264 codec predicts for free (flat and static regions). Kept tokens keep their original position, so the sequence just gets shorter. Pairs with ref_image_size max (also the default). Auto-gated: it only runs with >= 5,000 reference-picture tokens or a reference video, and never prunes small or smooth pictures (portraits) or the continuity frames. Needs bin/codec_reader.exe next to the extender (the render errors out if it is missing); turn it off to render without it. Off = the core behaviour, nothing patched. Part of the clip cache key when on."}),
+                # --- tela backend (appended after ref_codec_prune, before the time_gate_json socket) ---
+                "render_backend": (tela_engine.RENDER_BACKENDS, {"default": tela_engine.BACKEND_AUTO, "tooltip": "auto (tela, default): Sfumato's tela CLI renders every run it supports and ComfyUI renders the rest. Supported: single-pass (pass 2 off) pi-H3 1.5 DWD 2/4-step, Turbo LoRA and AnyFlow 2.0 with a .safetensors LoRA; presets' ref_codec_prune, chain_memory and the opt_v1_chain recipe are allowed (tela chains through first_frame + references and runs the stock DWD adapter). tela: the same, but a run tela cannot render stops with the reason. comfyui: never use tela. Needs the tela binary (TELA_BIN, PATH, %LOCALAPPDATA%\\tela\\bin or ~/.local/bin). Workflows saved before this input load with auto (tela). Part of the clip cache key when tela renders."}),
+                "tela_attn": (tela_engine.TELA_ATTN_MODES, {"default": tela_engine.DEFAULT_TELA_ATTN, "tooltip": "tela only: attention precision. fp4 (default) needs a Blackwell GPU (SM120) and steps down to fp8 on older cards; fp8 and int8 are the wider-compatibility choices. Part of the clip cache key when tela renders."}),
                 "time_gate_json": ("STRING", {"default": "", "forceInput": True, "tooltip": "Per-frame time-gated LoRA on pass 1 only. Empty = off. {\"lora\": \"h3\\\\action\\\\X.safetensors\", \"other_tokens\": 1.0, \"clips\": {\"0\": [[start_s, end_s, strength], ...]}}: clip index (0-based, clips_json order), spans in that clip's own seconds (0 = first new frame), strength per span. Clips not listed render without the LoRA. other_tokens = the LoRA scale on text and reference tokens; motion-context tokens get 0."}),
                 # --- Clips from the H3 Shot Writer (appended last; a socket, so it adds no widget value) ---
                 "pih3_adapter_json": ("STRING", {"default": "", "forceInput": True, "tooltip": "pi-H3 adapter experiments (socket, empty = the adapter as shipped). JSON: strength (scales the adapter's LoRA tensors), blocks (\"0-24\" / \"0-9,40-49\": only these transformer blocks get adapter weights, the rest keep the base model's), keep_base_audio_out (keep the base model's audio output layer), keep_base_final_layer, final_layer_mix (0-1: 1 = the adapter's final_layer as shipped, 0 = the base's, between = blend; audio_out excluded), final_layer_mix_parts (subset of adaln_proj, norm, video_out; default all), pre_loras ([[lora, strength], ...] merged into the base before the adapter), block_strength ({'0-24': 0.8}: factor on the adapter LoRA in those blocks), audio_channel_mix ({'k': 256, 'mix': 0}: on the k final-layer channels that feed audio most and video least, blend the adapter's adaln shift/scale toward the base), audio_mod_mix ({'blocks': '0-49', 'mix': 0, 'parts': ['shift','scale','gate']}: blend the adapter's AUDIO-modality block adaln rows toward the base), activation_probe ({'out': 'map.json'}: record per-block mean MLP activations on audio vs video tokens to ComfyUI/output/activation_probe/, pi-H3 pass 1 only, feed-forward chunking off), audio_neuron_mask ({'map': 'map.json', 'top': 0.05, 'ratio_min': 4, 'blocks': '17-49', 'factor': 0}: scale the adapter's LoRA on the audio-dominant MLP neurons of that probe map). Applies to the pi-H3 pass 1 and the pi-H3 refine."}),
@@ -651,8 +658,14 @@ class MiniMaxH3MasterExtender:
     @classmethod
     def VALIDATE_INPUTS(cls, hyperflow_file=None, final_decode=None, rewrite_reasoning_budget=None, semantic_bridge=None, accel_mode=None,
                         hyperflow_flash_file=None, hyperflow_flash_steps=None, hyperflow_flash_lora=None, turbo_lora=None,
-                        pih3_base_file=None, pih3_steps=None, pass2_engine=None,
+                        pih3_base_file=None, pih3_steps=None, pass2_engine=None, render_backend=None, tela_attn=None,
                         pih3_refine_steps=None, pih3_refine_tail=None, diversity_lora=None, pih3_version=None, pih3_recipe=None):
+        # render_backend / tela_attn are appended after ref_codec_prune: an older workflow carries master_ui's "" in those slots, which means the
+        # defaults (auto (tela) / fp4). Naming them here skips core's combo check, so unknown non-empty names are rejected below.
+        if render_backend not in (None, "") and render_backend not in tela_engine.RENDER_BACKENDS:
+            return f"render_backend: '{render_backend}' not in {tela_engine.RENDER_BACKENDS}"
+        if tela_attn not in (None, "") and tela_attn not in tela_engine.TELA_ATTN_MODES:
+            return f"tela_attn: '{tela_attn}' not in {tela_engine.TELA_ATTN_MODES}"
         # pih3_recipe: a retired UltraFrame recipe name (see PIH3_RECIPE_ALIASES) is accepted and resolved to its replacement at run time.
         # Naming the input here skips core's combo check, so unknown non-empty names are rejected below.
         if pih3_recipe not in (None, "") and pih3_recipe not in PIH3_RECIPES and pih3_recipe not in PIH3_RECIPE_ALIASES:
@@ -776,6 +789,7 @@ class MiniMaxH3MasterExtender:
         **kwargs,
     ):
         accel_mode, dual_mode, pass2_chunk_frames = resolve_accel_mode(accel_mode, pass2_chunk_frames)
+        pack_errors = []
         if accel_mode == HYPERFLOW_ACCEL_MODE:
             _LOG.info("Legacy HyperFlow 8-step engine (retired 2026-11-17) is rendering this workflow as saved: %s%s",
                       kwargs.get("hyperflow_file") or HYPERFLOW_DEFAULT_FILE,
@@ -802,7 +816,8 @@ class MiniMaxH3MasterExtender:
                 raise ValueError("AnyFlow 2.0 needs a turbo_lora (the AnyFlow2 checkpoint, e.g. %s); it is none" % ANYFLOW2_LORA)
             missing = anyflow2_missing_nodes()
             if missing:
-                raise RuntimeError(f"{ANYFLOW2_INSTALL_HINT} (missing: {', '.join(missing)})")
+                # Not an error when tela renders this run (it needs no ComfyUI node pack): raised below if ComfyUI has to.
+                pack_errors.append(RuntimeError(f"{ANYFLOW2_INSTALL_HINT} (missing: {', '.join(missing)})"))
         pih3_base, pih3_steps = PIH3_BASE_DEFAULT, 2
         pih3_version = check_pih3_version(kwargs.get("pih3_version") or PIH3_VERSION_DEFAULT)
         # A wired pih3_adapter_json socket wins; otherwise the built-in recipe picked in the pih3_recipe dropdown.
@@ -824,7 +839,7 @@ class MiniMaxH3MasterExtender:
             _LOG.info("pi-H3 refine: pass 2 is the last %d step(s) of the %d-step DWD adapter's grid; pass2_denoise, pass2_steps, the pass-2 LoRA and windowed pass 2 are ignored", refine_tail, refine_steps)
         if accel_mode == PIH3_ACCEL_MODE:
             if pih3_pack_module() is None:
-                raise pih3_missing_pack_error()
+                pack_errors.append(pih3_missing_pack_error())
             pih3_base = pih3_base_name(model)
             pih3_steps = check_pih3_steps(kwargs.get("pih3_steps") or 2, pih3_version)
             if dual_mode or kwargs.get("dual_sampling") or kwargs.get("pass1_steps"):
@@ -1000,6 +1015,25 @@ class MiniMaxH3MasterExtender:
         if str(run_mode) == "prompts_only":
             return self._prompts_only(owner, clips, rewrite_notes, imported)
 
+        # Render backend: tela renders every run it supports (default), ComfyUI the rest. Decided after the rewrite, before anything is loaded.
+        render_backend = kwargs.get("render_backend") if kwargs.get("render_backend") in tela_engine.RENDER_BACKENDS else tela_engine.BACKEND_AUTO
+        tela_attn = kwargs.get("tela_attn") if kwargs.get("tela_attn") in tela_engine.TELA_ATTN_MODES else tela_engine.DEFAULT_TELA_ATTN
+        use_tela = False
+        if render_backend != tela_engine.BACKEND_COMFYUI:
+            tela_ok, tela_why = tela_engine.can_use_tela(
+                accel_mode, pass2_enabled, pass2_engine, pih3_version,
+                _legacy_int(kwargs.get("pass1_steps"), 0) if pass2_enabled else 0, clips,
+                turbo_lora=turbo_lora, turbo_sampler=turbo_sampler, turbo_scheduler=turbo_scheduler,
+                diversity_lora=kwargs.get("diversity_lora", "none"), final_decode=kwargs.get("final_decode", "standard") or "standard",
+                pih3_steps=pih3_steps, time_gate=kwargs.get("time_gate_json", ""), pih3_adapter_json=_adapter_socket,
+                audio_refine_steps=kwargs.get("audio_refine_steps", 0), semantic_bridge=kwargs.get("semantic_bridge", "none"),
+                upstream_loras=tela_engine.has_upstream_active_loras(prompt, unique_id)[1],
+                pass1_cfg=kwargs.get("pass1_cfg", 1.0) if accel_mode in (CFG_ACCEL_MODE, CFG_HANDOFF_ACCEL_MODE) else 1.0)
+            use_tela = tela_engine.use_tela(render_backend, tela_ok, tela_why)
+            _LOG.info("Render backend %s: %s (%s)", render_backend, "tela" if use_tela else "ComfyUI", tela_why)
+        if not use_tela and pack_errors:
+            raise pack_errors[0]
+
         # Clip caching is opt-in: a missing or non-boolean value (an old API graph, master_ui's "" in an old workflow) is OFF.
         # Read once, here.
         cache_clips = kwargs.get("cache_clips") is True
@@ -1063,12 +1097,26 @@ class MiniMaxH3MasterExtender:
                 state["chain_resolution"] = resolution
                 _write_json_atomic(mp, state)
         manifest = _load_manifest_from_paths(data_path, manifest_path)
+        # A chain belongs to one backend (and one tela attention): clips are not mixed across a switch, as the fingerprints already say.
+        chain_backend = tela_engine.backend_signature(use_tela, tela_attn)
+        if (manifest.get("render_backend") or None) != chain_backend:
+            if manifest.get("segments"):
+                _LOG.info("Disk cache chain: render backend changed (%s -> %s); cached clips dropped, re-rendering from clip 1",
+                          manifest.get("render_backend") or "comfyui", chain_backend or "comfyui")
+                manifest = _truncate_chain(data_path, manifest_path, manifest, 0)
+            manifest = dict(manifest)
+            if chain_backend:
+                manifest["render_backend"] = chain_backend
+            else:
+                manifest.pop("render_backend", None)
+            _write_json_atomic(manifest_path, manifest)
         draft_manifest = _load_manifest_from_paths(draft_path, draft_manifest_path)
         # Recover interrupted paired writes and removed clips together.
         # The draft chain may run ahead of the final chain (pass-1 results kept while the
         # final clips were dropped); the final chain never runs ahead of it.
         for dp, mp, state, limit in (
                 (data_path, manifest_path, manifest,
+                 min(len(manifest["segments"]), len(clips)) if use_tela else
                  min(len(manifest["segments"]), len(draft_manifest["segments"]), len(clips))),
                 (draft_path, draft_manifest_path, draft_manifest, len(clips))):
             if len(state["segments"]) > limit:
@@ -1078,6 +1126,15 @@ class MiniMaxH3MasterExtender:
         # If clips were removed in the UI, truncate disk cache
         if len(manifest.get("segments", [])) > len(clips):
             manifest = _truncate_chain(data_path, manifest_path, manifest, len(clips))
+
+        if use_tela:
+            return self._extend_tela(
+                owner=owner, unique_id=unique_id, prompt=prompt, extra_pnginfo=extra_pnginfo, clips=clips, run_mode=str(run_mode),
+                refs=refs, refs_json=refs_json, ref_videos=ref_videos, ref_video_audios=ref_video_audios, ref_audios=ref_audios,
+                size=(w1, h1), data_path=data_path, manifest_path=manifest_path, chain_key=chain_key, export_profile=export_profile,
+                accel_mode=accel_mode, pih3_steps=pih3_steps, turbo_lora=turbo_lora, turbo_lora_strength=turbo_lora_strength, turbo_sampler=turbo_sampler,
+                pdd_nfe=pdd_nfe, sla_enabled=sla_enabled, sparse_method=sparse_method, sla_sparsity=sla_sparsity, tela_attn=tela_attn,
+                rewrite_notes=rewrite_notes, semantic_bridge=kwargs.get("semantic_bridge", "none"))
 
         disk_join = MiniMaxH3MotionContextDiskJoin()
 
@@ -1671,6 +1728,164 @@ class MiniMaxH3MasterExtender:
             last_frame_tensor,
         )
 
+    def _extend_tela(self, *, owner, unique_id, prompt, extra_pnginfo, clips, run_mode, refs, refs_json, ref_videos, ref_video_audios,
+                     ref_audios, size, data_path, manifest_path, chain_key, export_profile, accel_mode, pih3_steps, turbo_lora,
+                     turbo_lora_strength, turbo_sampler, pdd_nfe, sla_enabled, sparse_method, sla_sparsity, tela_attn, rewrite_notes, semantic_bridge="none"):
+        """Render the pending clips with the tela CLI and store each as a decoded chain segment (no ComfyUI model is loaded).
+
+        The clip loop mirrors the ComfyUI path: a clip rendered from the same inputs is reused, the first miss and everything after it
+        re-renders (clip_by_clip: that one clip). Several pending clips go to ONE warm tela process as a storyboard; the batch is cut into
+        exact per-clip files so every clip keeps its own cache entry, fingerprint and last frame.
+        """
+        w, h = size
+        backend = tela_engine.backend_signature(True, tela_attn)
+        tela_bin = tela_engine.find_tela_bin()
+        ffmpeg = motion_context_disk._find_ffmpeg()
+        models_root = tela_engine.resolve_comfyui_models_root()
+        checkpoint = tela_engine.resolve_checkpoint_name(prompt, unique_id)
+        text_encoder = tela_engine.resolve_text_encoder_name(prompt, unique_id)
+        _LOG.info("tela backend: %d clip(s) at %dx%d, checkpoint %s, text encoder %s, attention %s. tela chains clips through first_frame + references "
+                  "and runs the stock DWD adapter until the F1 patch lands: it does not apply chain_memory, identity_continuity, ref_codec_prune, TST%s.",
+                  len(clips), w, h, checkpoint, text_encoder or "(tela default)", tela_attn,
+                  ", semantic_bridge (%s)" % semantic_bridge if semantic_bridge not in (None, "", "none") else "")
+
+        def fingerprint(previous, clip_cfg, seed):
+            return _clip_fingerprint(previous, clip_cfg, seed, None, True, False, chain_memory=False, ref_codec=None, backend=backend)
+
+        fingerprints, previous_fp = {}, None
+        reused, pending_start, unvalidated_any = [], None, False
+        for i, clip_cfg in enumerate(clips):
+            state = _load_manifest_from_paths(data_path, manifest_path)
+            on_disk = i < len(state.get("segments", []))
+            is_validated = str(clip_cfg.get("validated", False)).lower() == "true"
+            rerolls = str(clip_cfg.get("seed_mode", "fixed")).lower() in ("randomize", "increment", "decrement")
+            reuse = False
+            if on_disk and (is_validated or not rerolls):
+                try:
+                    expected = fingerprint(previous_fp, clip_cfg, clip_cfg.get("seed", 42))
+                except (TypeError, ValueError):
+                    expected = None
+                stored = _stored_fingerprints(data_path, manifest_path)
+                stored_fp = stored[i] if i < len(stored) else None
+                reuse = bool(expected) and (stored_fp == expected or (is_validated and not stored_fp))
+                if is_validated and not reuse:
+                    _LOG.warning(f"Clip {i + 1}: marked validated, but the cached clip was rendered from different inputs "
+                                 "(prompt, seed, duration or an earlier clip changed) - re-rendering.")
+                    clip_cfg["validated"] = False
+                    unvalidated_any = True
+                elif reuse:
+                    fingerprints[i] = previous_fp = expected
+            elif is_validated:
+                _LOG.warning(f"Clip {i + 1} marked validated but not on disk; will re-render.")
+                clip_cfg["validated"] = False
+                unvalidated_any = True
+            if not reuse:
+                pending_start = i
+                break
+            reused.append(i)
+            _LOG.info(f"Clip {i + 1}: unchanged since it was rendered - reusing disk cache")
+
+        if reused:
+            state = _load_manifest_from_paths(data_path, manifest_path)
+            segments = [dict(x) for x in state["segments"]]
+            for i in reused:
+                segments[i]["validated"] = True
+                segments[i].pop("computed", None)
+            state = dict(state)
+            state["segments"] = segments
+            _write_json_atomic(manifest_path, state)
+
+        rendered = 0
+        if pending_start is not None:
+            pending = list(range(pending_start, len(clips) if run_mode != "clip_by_clip" else pending_start + 1))
+            state = _load_manifest_from_paths(data_path, manifest_path)
+            if len(state["segments"]) > pending_start:
+                _truncate_chain(data_path, manifest_path, state, pending_start)
+            jobs = []
+            for i in pending:
+                clip_cfg = clips[i]
+                seed_val = int(clip_cfg.get("seed", 42))
+                seed_mode = str(clip_cfg.get("seed_mode", "fixed")).lower()
+                if seed_mode == "randomize":
+                    seed_val = secrets.randbelow(10**14)
+                elif seed_mode == "increment":
+                    seed_val += 1
+                elif seed_mode == "decrement":
+                    seed_val = max(0, seed_val - 1)
+                if seed_mode in ("randomize", "increment", "decrement"):
+                    clip_cfg["seed"] = seed_val
+                if i != pending_start and str(clip_cfg.get("validated", False)).lower() == "true":
+                    _LOG.warning(f"Clip {i + 1} marked validated but its cached clip was dropped with the clip before it; re-rendering.")
+                    clip_cfg["validated"] = False
+                    unvalidated_any = True
+                previous_fp = fingerprint(previous_fp, clip_cfg, seed_val)
+                fingerprints[i] = previous_fp
+                jobs.append({"prompt": str(clip_cfg.get("prompt", "")), "duration": float(clip_cfg.get("duration", 15)), "seed": seed_val,
+                             "index": i})
+                _LOG.info("tela: clip %d/%d, %.3g s, seed %d", i + 1, len(clips), jobs[-1]["duration"], seed_val)
+
+            work = tela_engine.new_work_dir(motion_context_disk._ensure_cache_root())
+            try:
+                ref_paths = tela_engine.resolve_picture_paths(refs_json, refs, work / "refs")
+                for job in jobs:
+                    clip_cfg = clips[job["index"]]
+                    job["refs"] = tela_engine.picture_list(ref_paths, clip_cfg) if clip_cfg.get("refs") is not None else None
+                    if clip_cfg.get("refs") is not None:
+                        _LOG.info("Clip %d: per-clip refs %s -> %d of %d job pictures", job["index"] + 1, clip_cfg.get("refs"), len(job["refs"]), len(ref_paths))
+                media = tela_engine.resolve_media_refs(refs_json, ref_videos, ref_video_audios, ref_audios, work / "refs", ffmpeg)
+                flags = (tela_engine.mode_flags(accel_mode, pih3_steps=pih3_steps, turbo_lora=turbo_lora, turbo_lora_strength=turbo_lora_strength,
+                                                turbo_sampler=turbo_sampler, pdd_nfe=pdd_nfe, checkpoint_name=checkpoint, resolve_lora=_resolve_lora_path)
+                         + tela_engine.quant_flags(checkpoint, models_root, tela_attn, text_encoder)
+                         + tela_engine.spark_flags(sla_enabled, sparse_method, sla_sparsity))
+                first_frame_png = None
+                if pending_start > 0:
+                    previous = _load_manifest_from_paths(data_path, manifest_path)["segments"][pending_start - 1]
+                    guide = _load_guide_frame(data_path, previous)
+                    if guide is not None:
+                        first_frame_png = tela_engine.save_frame_png(guide, work / "first_frame.png")
+                    else:
+                        _LOG.warning("Clip %d: the cached clip before it has no last frame; tela starts it without a first_frame", pending_start + 1)
+                current = {"i": pending_start}
+
+                def progress_hook(stage, message, pct):
+                    if stage == "shot":
+                        current["i"] = min(len(clips) - 1, pending_start + int(message.split()[1].split("/")[0]) - 1)
+                    _send_progress(owner, current["i"], len(clips), stage, message, pct)
+
+                paths = tela_engine.render_pending(
+                    tela_bin, ffmpeg, jobs=jobs, work_dir=work / "render", models_root=models_root, first_frame_png=first_frame_png,
+                    settings={"checkpoint": checkpoint, "width": w, "height": h, "flags": flags, "pictures": list(ref_paths.values()),
+                              "media_refs": media, "text_encoder": text_encoder},
+                    progress_hook=progress_hook)
+                for job, path in zip(jobs, paths):
+                    i = job["index"]
+                    _send_progress(owner, i, len(clips), "decode", f"Clip {i + 1} - caching the decoded clip...", 0.9)
+                    store_predecoded_mp4_segment(
+                        data_path, manifest_path, i, path, float(FPS), export_profile=export_profile, trim_frames=0, validated=False,
+                        computed=(run_mode == "full_batch"), video_passthrough=len(jobs) > 1)
+                    _store_fingerprints(data_path, manifest_path, fingerprints)
+                    rendered += 1
+                    _send_progress(owner, i, len(clips), "done", f"Clip {i + 1} completed!", 1.0)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+            if run_mode == "clip_by_clip":
+                _LOG.info(f"Clip-by-clip mode: paused after rendering Clip {pending_start + 1} for user validation.")
+
+        state = _load_manifest_from_paths(data_path, manifest_path)
+        segments = state.get("segments", [])
+        _store_fingerprints(data_path, manifest_path, fingerprints)
+        last_frame = _load_guide_frame(data_path, segments[-1]) if segments else None
+        if last_frame is None:
+            last_frame = torch.zeros([1, h, w, 3], dtype=torch.float32)
+        status_msg = f"Rendered {rendered} clip(s) via tela ({tela_engine.effective_attn(tela_attn)}), reused {len(reused)}/{len(clips)} from cache"
+        if rewrite_notes:
+            status_msg += " | " + "; ".join(rewrite_notes)
+        handle = _make_handle(data_path, manifest_path, state, run_mode, stop=bool(run_mode == "clip_by_clip" and rendered), status=status_msg,
+                              next_index=len(segments))
+        _send_clips(owner, clips, fields=["seed", "validated"] if unvalidated_any else ["seed"], chain=chain_key)
+        clips_metadata.embed_clips(unique_id, prompt, extra_pnginfo, clips)
+        return (handle, len(clips), len(reused), status_msg, last_frame)
+
     def _prompts_only(self, owner, clips, rewrite_notes, imported):
         """run_mode prompts_only: the clips and their prompts are written (panel, saved metadata) and nothing is loaded or rendered.
 
@@ -1685,6 +1900,14 @@ class MiniMaxH3MasterExtender:
             status_msg += " | " + "; ".join(rewrite_notes)
         _LOG.info(status_msg)
         return (_blocked(), len(clips), 0, status_msg, _blocked())
+
+
+def _resolve_lora_path(name):
+    """The absolute file of a LoRA picked in a loras dropdown (tela takes a path), else the name as it is."""
+    try:
+        return folder_paths.get_full_path("loras", name) or str(name)
+    except Exception:
+        return str(name)
 
 
 def _pending_preencode_indices(

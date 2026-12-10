@@ -45,8 +45,8 @@ function twoStep(base, id, label, hint, steps) {
 const PIH3_OPT_V1_CLEAN = {
     id: "pih3_opt_v1_clean",
     group: "primary",
-    label: "pi-H3 4s \u00b7 720p Chainable (hyb25 \u00b7 opt_v1_chain) \u00b7 ~105 s",
-    hint: "pi-H3 1.5 DWD 4-step single-pass at 1280x720 on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49) with opt_v1_chain (step-4 anti-carving video_token_mlp 40-49 0.5, chain-safe clean audio, closed-loop DWD chain_overlap_stab + softened feedback refs) and chain_memory picture + context. Best overall quality for fights, multi-ref scenes and multi-clip chains: crisp DWD detail and clean skin across clips. Spark-Attn sparse attention (ComfyUI-Spark-H3). ~105-115 s per 15 s 720p clip.",
+    label: "pi-H3 4s \u00b7 720p Chainable (tela) \u00b7 ~60 s",
+    hint: "pi-H3 1.5 DWD 4-step single-pass at 1280x720 on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49) with opt_v1_chain (step-4 anti-carving video_token_mlp 40-49 0.5, chain-safe clean audio, closed-loop DWD chain_overlap_stab + softened feedback refs) and chain_memory picture + context. Best overall quality for fights, multi-ref scenes and multi-clip chains: crisp DWD detail and clean skin across clips. Spark-Attn sparse attention (ComfyUI-Spark-H3). ~105-115 s per 15 s 720p clip on ComfyUI; ~56 s with the tela backend (render_backend auto (tela), the default, when the tela binary is installed).",
     values: {
         ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
         accel_mode: "pi-H3 (FL2VA adapter)",
@@ -111,7 +111,7 @@ export const MASTER_PRESETS = [
     PIH3_OPT_V1_CLEAN,
     PIH3_FAST_4P1,
     PIH3_STEPPE_FAST,
-    twoStep(PIH3_OPT_V1_CLEAN, "pih3_opt_v1_clean_2step", "pi-H3 2s \u00b7 720p Chainable (hyb25 \u00b7 opt_v1_chain) \u00b7 ~71 s", "pi-H3 1.5 DWD 2-step single-pass at 1280x720: the 720p Chainable preset with the 2-step adapter (pih3_steps 2) and every other setting the same (hyb25 base in the diffusion model node, opt_v1_chain recipe, chain_memory picture + context, Spark-Attn sparse attention via ComfyUI-Spark-H3). ~71 s per 15 s 720p clip (measured once on the box, 2026-12-09).", { pih3_steps: 2 }),
+    twoStep(PIH3_OPT_V1_CLEAN, "pih3_opt_v1_clean_2step", "pi-H3 2s \u00b7 720p Chainable (tela) \u00b7 ~35 s", "pi-H3 1.5 DWD 2-step single-pass at 1280x720: the 720p Chainable preset with the 2-step adapter (pih3_steps 2) and every other setting the same (hyb25 base in the diffusion model node, opt_v1_chain recipe, chain_memory picture + context, Spark-Attn sparse attention via ComfyUI-Spark-H3). ~71 s per 15 s 720p clip on ComfyUI (measured once on the box, 2026-12-09); ~35 s with the tela backend (render_backend auto (tela), the default, when the tela binary is installed).", { pih3_steps: 2 }),
     twoStep(PIH3_FAST_4P1, "pih3_fast_2step_1p1", "pi-H3 2s \u00b7 Fast 480p 1+1 Chainable (hyb25 \u00b7 cons5) \u00b7 ~67 s", "pi-H3 1.5 DWD 2-step 1+1 early-stop: the Fast 480p Chainable preset on the 2-step adapter. 1 step at 864x480 (pass1_steps 1), CONSERVATIVE_v5 3D latent upscale, then the last step of the 2-step grid as the DWD refine at 1280x720 (pih3_refine_steps 2, tail 1) on the same hot model. Every other setting the same (opt_v1_chain, chain_memory picture + context, Spark-Attn sparse attention via ComfyUI-Spark-H3). ~67 s per 15 s 720p clip (measured once on the box, 2026-12-09).", { pih3_steps: 2, pass1_steps: 1, pih3_refine_steps: 2 }),
     {
         id: "uf_best_2p2_dense10",

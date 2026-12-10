@@ -98,10 +98,13 @@ def _audio_refine_signature(steps, denoise, cache):
         return None
 
 
-def _clip_fingerprint(previous, clip, seed, audio_refine=None, single_te=False, pass2_audio_p1=False, chain_memory=False, ref_codec=None):
+def _clip_fingerprint(previous, clip, seed, audio_refine=None, single_te=False, pass2_audio_p1=False, chain_memory=False, ref_codec=None,
+                      backend=None):
     """Fingerprint of clip i = its inputs + seed + everything before it. ``audio_refine`` (see
     _audio_refine_signature) is added only when on, so fingerprints of clips rendered without
-    it are unchanged."""
+    it are unchanged. ``backend`` (tela_engine.backend_signature: ["tela", attn], None for ComfyUI) is
+    added only for tela, so ComfyUI clips keep their fingerprints and switching backend or tela_attn
+    re-renders."""
     parts = [previous or "", _clip_identity(clip), int(seed)]
     if audio_refine:
         parts.append(audio_refine)
@@ -113,6 +116,8 @@ def _clip_fingerprint(previous, clip, seed, audio_refine=None, single_te=False, 
         parts.append("chain_memory_v1" if chain_memory is True else f"chain_memory_v1:{chain_memory}")
     if ref_codec:
         parts.append(["ref_codec", *ref_codec])
+    if backend:
+        parts.append(["backend", *backend])
     blob = json.dumps(parts, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
@@ -140,9 +145,11 @@ def clip_cache_states(clips, audio_refine=None, single_te=False):
     count = len(manifest.get("segments", []))
     stored = list(manifest.get("clip_fingerprints") or [])[:count]
     states, previous = [], None
+    # A chain rendered by tela records it; its fingerprints carry the backend and the panel must compare like with like.
+    backend = manifest.get("render_backend") or None
     for index, clip in enumerate(clips):
         try:
-            previous = _clip_fingerprint(previous, clip, clip.get("seed", 42), audio_refine, single_te)
+            previous = _clip_fingerprint(previous, clip, clip.get("seed", 42), audio_refine, single_te, backend=backend)
         except (TypeError, ValueError):
             previous = None
         if index >= count:

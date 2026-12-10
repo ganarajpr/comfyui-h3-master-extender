@@ -1,0 +1,1160 @@
+"""Tests for the tela render backend: tela_engine (pure parts), the pre-decoded MP4 segment cache and Final Decode over it."""
+
+import ast
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import tela_engine as te  # noqa: E402
+
+FFMPEG = shutil.which("ffmpeg")
+try:
+    import numpy as np
+    import torch
+except Exception:  # the cache tests need torch
+    np = torch = None
+
+
+def _functions_from(path, names, extra=None):
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    chosen = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    ns = {"json": json, "hashlib": hashlib, **(extra or {})}
+    exec(compile(ast.Module(body=chosen, type_ignores=[]), str(path), "exec"), ns)
+    return ns
+
+
+PI = dict(accel_mode=te.PIH3_ACCEL_MODE, pass2_enabled=False, pass2_engine="LoRA refine", pih3_version="1.5 DWD", pass1_steps=0)
+CLIPS = [{"prompt": "a", "duration": 15, "seed": 1}]
+
+
+def ok(**over):
+    args = {**PI, "clips": CLIPS, "tela_bin": "/bin/tela", **over}
+    return te.can_use_tela(args.pop("accel_mode"), args.pop("pass2_enabled"), args.pop("pass2_engine"), args.pop("pih3_version"),
+                           args.pop("pass1_steps"), args.pop("clips"), **args)
+
+
+class Discovery(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def touch(self, *parts):
+        path = self.root.joinpath(*parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+        return str(path)
+
+    def test_find_tela_bin_order(self):
+        env_bin = self.touch("env", "tela")
+        path_bin = self.touch("path", "tela")
+        local_bin = self.touch("local", "tela", "bin", "tela.exe")
+        home_bin = self.touch("home", ".local", "bin", "tela")
+        base = {"HOME": str(self.root / "home"), "USERPROFILE": str(self.root / "home")}
+        with mock.patch.dict(os.environ, {**base, "TELA_BIN": env_bin, "LOCALAPPDATA": str(self.root / "local")}, clear=True), \
+                mock.patch("shutil.which", return_value=path_bin):
+            self.assertEqual(te.find_tela_bin(), env_bin)
+        with mock.patch.dict(os.environ, {**base, "LOCALAPPDATA": str(self.root / "local")}, clear=True), mock.patch("shutil.which", return_value=path_bin):
+            self.assertEqual(te.find_tela_bin(), path_bin)
+        with mock.patch.dict(os.environ, {**base, "LOCALAPPDATA": str(self.root / "local")}, clear=True), mock.patch("shutil.which", return_value=None):
+            self.assertEqual(te.find_tela_bin(), local_bin)
+        with mock.patch.dict(os.environ, base, clear=True), mock.patch("shutil.which", return_value=None):
+            self.assertEqual(te.find_tela_bin(), home_bin)
+        with mock.patch.dict(os.environ, {"HOME": str(self.root / "nothing"), "TELA_BIN": str(self.root / "missing")}, clear=True), \
+                mock.patch("shutil.which", return_value=None):
+            self.assertIsNone(te.find_tela_bin())
+
+    def test_models_root_from_folder_paths_then_env(self):
+        fp = types.ModuleType("folder_paths")
+        fp.get_folder_paths = lambda kind: [str(self.root / "ComfyUI-Shared" / "models" / "diffusion_models")]
+        with mock.patch.dict(sys.modules, {"folder_paths": fp}):
+            self.assertEqual(te.resolve_comfyui_models_root(), str(self.root / "ComfyUI-Shared" / "models"))
+        fp.get_folder_paths = lambda kind: [str(self.root / "extra" / "unet"), str(self.root / "m" / "diffusion_models")]
+        with mock.patch.dict(sys.modules, {"folder_paths": fp}):
+            self.assertEqual(te.resolve_comfyui_models_root(), str(self.root / "m"))
+        broken = types.ModuleType("folder_paths")
+        with mock.patch.dict(sys.modules, {"folder_paths": broken}), mock.patch.dict(os.environ, {"COMFYUI_MODELS": "/env/models"}):
+            self.assertEqual(te.resolve_comfyui_models_root(), "/env/models")
+        with mock.patch.dict(sys.modules, {"folder_paths": broken}), mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(te.resolve_comfyui_models_root())
+
+    def test_resolve_checkpoint_walks_the_model_link(self):
+        graph = {
+            "7": {"class_type": "MiniMaxH3MasterExtender", "inputs": {"model": ["6", 0], "clip": ["2", 0]}},
+            "6": {"class_type": "LTX_lora_loader", "inputs": {"model": ["5", 0], "lora_name": "x.safetensors"}},
+            "5": {"class_type": "LoraLoader", "inputs": {"model": ["4", 0], "clip": ["2", 0]}},
+            "4": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["3", 0]}},
+            "3": {"class_type": "UNETLoader", "inputs": {"unet_name": "h3\\hyb25-nvfp4.safetensors", "weight_dtype": "default"}},
+            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen.safetensors"}},
+        }
+        self.assertEqual(te.resolve_checkpoint_name(graph, 7), "h3\\hyb25-nvfp4.safetensors")
+        graph["3"] = {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "ck.safetensors"}}
+        self.assertEqual(te.resolve_checkpoint_name(graph, "7"), "ck.safetensors")
+
+    def test_resolve_checkpoint_through_a_switch_and_fallbacks(self):
+        graph = {
+            "9": {"class_type": "MiniMaxH3MasterExtender", "inputs": {"model": ["8", 0]}},
+            "8": {"class_type": "ComfySwitchNode", "inputs": {"switch": False, "on_true": ["1", 0], "on_false": ["2", 0]}},
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "true.safetensors"}},
+            "2": {"class_type": "UNETLoader", "inputs": {"unet_name": "false.safetensors"}},
+        }
+        self.assertEqual(te.resolve_checkpoint_name(graph, "9"), "false.safetensors")
+        graph["8"]["inputs"]["switch"] = True
+        self.assertEqual(te.resolve_checkpoint_name(graph, "9"), "true.safetensors")
+        graph["8"]["inputs"]["switch"] = ["5", 0]            # linked switch: either branch will do, on_true first
+        self.assertEqual(te.resolve_checkpoint_name(graph, "9"), "true.safetensors")
+        self.assertEqual(te.resolve_checkpoint_name({}, "9"), te.FALLBACK_CHECKPOINT)
+        self.assertEqual(te.resolve_checkpoint_name(None, "9", "mine.safetensors"), "mine.safetensors")
+        loop = {"1": {"inputs": {"model": ["2", 0]}}, "2": {"inputs": {"model": ["1", 0]}}}
+        self.assertEqual(te.resolve_checkpoint_name(loop, "1", "fb"), "fb")
+
+    def test_text_encoder_resolution(self):
+        graph = {
+            "9": {"class_type": "MiniMaxH3MasterExtender", "inputs": {"clip": ["8", 0]}},
+            "8": {"class_type": "ComfySwitchNode", "inputs": {"switch": True, "on_true": ["1", 0], "on_false": ["2", 0]}},
+            "1": {"class_type": "CLIPLoader", "inputs": {"clip_name": "Qwen3VL-Heretic-NVFP4.safetensors"}},
+            "2": {"class_type": "DualCLIPLoader", "inputs": {"clip_name": "other.safetensors"}},
+        }
+        self.assertEqual(te.resolve_text_encoder_name(graph, "9"), "Qwen3VL-Heretic-NVFP4.safetensors")
+        graph["8"]["inputs"]["switch"] = False
+        self.assertEqual(te.resolve_text_encoder_name(graph, 9), "other.safetensors")
+        graph["9"]["inputs"]["clip"] = ["3", 0]
+        graph["3"] = {"class_type": "MolmoH3EncoderLoader", "inputs": {"model": "molmo"}}
+        self.assertIsNone(te.resolve_text_encoder_name(graph, "9"))
+        self.assertIsNone(te.resolve_text_encoder_name({}, "9"))
+
+    def test_text_quant_from_the_encoder_name(self):
+        for name, want in (("Q-Heretic-NVFP4.safetensors", "nvfp4a8"), ("q-int4.safetensors", "w4a8"), ("q-W4A8.safetensors", "w4a8"),
+                           ("q-int8.safetensors", "int8"), ("q-bf16.safetensors", "auto")):
+            self.assertEqual(te.text_quant(None, name), want, name)
+        self.touch("text_encoders", te.NVFP4_AWQ_TEXT_ENCODER)
+        self.assertEqual(te.text_quant(str(self.root), "q-bf16.safetensors"), "auto", "a named encoder beats the installed-file guess")
+        self.assertEqual(te.text_quant(str(self.root), None), "nvfp4a8")
+
+    def test_upstream_active_loras(self):
+        def graph(node):
+            return {"9": {"class_type": "MiniMaxH3MasterExtender", "inputs": {"model": ["1", 0]}},
+                    "1": node, "0": {"class_type": "UNETLoader", "inputs": {"unet_name": "u"}}}
+        ltx = lambda stack: {"class_type": "LTX_lora_loader", "inputs": {"model": ["0", 0], "stack_data": json.dumps(stack)}}
+        self.assertEqual(te.has_upstream_active_loras(graph({"class_type": "UNETLoader", "inputs": {}}), "9"), (False, ""))
+        self.assertEqual(te.has_upstream_active_loras(graph(ltx([])), "9"), (False, ""))
+        self.assertEqual(te.has_upstream_active_loras(graph(ltx([{"lora": "a.safetensors", "enabled": False}])), "9"), (False, ""))
+        self.assertEqual(te.has_upstream_active_loras(graph(ltx([{"lora": "none"}, {"lora": "a", "strength": 0}])), "9"), (False, ""))
+        on, why = te.has_upstream_active_loras(graph(ltx([{"lora": "a.safetensors", "strength": 0.8}])), "9")
+        self.assertTrue(on)
+        self.assertIn("a.safetensors", why)
+        self.assertTrue(te.has_upstream_active_loras(graph(ltx([{"lora": "a.safetensors"}])), "9")[0], "enabled and strength default to on / 1.0")
+        self.assertTrue(te.has_upstream_active_loras(graph({"class_type": "LoraLoader", "inputs": {"model": ["0", 0], "lora_name": "x", "strength_model": 1.0}}), "9")[0])
+        self.assertFalse(te.has_upstream_active_loras(graph({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["0", 0], "lora_name": "x", "strength_model": 0}}), "9")[0])
+        self.assertFalse(te.has_upstream_active_loras(graph({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["0", 0], "lora_name": "none", "strength_model": 1}}), "9")[0])
+
+    def test_quant_detection(self):
+        self.assertEqual(te.checkpoint_dit_quant("a-nvfp4.safetensors"), "nvfp4")
+        self.assertEqual(te.checkpoint_dit_quant("h3\\a-int4.safetensors"), "w4a8")
+        self.assertEqual(te.checkpoint_dit_quant("a-int8.safetensors"), "int8")
+        self.assertEqual(te.checkpoint_dit_quant("plain.safetensors"), "int8")
+        self.assertEqual(te.lora_apply_mode("a-nvfp4.safetensors"), "branch")
+        self.assertEqual(te.lora_apply_mode("a-int4.safetensors"), "branch")
+        self.assertEqual(te.lora_apply_mode("a-int8.safetensors"), "fold")
+        self.assertEqual(te.text_quant(str(self.root)), "auto")
+        self.touch("text_encoders", te.NVFP4_AWQ_TEXT_ENCODER)
+        self.assertEqual(te.text_quant(str(self.root)), "nvfp4a8")
+        self.assertEqual(te.text_quant(None), "auto")
+
+
+class Compatibility(unittest.TestCase):
+    def test_pih3_15_dwd_single_pass_4_and_2_step(self):
+        for steps in (2, 4):
+            self.assertTrue(ok(pih3_steps=steps)[0], steps)
+        self.assertFalse(ok(pih3_steps=3)[0])
+
+    def test_presets_settings_never_block_tela(self):
+        # every Spark preset: ref_codec_prune, chain_memory picture + context, the opt_v1_chain recipe, TST, identity continuity
+        verdict, reason = ok(pih3_steps=4, final_decode="standard", diversity_lora="none", pass1_cfg=1.0, semantic_bridge="none",
+                             audio_refine_steps=0, time_gate="", pih3_adapter_json="")
+        self.assertTrue(verdict, reason)
+
+    def test_unsupported_phase_1_cases_say_why(self):
+        cases = {
+            "pass 2": dict(pass2_enabled=True),
+            "ultraframe": dict(pih3_version="UltraFrame DWD (Ref2VA)"),
+            "1.0 dwd": dict(pih3_version="1.0 DWD"),
+            "pass1_steps": dict(pass1_steps=3),
+            "diversity": dict(diversity_lora="h3\\ReDiverse.safetensors"),
+            "x2": dict(final_decode="MiniMax-H3-X2-Detail-v1.safetensors"),
+            "time gate": dict(time_gate='{"lora": "x"}'),
+            "adapter json": dict(pih3_adapter_json='{"strength": 0.8}'),
+            "audio refine": dict(audio_refine_steps=2),
+            "upstream loras": dict(upstream_loras="LoraLoader: x.safetensors"),
+            "cfg": dict(pass1_cfg=4.5),
+            "other mode": dict(accel_mode="HyperFlow 8-step"),
+            "per clip lora": dict(clips=[{"prompt": "a", "duration": 5, "loras": [["x.safetensors", 1.0]]}]),
+            "no binary": dict(tela_bin=None),
+        }
+        for name, over in cases.items():
+            verdict, reason = ok(**over)
+            self.assertFalse(verdict, name)
+            self.assertTrue(reason and isinstance(reason, str), name)
+
+    def test_semantic_bridge_never_blocks(self):
+        for bridge in ("none", "BUNNY_H3_ActionLogic_Bridge_V2.safetensors"):
+            self.assertTrue(ok(semantic_bridge=bridge, pih3_steps=4)[0], bridge)
+        verdict, reason = ok(upstream_loras="LoraLoader: x.safetensors")
+        self.assertFalse(verdict)
+        self.assertIn("upstream LoRA stack is not forwarded to tela", reason)
+
+    def test_pass2_variants_are_all_refused(self):
+        for engine in ("LoRA refine", "pi-H3 refine (DWD, no VAE decode)", "upscale only (no Pass 2)"):
+            self.assertFalse(ok(pass2_enabled=True, pass2_engine=engine)[0], engine)
+        self.assertFalse(ok(accel_mode="Turbo LoRA", pass2_enabled=True, turbo_lora="h3\\pika.safetensors", pass1_steps=3)[0])
+
+    def test_turbo_lora_and_anyflow(self):
+        turbo = dict(accel_mode="Turbo LoRA", pih3_version="1.0 DWD")
+        self.assertTrue(ok(**turbo, turbo_lora="h3\\minimax_h3_DMAD_4step.safetensors")[0])
+        self.assertFalse(ok(**turbo, turbo_lora="none")[0])
+        self.assertFalse(ok(**turbo, turbo_lora="x.safetensors", turbo_sampler="dpmpp_2m")[0])
+        self.assertFalse(ok(**turbo, turbo_lora="x.safetensors", turbo_scheduler="beta")[0])
+        anyflow = dict(accel_mode="AnyFlow 2.0", pih3_version="1.0 DWD")
+        self.assertTrue(ok(**anyflow, turbo_lora="h3\\AnyFlow2-4step.safetensors")[0])
+        verdict, reason = ok(**anyflow, turbo_lora="h3\\AnyFlow2-H3-Ref2VA-33B-4step.pt")
+        self.assertFalse(verdict)
+        self.assertIn(".pt", reason)
+
+    def test_binary_lookup_is_the_default(self):
+        with mock.patch.object(te, "find_tela_bin", return_value=None):
+            verdict, reason = te.can_use_tela(PI["accel_mode"], False, "LoRA refine", "1.5 DWD", 0, CLIPS)
+        self.assertFalse(verdict)
+        self.assertIn("not found", reason)
+
+    def test_backend_choice(self):
+        self.assertTrue(te.use_tela("auto (tela)", True, "ok"))
+        self.assertFalse(te.use_tela("auto (tela)", False, "why"))
+        self.assertTrue(te.use_tela("tela", True, "ok"))
+        self.assertFalse(te.use_tela("comfyui", True, "ok"))
+        with self.assertRaisesRegex(ValueError, "cannot render this run: because"):
+            te.use_tela("tela", False, "because")
+        self.assertFalse(te.use_tela("", False, "x"))            # an unknown value behaves as auto
+        self.assertTrue(te.use_tela(None, True, "x"))
+
+    def test_constants_match_the_engine(self):
+        source = (ROOT / "pdd_pure_engine.py").read_text(encoding="utf-8")
+        self.assertIn(f'PIH3_ACCEL_MODE = "{te.PIH3_ACCEL_MODE}"', source)
+        self.assertIn(f'ANYFLOW2_ACCEL_MODE = "{te.ANYFLOW2_ACCEL_MODE}"', source)
+        self.assertIn('"1.5 DWD": ({2: "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors", 4: "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors"}', source)
+        self.assertIn('"Turbo LoRA"', (ROOT / "master_node.py").read_text(encoding="utf-8"))
+        ns = _functions_from(ROOT / "pdd_pure_engine.py", {"duration_to_h3_frames"})
+        for seconds in (0.1, 1, 4.9, 5, 10, 15, 29.5, 60):
+            self.assertEqual(te.h3_frame_count(seconds), ns["duration_to_h3_frames"](seconds), seconds)
+
+    def test_frame_counts_follow_h3_17k_plus_5(self):
+        self.assertEqual([te.h3_frame_count(s) for s in (15, 5, 10)], [362, 124, 243])
+
+
+class CommandLine(unittest.TestCase):
+    def test_pih3_flags(self):
+        for steps in (2, 4):
+            flags = te.mode_flags(te.PIH3_ACCEL_MODE, pih3_steps=steps)
+            self.assertEqual(flags, ["--dwd-adapter", f"pi_h3_1_5_{steps}step_dwd_adapter_int8_convrot.safetensors", "--sampler", "piflow",
+                                     "--steps", str(steps), "--shift", "12/3", "--cfg", "1.0", "--lora", "none"])
+
+    def test_turbo_flags_fold_or_branch(self):
+        kw = dict(turbo_lora="h3\\dmad.safetensors", turbo_lora_strength=0.8, pdd_nfe="4", resolve_lora=lambda n: "/loras/" + n.replace("\\", "/"))
+        fold = te.mode_flags("Turbo LoRA", checkpoint_name="a-int8.safetensors", **kw)
+        self.assertEqual(fold, ["--lora", "/loras/h3/dmad.safetensors:0.8:fold", "--sampler", "euler", "--steps", "4", "--cfg", "1.0"])
+        for name in ("a-nvfp4.safetensors", "a-int4.safetensors"):
+            self.assertTrue(te.mode_flags("Turbo LoRA", checkpoint_name=name, **kw)[1].endswith(":0.8:branch"), name)
+
+    def test_quant_and_spark_flags(self):
+        with mock.patch.object(te, "text_quant", return_value="nvfp4a8"):
+            flags = te.quant_flags("x-nvfp4.safetensors", "/m", "fp8")
+        self.assertEqual(flags, ["--quant", "dit=nvfp4", "--quant", "text=nvfp4a8", "--quant", "attn=fp8"])
+        self.assertEqual(te.quant_flags("x-int4.safetensors", None, "int8")[1], "dit=w4a8")
+        self.assertEqual(te.quant_flags("x.safetensors", None, "bogus")[-1], "attn=fp4")
+        self.assertEqual(te.spark_flags(True, "spark-attn", 0.95), ["--spark", "on", "--spark-topk", "0.05", "--spark-warmup", "0"])
+        self.assertEqual(te.spark_flags(True, "spark-attn", 0.9)[3], "0.1")
+        self.assertEqual(te.spark_flags(True, "spark-attn", 0.999)[3], "0.01")      # at least 1 %
+        self.assertEqual(te.spark_flags(True, "spark-attn", -5)[3], "1.0")          # at most everything
+        self.assertEqual(te.spark_flags(True, "sla", 0.9), ["--spark", "off"])
+        self.assertEqual(te.spark_flags(False, "spark-attn", 0.9), ["--spark", "off"])
+
+    def test_fp4_steps_down_on_pre_blackwell(self):
+        torch_stub = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True, get_device_capability=lambda: (8, 9)))
+        with mock.patch.dict(sys.modules, {"torch": torch_stub}):
+            self.assertEqual(te.effective_attn("fp4"), "fp8")
+            self.assertEqual(te.effective_attn("int8"), "int8")
+        torch_stub.cuda.get_device_capability = lambda: (12, 0)
+        with mock.patch.dict(sys.modules, {"torch": torch_stub}):
+            self.assertEqual(te.effective_attn("fp4"), "fp4")
+
+    def test_single_clip_command(self):
+        cmd = te.build_render_cmd("/bin/tela", checkpoint_name="c.safetensors", width=1280, height=736, out_path="/o/clip.mp4", flags=["--cfg", "1.0"],
+                                  pictures=["/i/a.png", "/i/b.png"], media_refs=["/i/v.mp4"], prompt_file="/w/p.txt", seed=7, frames=362,
+                                  first_frame="/w/ff.png")
+        self.assertEqual(cmd[:2], ["/bin/tela", "render"])
+        self.assertEqual(cmd[cmd.index("--width") + 1], "1280")
+        self.assertEqual(cmd[cmd.index("--height") + 1], "736")
+        self.assertEqual(cmd[cmd.index("--frames") + 1], "362")
+        self.assertEqual(cmd[cmd.index("--first-frame") + 1], "/w/ff.png")
+        self.assertEqual([cmd[i + 1] for i, a in enumerate(cmd) if a == "--ref"], ["/i/a.png", "/i/b.png", "/i/v.mp4"])
+        self.assertEqual(cmd[-2:], ["-o", "/o/clip.mp4"])
+        self.assertNotIn("--text-encoder", cmd)
+        self.assertNotIn("--fps", cmd)                                    # tela v0.5.18 has no --fps (H3 is always 24 fps)
+        self.assertEqual(cmd[cmd.index("--audio") + 1], "generate")
+        self.assertEqual(cmd[cmd.index("--preview") + 1], "off")        # no Kitty preview art in ComfyUI's pipe
+        self.assertNotIn("--shots", cmd)
+        self.assertEqual(cmd[cmd.index("--prompt") + 1], "@/w/p.txt")       # the prompt never travels on the command line
+
+    def test_text_encoder_flag(self):
+        for kwargs in (dict(prompt_file="/w/p.txt", frames=10), dict(shots_file="/w/s.json")):
+            cmd = te.build_render_cmd("tela", checkpoint_name="c", width=64, height=64, out_path="o.mp4", flags=[], text_encoder="enc-nvfp4.safetensors", **kwargs)
+            self.assertEqual(cmd[cmd.index("--text-encoder") + 1], "enc-nvfp4.safetensors")
+
+    def test_storyboard_chain_and_per_clip_refs(self):
+        shots = [{"prompt": "p1", "frames": 362, "seed": 1}, {"prompt": "p2", "frames": 124, "seed": 2},
+                 {"prompt": "p3", "frames": 243, "seed": 3, "refs": ["/i/c.png"]}, {"prompt": "p4", "frames": 124, "seed": 4, "refs": ["/i/a.png"]}]
+        board = te.build_storyboard(shots, pictures=["/i/a.png"])
+        self.assertEqual([s["first_frame"] for s in board["shots"][1:]], ["prev"] * 3)
+        self.assertNotIn("first_frame", board["shots"][0])
+        self.assertEqual(board["shots"][2]["ref"], ["/i/c.png"])
+        self.assertNotIn("ref", board["shots"][3])                # same as the global pictures: no override
+        self.assertEqual([s["frames"] for s in board["shots"]], [362, 124, 243, 124])
+        resumed = te.build_storyboard(shots[:2], first_frame="/w/last_of_clip_1.png", pictures=[])
+        self.assertEqual(resumed["shots"][0]["first_frame"], "/w/last_of_clip_1.png")
+        self.assertEqual(resumed["shots"][1]["first_frame"], "prev")
+        cmd = te.build_render_cmd("tela", checkpoint_name="c", width=64, height=64, out_path="o.mp4", flags=[], shots_file="/w/storyboard.json")
+        self.assertEqual(cmd[cmd.index("--shots") + 1], "@/w/storyboard.json")
+        self.assertNotIn("--prompt", cmd)
+
+    def test_picture_list_follows_clip_refs(self):
+        paths = {"ref_image_0": "/a", "ref_image_1": "/b", "ref_image_2": "/c"}
+        self.assertEqual(te.picture_list(paths, {}), ["/a", "/b", "/c"])
+        self.assertEqual(te.picture_list(paths, {"refs": [3, 1]}), ["/c", "/a"])
+
+    def test_progress_lines(self):
+        self.assertEqual(te.parse_progress("encode text 1.2s")[0], "encode")
+        stage, message, pct = te.parse_progress("  step 3/4 (0.8 s/it)")
+        self.assertEqual((stage, message), ("sample", "step 3/4"))
+        self.assertTrue(0 < pct < 0.95)
+        self.assertEqual(te.parse_progress("decode video")[0], "decode")
+        self.assertEqual(te.parse_progress("shot 2/3")[:2], ("shot", "shot 2/3"))
+        self.assertEqual(te.parse_progress("shot i=2/3 frames=362 seed=5")[:2], ("shot", "shot 2/3"))
+        self.assertIsNone(te.parse_progress("loading weights"))
+        self.assertIn("shot 2/3", te.parse_progress("step 1/4", shot=(2, 3))[1])
+
+    def test_env(self):
+        env = te.tela_env("/models", {"PATH": "p"})
+        self.assertEqual((env["COMFYUI_MODELS"], env["TELA_OVERWRITE"], env["PATH"]), ("/models", "1", "p"))
+
+
+class RunProcess(unittest.TestCase):
+    def test_progress_perf_and_failure(self):
+        script = "print('encode', flush=True)\nprint('step 1/2', flush=True)\nprint('step 2/2', flush=True)\nprint('[tela:perf] total 1.0s peak 20 GB', flush=True)\nprint('decode')"
+        events = []
+        with self.assertLogs("minimax_h3_master_extender.tela", level="INFO") as logs:
+            perf = te.run_tela([sys.executable, "-c", script], dict(os.environ), progress_hook=lambda *a: events.append(a), interrupted=lambda: False)
+        self.assertEqual([e[0] for e in events], ["encode", "sample", "sample", "decode"])
+        self.assertEqual(len(perf), 1)
+        self.assertTrue(any("[tela:perf]" in line for line in logs.output))
+        fail = "print('boom: the secret prompt text')\nraise SystemExit(3)"
+        with self.assertRaisesRegex(RuntimeError, "code 3"):
+            te.run_tela([sys.executable, "-c", fail], dict(os.environ), interrupted=lambda: False)
+
+    def test_cancel_terminates_the_child_promptly(self):
+        script = "import time\nprint('step 1/4', flush=True)\ntime.sleep(60)"
+        state = {"seen": False}
+        started = time.time()
+        procs = []
+
+        def popen(*a, **k):
+            procs.append(subprocess.Popen(*a, **k))
+            return procs[0]
+
+        with self.assertRaises(Exception) as ctx:
+            te.run_tela([sys.executable, "-c", script], dict(os.environ), progress_hook=lambda *a: state.update(seen=True),
+                        interrupted=lambda: state["seen"], popen=popen)
+        self.assertLess(time.time() - started, 20)
+        self.assertIsNotNone(procs[0].poll(), "tela child still running after Cancel")
+        self.assertNotIn("exited with code", str(ctx.exception))
+
+    def test_prompt_text_is_not_logged(self):
+        # run_tela keeps only [tela:perf] lines in the log; ordinary output never reaches it
+        script = "print('the secret prompt text', flush=True)"
+        with self.assertLogs("minimax_h3_master_extender.tela", level="DEBUG") as logs:
+            te._LOG.info("sentinel")
+            te.run_tela([sys.executable, "-c", script], dict(os.environ), interrupted=lambda: False)
+        self.assertFalse(any("secret prompt" in line for line in logs.output))
+
+
+@unittest.skipUnless(FFMPEG, "ffmpeg is required")
+class MediaTools(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def make_video(self, name, frames, color="testsrc", sr=48000, audio=True, size="128x96", fps=24):
+        path = self.root / name
+        cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"{color}=size={size}:rate={fps}"]
+        if audio:
+            cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={sr}"]
+        cmd += ["-frames:v", str(frames)]
+        if audio:
+            cmd += ["-t", f"{frames / fps:.6f}", "-ac", "2", "-c:a", "aac"]
+        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "12", str(path)]
+        subprocess.run(cmd, check=True)
+        return str(path)
+
+    def test_probe(self):
+        path = self.make_video("a.mp4", 48)
+        info = te.probe_media(FFMPEG, path)
+        self.assertEqual((info["frames"], info["width"], info["height"], info["sample_rate"], info["channels"]), (48, 128, 96, 48000, 2))
+        self.assertTrue(info["has_audio"])
+        self.assertFalse(te.probe_media(FFMPEG, self.make_video("n.mp4", 10, audio=False))["has_audio"])
+
+    def test_split_is_frame_exact_with_matching_audio(self):
+        counts = [124, 36, 53]                       # deliberately not on keyframe boundaries (-g 12)
+        batch = self.make_video("batch.mp4", sum(counts))
+        paths = te.split_batch_mp4(FFMPEG, batch, counts, self.root / "split")
+        self.assertEqual(len(paths), 3)
+        total_audio = 0
+        for path, count in zip(paths, counts):
+            info = te.probe_media(FFMPEG, path)
+            self.assertEqual(info["frames"], count)
+            samples = len(subprocess.run([FFMPEG, "-v", "error", "-i", path, "-map", "0:a:0", "-f", "f32le", "-ac", "2", "-ar", "48000", "-"],
+                                         capture_output=True, check=True).stdout) // 8
+            self.assertLessEqual(abs(samples - round(count / 24 * 48000)), 2, "audio slice length")
+            total_audio += samples
+        self.assertLessEqual(abs(total_audio - round(sum(counts) / 24 * 48000)), 6, "no audio drift across the cuts")
+
+    def test_split_content_starts_at_the_right_frame(self):
+        # the first frame of slice 2 is frame 40 of the batch (testsrc draws a frame counter)
+        batch = self.make_video("batch.mp4", 80, audio=False)
+        paths = te.split_batch_mp4(FFMPEG, batch, [40, 40], self.root / "split")
+        want = subprocess.run([FFMPEG, "-v", "error", "-i", batch, "-vf", "select=eq(n\\,40)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                              capture_output=True, check=True).stdout
+        got = subprocess.run([FFMPEG, "-v", "error", "-i", paths[1], "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                             capture_output=True, check=True).stdout
+        self.assertEqual(len(want), len(got))
+        diff = sum(abs(a - b) for a, b in zip(want, got)) / len(want)
+        self.assertLess(diff, 6.0)
+        wrong = subprocess.run([FFMPEG, "-v", "error", "-i", batch, "-vf", "select=eq(n\\,0)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                               capture_output=True, check=True).stdout
+        self.assertGreater(sum(abs(a - b) for a, b in zip(wrong, got)) / len(wrong), diff)
+
+    def test_split_rejects_a_short_batch(self):
+        batch = self.make_video("short.mp4", 30)
+        with self.assertRaisesRegex(RuntimeError, "30 frames for a storyboard of 60"):
+            te.split_batch_mp4(FFMPEG, batch, [30, 30], self.root / "split")
+
+    def test_split_silent_batch(self):
+        batch = self.make_video("silent.mp4", 20, audio=False)
+        paths = te.split_batch_mp4(FFMPEG, batch, [8, 12], self.root / "split")
+        self.assertEqual([te.probe_media(FFMPEG, p)["frames"] for p in paths], [8, 12])
+
+    def test_last_frame_png(self):
+        path = self.make_video("a.mp4", 30, audio=False)
+        png = te.extract_last_frame_png(FFMPEG, path, self.root / "last.png", 30)
+        self.assertTrue(Path(png).stat().st_size > 100)
+
+    @unittest.skipIf(torch is None, "torch is required")
+    def test_socket_video_and_audio_references_are_written_as_files(self):
+        frames = torch.rand(12, 64, 96, 3)
+        audio = {"waveform": torch.zeros(1, 2, 24000), "sample_rate": 48000}
+        paths = te.resolve_media_refs({"videos": [], "audios": []}, {"ref_video_0": frames, "ref_video_1": frames}, {"ref_video_audio_0": audio},
+                                      {"ref_audio_0": audio}, self.root / "media", FFMPEG)
+        self.assertEqual([Path(p).name for p in paths], ["ref_video_0.mp4", "ref_video_1.mp4", "ref_audio_0.wav"])
+        first = te.probe_media(FFMPEG, paths[0])
+        self.assertEqual((first["frames"], first["width"], first["height"], first["has_audio"]), (12, 96, 64, True))
+        self.assertFalse(te.probe_media(FFMPEG, paths[1])["has_audio"])
+        self.assertGreater(Path(paths[2]).stat().st_size, 1000)
+
+    def test_render_pending_batch_runs_one_process_and_splits(self):
+        """A fake tela that writes a 3-shot batch: one process, a storyboard file, exact per-clip files."""
+        counts = [te.h3_frame_count(d) for d in (5, 5, 5)]
+        batch_src = self.make_video("batch_src.mp4", sum(counts))
+        fake = self.root / "fake_tela.py"
+        fake.write_text(
+            "import sys, shutil, json\n"
+            "a = sys.argv\n"
+            "out = a[a.index('-o') + 1]\n"
+            "board = json.load(open(a[a.index('--shots') + 1][1:]))\n"
+            "assert [s['frames'] for s in board['shots']] == %r\n"
+            "assert 'first_frame' not in board['shots'][0] and board['shots'][1]['first_frame'] == 'prev'\n"
+            "print('shot 1/3'); print('step 1/4'); print('[tela:perf] ok')\n"
+            "shutil.copy(%r, out)\n" % (counts, batch_src))
+        calls = []
+
+        def popen(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.Popen([sys.executable, str(fake)] + cmd[2:], **kw)
+
+        events = []
+        jobs = [{"prompt": f"p{i}", "duration": 5, "seed": i, "refs": None} for i in range(3)]
+        paths = te.render_pending("tela", FFMPEG, jobs=jobs, work_dir=self.root / "w", models_root="/m",
+                                  settings={"checkpoint": "c", "width": 128, "height": 96, "flags": [], "pictures": []},
+                                  progress_hook=lambda *a: events.append(a), interrupted=lambda: False, popen=popen, prepare=lambda: None)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([te.probe_media(FFMPEG, p)["frames"] for p in paths], counts)
+        self.assertIn("shot", [e[0] for e in events])
+
+
+class Fingerprints(unittest.TestCase):
+    def setUp(self):
+        self.ns = _functions_from(ROOT / "master_projects.py", {"_clip_identity", "_clip_fingerprint"})
+
+    def fp(self, **kw):
+        return self.ns["_clip_fingerprint"](None, {"prompt": "x", "duration": 15}, 42, **kw)
+
+    def test_comfyui_fingerprints_are_unchanged(self):
+        self.assertEqual(self.fp(), self.fp(backend=te.backend_signature(False, "fp4")))
+        self.assertEqual(self.fp(single_te=True), self.fp(single_te=True, backend=None))
+
+    def test_backend_and_attention_invalidate(self):
+        comfy = self.fp()
+        fp4 = self.fp(backend=te.backend_signature(True, "fp4"))
+        fp8 = self.fp(backend=te.backend_signature(True, "fp8"))
+        self.assertEqual(len({comfy, fp4, fp8}), 3)
+        self.assertEqual(fp4, self.fp(backend=te.backend_signature(True, "fp4")))
+        self.assertEqual(te.backend_signature(True, "weird"), ["tela", "fp4"])
+
+    def test_panel_cache_states_compare_like_with_like(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        manifest_path = Path(tmp.name) / "chain.json"
+        clips = [{"prompt": "a", "duration": 5, "seed": 3}, {"prompt": "b", "duration": 5, "seed": 4}]
+        ns = _functions_from(ROOT / "master_projects.py", {"_clip_identity", "_clip_fingerprint", "clip_cache_states", "_chain_key"},
+                             {"_chain_paths": lambda owner: (Path(tmp.name) / "d.h3cache", manifest_path), "_clip_videos": lambda data, count: [None] * count})
+        backend = te.backend_signature(True, "fp8")
+        previous, stored = None, []
+        for clip in clips:
+            previous = ns["_clip_fingerprint"](previous, clip, clip["seed"], None, True, backend=backend)
+            stored.append(previous)
+        manifest_path.write_text(json.dumps({"segments": [{}, {}], "clip_fingerprints": stored, "render_backend": backend}))
+        self.assertEqual(ns["clip_cache_states"](clips, None, True)[0], ["cached", "cached"])
+        manifest_path.write_text(json.dumps({"segments": [{}, {}], "clip_fingerprints": stored}))     # the same chain, but recorded as ComfyUI's
+        self.assertEqual(ns["clip_cache_states"](clips, None, True)[0], ["stale", "stale"])
+
+    def test_master_node_wires_the_new_inputs(self):
+        source = (ROOT / "master_node.py").read_text(encoding="utf-8")
+        order = [source.index(f'"{name}": (') for name in ("ref_codec_prune", "render_backend", "tela_attn", "time_gate_json")]
+        self.assertEqual(order, sorted(order), "new inputs sit after ref_codec_prune, before the time_gate_json socket")
+        self.assertIn('"default": tela_engine.BACKEND_AUTO', source)
+        self.assertIn("backend=backend", source)
+        self.assertEqual(te.RENDER_BACKENDS, ["auto (tela)", "tela", "comfyui"])
+        self.assertEqual(te.TELA_ATTN_MODES, ["fp4", "fp8", "int8"])
+        js = (ROOT / "web" / "widget_migration.js").read_text(encoding="utf-8")
+        self.assertIn('RENDER_BACKENDS = ["auto (tela)", "tela", "comfyui"]', js)
+        self.assertIn('TELA_ATTN_MODES = ["fp4", "fp8", "int8"]', js)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The decoded-segment cache and Final Decode, with ComfyUI stubbed
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _load_disk_module(output_dir):
+    """motion_context_disk imported as a member of a bare package, with only ComfyUI's modules stubbed."""
+    for name in list(sys.modules):
+        if name == "h3ext" or name.startswith("h3ext."):
+            del sys.modules[name]
+    package = types.ModuleType("h3ext")
+    package.__path__ = [str(ROOT)]
+    sys.modules["h3ext"] = package
+
+    def stub(name, **attrs):
+        module = types.ModuleType(name)
+        module.__dict__.update(attrs)
+        sys.modules[name] = module
+        return module
+
+    class ProgressBar:
+        def __init__(self, total, node_id=None):
+            pass
+
+        def update_absolute(self, *a, **k):
+            pass
+
+        def update(self, *a, **k):
+            pass
+
+    comfy = stub("comfy")
+    comfy.nested_tensor = stub("comfy.nested_tensor")
+    comfy.utils = stub("comfy.utils", ProgressBar=ProgressBar)
+    stub("folder_paths", get_output_directory=lambda: str(output_dir), get_temp_directory=lambda: str(Path(output_dir) / "temp"))
+    stub("comfy_api")
+    stub("comfy_api.latest")
+    stub("comfy_api.latest._input_impl")
+    stub("comfy_api.latest._input_impl.video_types", VideoFromFile=lambda path: types.SimpleNamespace(path=path))
+    stub("h3ext.motion_context_ram", FPS=24.0, _audio_exact_frames=None, _audio_t_for_frames=None, _auto_early_seam_shift=None,
+         _frames_from_video_t=lambda t: t, _luma_map=None, _luma_stats=None, _pixel_frames=None, _steps_for_frames=lambda n: n,
+         _streams_from_latent=None)
+    spec = importlib.util.spec_from_file_location("h3ext.motion_context_disk", ROOT / "motion_context_disk.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["h3ext.motion_context_disk"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@unittest.skipUnless(FFMPEG and torch is not None, "ffmpeg and torch are required")
+class PredecodedSegments(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.saved_modules = dict(sys.modules)
+        self.addCleanup(self.restore_modules)
+        self.disk = _load_disk_module(self.root / "output")
+        self.data_path, self.manifest_path, _ = self.disk._manifest_for_first("tela_test", 24.0)
+
+    def restore_modules(self):
+        for name in list(sys.modules):
+            if name not in self.saved_modules:
+                del sys.modules[name]
+        sys.modules.update(self.saved_modules)
+
+    def clip(self, name, frames, source="testsrc", sr=48000, audio=True):
+        path = self.root / name
+        cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"{source}=size=128x96:rate=24"]
+        if audio:
+            cmd += ["-f", "lavfi", "-i", f"sine=frequency={440 if name.startswith('a') else 660}:sample_rate={sr}", "-t", f"{frames / 24:.6f}", "-c:a", "aac", "-ac", "2"]
+        cmd += ["-frames:v", str(frames), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)]
+        subprocess.run(cmd, check=True)
+        return str(path)
+
+    def store(self, index, path, **kw):
+        return self.disk.store_predecoded_mp4_segment(self.data_path, self.manifest_path, index, path, 24.0, **kw)
+
+    def test_segment_descriptor_audio_and_guide_frame(self):
+        mp4 = self.clip("a0.mp4", 36)
+        manifest, info = self.store(0, mp4)
+        self.assertEqual(info["frames"], 36)
+        desc = manifest["segments"][0]
+        self.assertEqual((desc["source"], desc["frames"], desc["trim_frames"], desc["index"]), ("tela", 36, 0, 0))
+        self.assertEqual(manifest["final_frame_count"], 36)
+        self.assertTrue(desc["decoded_mp4_blob"]["nbytes"] > 0)
+        # the cached decoded video is real H.264 video-only
+        blob = self.root / "blob.mp4"
+        self.disk._copy_blob_to_file(self.data_path, desc["decoded_mp4_blob"], blob)
+        probe = te.probe_media(FFMPEG, blob)
+        self.assertEqual((probe["frames"], probe["has_audio"]), (36, False))
+        # audio: (1, 2, N) float32, N = frames / fps * sr
+        audio = self.disk._load_cached_decoded_audio(self.data_path, desc)
+        wave = audio["waveform"]
+        self.assertEqual((audio["sample_rate"], tuple(wave.shape[:2])), (48000, (1, 2)))
+        self.assertEqual(int(wave.shape[2]), 72000)                  # exactly frames / fps of audio (AAC padding cut)
+        self.assertGreater(float(wave.abs().max()), 0.05)
+        # guide frame = the exact (1, H, W, 3) float32 last frame
+        guide = self.disk._load_guide_frame(self.data_path, desc)
+        self.assertEqual((tuple(guide.shape), guide.dtype), ((1, 96, 128, 3), torch.float32))
+        want = subprocess.run([FFMPEG, "-v", "error", "-i", mp4, "-vf", "select=eq(n\\,35)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                              capture_output=True, check=True).stdout
+        want = torch.from_numpy(np.frombuffer(want, dtype=np.uint8).astype(np.float32) / 255.0).reshape(1, 96, 128, 3)
+        self.assertLess(float((guide - want).abs().mean()), 0.01)
+        first = subprocess.run([FFMPEG, "-v", "error", "-i", mp4, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                               capture_output=True, check=True).stdout
+        first = torch.from_numpy(np.frombuffer(first, dtype=np.uint8).astype(np.float32) / 255.0).reshape(1, 96, 128, 3)
+        self.assertGreater(float((guide - first).abs().mean()), float((guide - want).abs().mean()))
+
+    def test_manifest_survives_reload_and_recovery(self):
+        self.store(0, self.clip("a0.mp4", 24))
+        self.store(1, self.clip("b1.mp4", 24))
+        again = self.disk._load_manifest_from_paths(self.data_path, self.manifest_path)
+        self.assertEqual([s["index"] for s in again["segments"]], [0, 1])
+        self.assertEqual(again["segments"][1]["video"]["offset"] > again["segments"][0]["segment_end"] - 1, True)
+        with self.assertRaises(IndexError):
+            self.store(5, self.clip("a2.mp4", 24))
+
+    def test_restoring_a_clip_replaces_it_and_drops_the_tail(self):
+        self.store(0, self.clip("a0.mp4", 24))
+        self.store(1, self.clip("b1.mp4", 24))
+        manifest, _ = self.store(0, self.clip("a0b.mp4", 36))
+        self.assertEqual(len(manifest["segments"]), 1)
+        self.assertEqual(manifest["final_frame_count"], 36)
+        self.assertIsNone(self.disk._load_guide_frame(self.data_path, {"index": 1, "guide_frame_cached": True}))
+
+    def test_trim_frames_count_toward_the_final_length(self):
+        self.store(0, self.clip("a0.mp4", 36))
+        manifest, _ = self.store(1, self.clip("b1.mp4", 36), trim_frames=5)
+        self.assertEqual(manifest["final_frame_count"], 36 + 36 - 5)
+        with self.assertRaises(ValueError):
+            self.store(1, self.clip("b2.mp4", 24), trim_frames=24)
+
+    def test_audio_format_follows_the_first_clip(self):
+        self.store(0, self.clip("a0.mp4", 24, sr=48000))
+        manifest, info = self.store(1, self.clip("b1.mp4", 24, sr=44100))
+        self.assertEqual(info["sample_rate"], 48000)
+        audio = self.disk._load_cached_decoded_audio(self.data_path, manifest["segments"][1])
+        self.assertEqual(audio["sample_rate"], 48000)
+
+    def test_silent_clip_gets_silence_of_its_length(self):
+        manifest, _ = self.store(0, self.clip("a0.mp4", 24, audio=False))
+        audio = self.disk._load_cached_decoded_audio(self.data_path, manifest["segments"][0])
+        self.assertEqual(int(audio["waveform"].shape[2]), 48000 if audio["sample_rate"] == 48000 else int(audio["sample_rate"]))
+        self.assertEqual(float(audio["waveform"].abs().max()), 0.0)
+
+    def decode(self, handle, **kw):
+        node = self.disk.MiniMaxH3MotionContextDiskFinalDecode()
+        args = dict(cache=handle, vae=None, audio_vae=object(), fps=24.0, filename_prefix="tela_out", output_directory=str(self.root / "out"),
+                    codec="H.264", crf=18, preset="ultrafast", audio_bitrate="128k", autoplay=False, unique_id="77", save_output=True)
+        args.update(kw)
+        return node.export(**args)
+
+    def handle(self, mode="full_batch", stop=False):
+        manifest = self.disk._load_manifest_from_paths(self.data_path, self.manifest_path)
+        return self.disk._make_handle(self.data_path, self.manifest_path, manifest, mode, stop=stop, next_index=len(manifest["segments"]))
+
+    def test_final_decode_full_batch_joins_two_chained_clips(self):
+        self.store(0, self.clip("a0.mp4", 48), validated=True)
+        self.store(1, self.clip("b1.mp4", 36), validated=True)
+        result = self.decode(self.handle())
+        out = Path(result["result"][0].path)
+        self.assertTrue(out.is_file())
+        info = te.probe_media(FFMPEG, out)
+        self.assertEqual(info["frames"], 84)
+        self.assertTrue(info["has_audio"])
+        self.assertEqual(info["channels"], 2)
+        duration = len(subprocess.run([FFMPEG, "-v", "error", "-i", str(out), "-map", "0:a:0", "-f", "f32le", "-ac", "2", "-ar", "48000", "-"],
+                                      capture_output=True, check=True).stdout) / 8 / 48000
+        self.assertAlmostEqual(duration, 84 / 24, delta=0.05)
+        preview = result["ui"]["h3_preview_info"][0]
+        self.assertEqual((preview["mode"], preview["clip"], preview["preview_frames"]), ("full_batch_incremental", 2, 84))
+        # exact-final sidecars exist and were tagged: a second decode builds nothing new
+        sidecars = sorted((self.data_path.with_suffix(".final.video")).glob("ref2va_*.mp4"))
+        self.assertEqual(len(sidecars), 2)
+        stamp = [p.stat().st_mtime_ns for p in sidecars]
+        self.decode(self.handle())
+        self.assertEqual(stamp, [p.stat().st_mtime_ns for p in sidecars])
+
+    def test_final_decode_mixes_cached_and_new_segments(self):
+        self.store(0, self.clip("a0.mp4", 48), validated=True)
+        self.decode(self.handle())
+        self.store(1, self.clip("b1.mp4", 36))
+        result = self.decode(self.handle())
+        self.assertEqual(te.probe_media(FFMPEG, Path(result["result"][0].path))["frames"], 84)
+
+    def test_final_decode_with_a_different_codec_transcodes_the_sidecars(self):
+        self.store(0, self.clip("a0.mp4", 24), validated=True)
+        self.store(1, self.clip("b1.mp4", 24), validated=True)
+        result = self.decode(self.handle(), codec="H.265 / HEVC", crf=28, preset="ultrafast")
+        out = Path(result["result"][0].path)
+        self.assertEqual(out.suffix.lower(), ".mp4")
+        self.assertEqual(te.probe_media(FFMPEG, out)["frames"], 48)
+
+    def test_x2_final_decode_is_refused_with_a_reason(self):
+        self.store(0, self.clip("a0.mp4", 24), validated=True)
+        manifest = self.disk._load_manifest_from_paths(self.data_path, self.manifest_path)
+        profile = self.disk._apply_final_decode_record(
+            self.disk.normalize_full_batch_export_profile({"codec": "H.264", "crf": 17, "preset": "fast"}),
+            self.disk._final_decode_record(self.disk.FINAL_DECODE_X2, "MiniMax-H3-X2-Detail-v1.safetensors"))
+        with self.assertRaisesRegex(ValueError, "tela"):
+            self.disk._ensure_ref2va_final_segment_cache(self.data_path, self.manifest_path, manifest, 0, None, 24.0, FFMPEG, profile)
+
+    def test_final_decode_clip_by_clip_candidate_preview(self):
+        self.store(0, self.clip("a0.mp4", 24), validated=True)
+        self.store(1, self.clip("b1.mp4", 36))             # the unvalidated candidate
+        result = self.decode(self.handle("clip_by_clip", stop=True))
+        info = result["ui"]["h3_preview_info"][0]
+        self.assertEqual((info["mode"], info["total_clips"], info["cache_mode"]), ("clip_by_clip", 2, "full_cached_prefix_plus_candidate"))
+        autosave = Path(info["autosave_path"])
+        self.assertEqual(te.probe_media(FFMPEG, autosave)["frames"], 60)
+
+    def test_final_decode_clip_by_clip_all_validated_uses_the_committed_preview(self):
+        self.store(0, self.clip("a0.mp4", 24), validated=True)
+        self.store(1, self.clip("b1.mp4", 24), validated=True)
+        result = self.decode(self.handle("clip_by_clip"))
+        self.assertEqual(result["ui"]["h3_preview_info"][0]["cache_mode"], "committed_full_cache")
+        self.assertEqual(te.probe_media(FFMPEG, Path(result["ui"]["h3_preview_info"][0]["autosave_path"]))["frames"], 48)
+
+    def test_missing_audio_cache_is_a_clear_error_not_a_latent_decode(self):
+        manifest, _ = self.store(0, self.clip("a0.mp4", 24), validated=True)
+        segments = [dict(s) for s in manifest["segments"]]
+        segments[0].pop("decoded_audio")
+        manifest = dict(manifest, segments=segments)
+        self.disk._write_json_atomic(self.manifest_path, manifest)
+        with self.assertRaisesRegex(RuntimeError, "no cached audio"):
+            self.decode(self.handle())
+
+    def test_export_profile_builds_the_sidecar_immediately(self):
+        _, info = self.store(0, self.clip("a0.mp4", 24), export_profile={"codec": "H.264", "crf": 17, "preset": "fast"})
+        self.assertEqual(len(list(self.data_path.with_suffix(".final.video").glob("ref2va_*.mp4"))), 1)
+        self.assertEqual(info["frames"], 24)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# MiniMaxH3MasterExtender.extend() with a fake tela binary
+# ---------------------------------------------------------------------------------------------------------------------
+
+class _LazyStub(types.ModuleType):
+    """A module that answers any attribute with a placeholder (the engine pack the Master node imports names from)."""
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        value = mock.MagicMock(name=name)
+        setattr(self, name, value)
+        return value
+
+
+def _load_master_module(output_dir, input_dir):
+    disk = _load_disk_module(output_dir)
+
+    class LoadImage:
+        def load_image(self, path):
+            from PIL import Image
+            arr = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32) / 255.0
+            return (torch.from_numpy(arr).unsqueeze(0), None)
+
+    def stub(name, **attrs):
+        module = sys.modules.get(name) or types.ModuleType(name)
+        module.__dict__.update(attrs)
+        sys.modules[name] = module
+        return module
+
+    fp = sys.modules["folder_paths"]
+    fp.get_input_directory = lambda: str(input_dir)
+    fp.get_annotated_filepath = lambda name: str(Path(input_dir) / name)
+    fp.get_filename_list = lambda kind: ["h3\\minimax_h3_DMAD_4step.safetensors"]
+    fp.get_full_path = lambda kind, name: str(Path(input_dir) / "loras" / name.replace("\\", "/"))
+    fp.folder_names_and_paths = {}
+    fp.get_folder_paths = lambda kind: [str(Path(input_dir).parent / "models" / "diffusion_models")]
+    stub("nodes", LoadImage=LoadImage, NODE_CLASS_MAPPINGS={})
+    stub("server", PromptServer=types.SimpleNamespace(instance=mock.MagicMock()))
+    stub("aiohttp", web=mock.MagicMock())
+    stub("comfy.samplers", KSampler=types.SimpleNamespace(SAMPLERS=["euler", "dpmpp_2m"], SCHEDULERS=["simple", "beta"]))
+    sys.modules["comfy"].samplers = sys.modules["comfy.samplers"]
+    sys.modules["comfy"].model_management = stub("comfy.model_management", unload_all_models=mock.MagicMock(), soft_empty_cache=mock.MagicMock(),
+                                                  processing_interrupted=lambda: False)
+    sys.modules["h3ext.pdd_pure_engine"] = _LazyStub("h3ext.pdd_pure_engine")
+    pdd = sys.modules["h3ext.pdd_pure_engine"]
+    pdd.PIH3_ACCEL_MODE = te.PIH3_ACCEL_MODE
+    pdd.ANYFLOW2_ACCEL_MODE = te.ANYFLOW2_ACCEL_MODE
+    pdd.HYPERFLOW_ACCEL_MODE = "HyperFlow 8-step"
+    pdd.PASS2_ENGINES = ["LoRA refine", "pi-H3 refine (DWD, no VAE decode)", "upscale only (no Pass 2)"]
+    pdd.PASS2_ENGINE_LORA = "LoRA refine"
+    pdd.PASS2_ENGINE_UPSCALE_ONLY = "upscale only (no Pass 2)"
+    pdd.PIH3_VERSIONS = {"1.0 DWD": ({2: "a", 4: "b"}, None), "1.5 DWD": ({2: "c", 4: "d"}, None), "UltraFrame DWD (Ref2VA)": ({2: "e", 3: "f", 4: "g"}, None)}
+    pdd.PIH3_VERSION_DEFAULT = "1.0 DWD"
+    pdd.PIH3_BASE_DEFAULT = "model input"
+    pdd.PASS1_CFG_DEFAULT, pdd.CFG_STEPS_DEFAULT, pdd.CFG_HANDOFF_STEPS_DEFAULT = 4.5, 24, 8
+    pdd.CFG_ACCEL_MODE, pdd.CFG_HANDOFF_ACCEL_MODE = "Base + CFG (undistilled)", "CFG \u2192 Pika hand-off"
+    pdd.FLASH_ACCEL_MODE, pdd.HANDOFF_ACCEL_MODE = "HyperFlow Flash (GGUF)", "Pika \u2192 Flash hand-off"
+    pdd.parse_resolution = lambda text, w, h: tuple(int(v) for v in str(text).split()[0].split("x"))
+    pdd.duration_to_h3_frames = te.h3_frame_count
+    pdd.resolve_accel_mode = None
+    pdd.pih3_pack_module = lambda: None                     # the piFlow pack is NOT installed: tela must not need it
+    pdd.pih3_missing_pack_error = lambda: RuntimeError("piFlow pack missing")
+    pdd.pih3_base_name = lambda model: "model input"
+    pdd.check_pih3_version = lambda v: v
+    pdd.check_pih3_steps = lambda n, v=None: int(n)
+    pdd.pih3_steps_for = lambda v: (2, 4)
+    pdd.pih3_shift_audio_for = lambda v: 3.0
+    pdd.anyflow2_missing_nodes = lambda: ["AnyFlow2LoraLoader"]
+    pdd.normalize_final_decode = lambda v: "standard"
+    spec = importlib.util.spec_from_file_location("h3ext.master_node", ROOT / "master_node.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["h3ext.master_node"] = module
+    spec.loader.exec_module(module)
+    module.resolve_accel_mode = lambda accel, frames: (accel, False, frames)
+    module.normalize_final_decode = lambda v: "standard" if v in (None, "", "standard") else v
+    return module, disk
+
+
+FAKE_TELA = r"""
+import json, os, subprocess, sys
+a = sys.argv[1:]
+ffmpeg = os.environ["FAKE_TELA_FFMPEG"]
+log = os.environ["FAKE_TELA_LOG"]
+out = a[a.index("-o") + 1]
+if "--shots" in a:
+    board = json.load(open(a[a.index("--shots") + 1][1:]))
+    frames = [s["frames"] for s in board["shots"]]
+    firsts = [s.get("first_frame") for s in board["shots"]]
+    first_exists = bool(firsts[0]) and firsts[0] != "prev" and os.path.isfile(firsts[0])
+    prompts = [s["prompt"] for s in board["shots"]]
+    shot_refs = [s.get("ref") for s in board["shots"]]
+    seeds = [s["seed"] for s in board["shots"]]
+else:
+    frames = [int(a[a.index("--frames") + 1])]
+    firsts = [a[a.index("--first-frame") + 1] if "--first-frame" in a else None]
+    first_exists = bool(firsts[0]) and os.path.isfile(firsts[0])
+    prompts = [open(a[a.index("--prompt") + 1][1:]).read()]
+    shot_refs = [None]
+    seeds = [int(a[a.index("--seed") + 1])]
+with open(log, "a") as f:
+    f.write(json.dumps({"argv": a, "frames": frames, "firsts": firsts, "first_exists": first_exists, "prompts": prompts, "seeds": seeds, "shot_refs": shot_refs,
+                        "env": {k: os.environ.get(k) for k in ("COMFYUI_MODELS", "TELA_OVERWRITE")}}) + chr(10))
+print("encode", flush=True)
+for i in range(len(frames)):
+    print(f"shot {i + 1}/{len(frames)}", flush=True)
+    print("step 1/2", flush=True)
+total = sum(frames)
+subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000",
+                "-frames:v", str(total), "-t", str(total / 24), "-ac", "2", "-c:a", "aac", "-c:v", "libx264", "-pix_fmt", "yuv420p", out], check=True)
+print("[tela:perf] total 1.0s vram 20.0 GB", flush=True)
+"""
+
+
+@unittest.skipUnless(FFMPEG and torch is not None, "ffmpeg and torch are required")
+class MasterNodeWithTela(unittest.TestCase):
+    def setUp(self):
+        from PIL import Image
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.saved_modules = dict(sys.modules)
+        self.addCleanup(self.restore_modules)
+        (self.root / "input").mkdir()
+        Image.fromarray(np.full((64, 48, 3), 120, dtype=np.uint8)).save(self.root / "input" / "ref_a.png")
+        Image.fromarray(np.full((64, 48, 3), 200, dtype=np.uint8)).save(self.root / "input" / "ref_b.png")
+        self.master, self.disk = _load_master_module(self.root / "output", self.root / "input")
+        (self.root / "fake_tela.py").write_text(FAKE_TELA)
+        wrapper = self.root / "tela"
+        wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {self.root / 'fake_tela.py'} \"$@\"\n")
+        wrapper.chmod(0o755)
+        self.log = self.root / "tela_calls.jsonl"
+        env = {"TELA_BIN": str(wrapper), "FAKE_TELA_LOG": str(self.log), "FAKE_TELA_FFMPEG": FFMPEG}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.node = self.master.MiniMaxH3MasterExtender()
+        self.graph = {
+            "5": {"class_type": "MiniMaxH3MasterExtender", "inputs": {"model": ["3", 0]}},
+            "3": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["2", 0]}},
+            "2": {"class_type": "UNETLoader", "inputs": {"unet_name": "hyb25-nvfp4.safetensors"}},
+        }
+
+    def restore_modules(self):
+        for name in list(sys.modules):
+            if name not in self.saved_modules:
+                del sys.modules[name]
+        sys.modules.update(self.saved_modules)
+
+    def clips(self, n=3, **over):
+        return [{"prompt": f"prompt number {i} with <Picture 1>", "duration": 5, "seed": 10 + i, "validated": False, "seed_mode": "fixed", **over} for i in range(n)]
+
+    def run_extend(self, clips, run_mode="full_batch", **over):
+        kw = dict(
+            model=object(), clip=object(), vae=object(), audio_vae=object(), upscaler_model="u", run_mode=run_mode,
+            pass1_resolution="608x352 (16:9)", pass2_resolution="off (pass 1 only)", pass2_denoise=0.25, context_length="auto",
+            audio_context_length=0, identity_continuity=False, smart_offload=False, clips_json=json.dumps(clips),
+            refs_json=json.dumps({"images": ["ref_a.png", "ref_b.png"]}), unique_id="5", prompt=self.graph, extra_pnginfo=None,
+            accel_mode=te.PIH3_ACCEL_MODE, pdd_nfe="4", sla_enabled=True, sla_sparsity=0.95, sparse_method="spark-attn",
+            cache_clips=True, rewrite_mode="off", pih3_version="1.5 DWD", pih3_steps=2, chain_memory="picture + context",
+            ref_codec_prune=True, ref_image_size="max", pih3_recipe="1.5 DWD 4-step clean audio + chainable (opt_v1_chain)",
+            tst_enabled=True, render_backend="auto (tela)", tela_attn="fp8", final_decode="standard",
+        )
+        kw.update(over)
+        return self.node.extend(**kw)
+
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def cache_manifest(self, handle):
+        return json.loads(Path(handle["manifest_path"]).read_text())
+
+    def test_full_batch_runs_one_warm_process_and_caches_every_clip(self):
+        clips = self.clips(3)
+        handle, count, validated, status, last = self.run_extend(clips)
+        calls = self.calls()
+        self.assertEqual(len(calls), 1, "one warm tela process for the whole batch")
+        call = calls[0]
+        argv = call["argv"]
+        self.assertEqual(call["frames"], [124, 124, 124])
+        self.assertEqual(call["firsts"], [None, "prev", "prev"])
+        self.assertEqual(call["env"], {"COMFYUI_MODELS": str(self.root / "models"), "TELA_OVERWRITE": "1"})
+        self.assertEqual(argv[argv.index("--checkpoint") + 1], "hyb25-nvfp4.safetensors")
+        self.assertIn("pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors", argv)
+        self.assertEqual([argv[i + 1] for i, v in enumerate(argv) if v == "--quant"], ["dit=nvfp4", "text=auto", "attn=fp8"])
+        self.assertEqual(argv[argv.index("--spark-topk") + 1], "0.05")
+        self.assertEqual((argv[argv.index("--width") + 1], argv[argv.index("--height") + 1]), ("608", "352"))
+        self.assertEqual(len([v for v in argv if v == "--ref"]), 2)
+        self.assertEqual([Path(argv[i + 1]).name for i, v in enumerate(argv) if v == "--ref"], ["ref_a.png", "ref_b.png"], "input-folder files are passed as they are")
+        self.assertEqual((count, validated), (3, 0))
+        self.assertIn("Rendered 3 clip(s) via tela (fp8)", status)
+        self.assertEqual(tuple(last.shape), (1, 96, 128, 3), "the last frame of the last clip (the fake tela always draws 128x96)")
+        self.assertEqual(last.dtype, torch.float32)
+        manifest = self.cache_manifest(handle)
+        self.assertEqual([s["source"] for s in manifest["segments"]], ["tela"] * 3)
+        self.assertEqual([s["frames"] for s in manifest["segments"]], [124, 124, 124])
+        self.assertEqual(manifest["render_backend"], ["tela", "fp8"])
+        self.assertEqual(len([f for f in manifest["clip_fingerprints"] if f]), 3)
+        self.assertFalse(handle["stop"])
+        self.assertEqual(handle["run_mode"], "full_batch")
+        self.assertEqual(handle["next_index"], 3)
+        sys.modules["comfy"].model_management.unload_all_models.assert_called()
+        # ...and Final Decode joins them with audio
+        out = self.disk.MiniMaxH3MotionContextDiskFinalDecode().export(
+            cache=handle, vae=None, audio_vae=object(), fps=24.0, filename_prefix="m", output_directory=str(self.root / "out"), codec="H.264", crf=20,
+            preset="ultrafast", audio_bitrate="128k", unique_id="9", save_output=True)
+        info = te.probe_media(FFMPEG, Path(out["result"][0].path))
+        self.assertEqual(info["frames"], 372)
+        self.assertTrue(info["has_audio"])
+
+    def test_the_prompt_text_never_reaches_the_log(self):
+        with self.assertLogs("minimax_h3_master_extender", level="DEBUG") as logs:
+            self.run_extend(self.clips(2))
+        self.assertFalse(any("prompt number" in line for line in logs.output))
+
+    def test_second_run_reuses_everything_without_starting_tela(self):
+        clips = self.clips(2)
+        self.run_extend(clips)
+        handle, count, validated, status, last = self.run_extend(clips)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual((count, validated), (2, 2))
+        self.assertIn("Rendered 0 clip(s) via tela (fp8), reused 2/2", status)
+        self.assertEqual(tuple(last.shape), (1, 96, 128, 3), "last_frame comes from the cached clip")
+
+    def test_changed_clip_resumes_from_the_cached_last_frame(self):
+        clips = self.clips(3)
+        self.run_extend(clips)
+        clips[1]["prompt"] = "a different second clip"
+        handle, _, validated, _, _ = self.run_extend(clips)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        resume = calls[1]
+        self.assertEqual(resume["frames"], [124, 124], "clips 2 and 3 re-render together")
+        self.assertTrue(resume["first_exists"], "shot 1 starts from the PNG of clip 1's last frame")
+        self.assertEqual(resume["firsts"][1], "prev")
+        self.assertEqual(validated, 1)
+        self.assertEqual(len(self.cache_manifest(handle)["segments"]), 3)
+
+    def test_clip_by_clip_renders_one_clip_then_pauses(self):
+        clips = self.clips(3)
+        handle, count, validated, status, _ = self.run_extend(clips, run_mode="clip_by_clip")
+        self.assertEqual(self.calls()[0]["frames"], [124])
+        self.assertTrue(handle["stop"])
+        self.assertEqual(len(self.cache_manifest(handle)["segments"]), 1)
+        # validate clip 1 and continue: clip 2 starts from clip 1's last frame
+        clips[0]["validated"] = True
+        handle, _, validated, _, _ = self.run_extend(clips, run_mode="clip_by_clip")
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1]["first_exists"])
+        self.assertEqual(calls[1]["frames"], [124])
+        self.assertEqual(validated, 1)
+        manifest = self.cache_manifest(handle)
+        self.assertEqual([s["validated"] for s in manifest["segments"]], [True, False])
+        preview = self.disk.MiniMaxH3MotionContextDiskFinalDecode().export(
+            cache=handle, vae=None, audio_vae=object(), fps=24.0, filename_prefix="cbc", output_directory=str(self.root / "out"), codec="H.264", crf=20,
+            preset="ultrafast", audio_bitrate="128k", unique_id="9", save_output=True)
+        self.assertEqual(preview["ui"]["h3_preview_info"][0]["total_clips"], 2)
+
+    def test_per_clip_refs_become_a_shot_override(self):
+        clips = self.clips(2)
+        clips[1]["refs"] = [2]
+        self.run_extend(clips)
+        call = self.calls()[0]
+        self.assertEqual(len([v for v in call["argv"] if v == "--ref"]), 2, "the job pictures stay on the command line")
+        self.assertIsNone(call["shot_refs"][0])
+        self.assertEqual([Path(p).name for p in call["shot_refs"][1]], ["ref_b.png"], "clip 2 lists only its own picture")
+
+    def test_changing_the_attention_or_backend_re_renders(self):
+        clips = self.clips(2)
+        self.run_extend(clips, tela_attn="fp8")
+        self.run_extend(clips, tela_attn="int8")
+        self.assertEqual(len(self.calls()), 2, "tela_attn is part of the cache key")
+        self.run_extend(clips, tela_attn="int8")
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_turbo_lora_uses_fold_or_branch_and_the_resolved_lora(self):
+        self.graph["2"]["inputs"]["unet_name"] = "plain-int8.safetensors"
+        self.run_extend(self.clips(1), accel_mode="Turbo LoRA", turbo_lora="h3\\minimax_h3_DMAD_4step.safetensors", turbo_lora_strength=1.0,
+                        turbo_sampler="euler", turbo_scheduler="simple", pdd_nfe="4", pih3_version="1.0 DWD")
+        argv = self.calls()[0]["argv"]
+        lora = argv[argv.index("--lora") + 1]
+        self.assertTrue(lora.endswith("minimax_h3_DMAD_4step.safetensors:1.0:fold"), lora)
+        self.assertEqual(argv[argv.index("--steps") + 1], "4")
+
+    def test_explicit_tela_refuses_an_unsupported_run_with_the_reason(self):
+        with self.assertRaisesRegex(ValueError, "pass 2 is on"):
+            self.run_extend(self.clips(1), render_backend="tela", pass2_resolution="1280x720 (16:9)")
+        self.assertEqual(self.calls(), [])
+
+    def test_auto_and_comfyui_fall_through_to_the_comfyui_engine(self):
+        class Reached(Exception):
+            pass
+
+        self.master.MasterEngine = mock.Mock(side_effect=Reached)
+        self.master.pih3_pack_module = lambda: object()                    # the piFlow pack is installed for these two
+        with self.assertRaises(Reached):                                   # pass 2 on: tela cannot, auto hands it to ComfyUI
+            self.run_extend(self.clips(1), pass2_resolution="1280x720 (16:9)", pih3_steps=2)
+        with self.assertRaises(Reached):                                   # supported run, but the user chose comfyui
+            self.run_extend(self.clips(1), render_backend="comfyui", accel_mode="Turbo LoRA", turbo_lora="x.safetensors", pih3_version="1.0 DWD")
+        self.assertEqual(self.calls(), [])
+        # the ComfyUI path still needs its node pack: the error tela made unnecessary comes back when ComfyUI has to render
+        self.master.pih3_pack_module = lambda: None
+        with self.assertRaisesRegex(RuntimeError, "piFlow pack missing"):
+            self.run_extend(self.clips(1), render_backend="comfyui")
+        # ...and an old chain written by ComfyUI is not reused by tela (the backend is part of the key)
+        self.assertEqual(self.calls(), [])
+
+    def test_switching_backend_drops_the_cached_chain(self):
+        clips = self.clips(2)
+        self.run_extend(clips)
+        self.master.MasterEngine = mock.Mock(side_effect=RuntimeError("engine reached"))
+        with self.assertRaisesRegex(RuntimeError, "engine reached"):
+            self.run_extend(clips, render_backend="comfyui", accel_mode="Turbo LoRA", turbo_lora="x.safetensors", pih3_version="1.0 DWD")
+        data_path, manifest_path = self.disk._chain_paths("master_v2_" + self.master._chain_key(clips))
+        manifest = json.loads(Path(manifest_path).read_text())
+        self.assertEqual(manifest["segments"], [])
+        self.assertNotIn("render_backend", manifest)
+
+    def test_text_encoder_is_forwarded_and_the_bridge_does_not_block(self):
+        self.graph["5"]["inputs"]["clip"] = ["4", 0]
+        self.graph["4"] = {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen-heretic-nvfp4.safetensors"}}
+        self.run_extend(self.clips(1), semantic_bridge="BUNNY_H3_ActionLogic_Bridge_V2.safetensors")
+        argv = self.calls()[0]["argv"]
+        self.assertEqual(argv[argv.index("--text-encoder") + 1], "qwen-heretic-nvfp4.safetensors")
+        self.assertIn("text=nvfp4a8", argv)
+
+    def test_active_upstream_lora_sends_auto_to_comfyui_and_explicit_tela_errors(self):
+        self.graph["3"]["inputs"].update({"lora_name": "style.safetensors", "strength_model": 1.0})
+        with self.assertRaisesRegex(ValueError, "upstream LoRA stack is not forwarded"):
+            self.run_extend(self.clips(1), render_backend="tela")
+        self.master.MasterEngine = mock.Mock(side_effect=RuntimeError("engine reached"))
+        self.master.pih3_pack_module = lambda: object()
+        with self.assertRaisesRegex(RuntimeError, "engine reached"):
+            self.run_extend(self.clips(1))
+        self.assertEqual(self.calls(), [])
+
+    def test_explicit_tela_without_a_binary_says_so(self):
+        with mock.patch.dict(os.environ, {"TELA_BIN": str(self.root / "missing"), "HOME": str(self.root / "nowhere")}), \
+                mock.patch("shutil.which", return_value=None):
+            with self.assertRaisesRegex(ValueError, "tela binary not found"):
+                self.run_extend(self.clips(1), render_backend="tela")
+
+    def test_a_failing_tela_leaves_no_half_written_clip(self):
+        (self.root / "fake_tela.py").write_text("import sys\nprint('boom')\nsys.exit(2)\n")
+        with self.assertRaisesRegex(RuntimeError, "code 2"):
+            self.run_extend(self.clips(2))
+        data_path, manifest_path = self.disk._chain_paths("master_v2_" + self.master._chain_key(self.clips(2)))
+        manifest = json.loads(Path(manifest_path).read_text())
+        self.assertEqual(manifest["segments"], [])
+
+    def test_workflow_without_the_new_inputs_defaults_to_tela_fp4(self):
+        handle, *_ = self.run_extend(self.clips(1), render_backend=None, tela_attn=None)
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4"])
+        handle, *_ = self.run_extend(self.clips(1), render_backend="", tela_attn="")
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4"])
+        self.assertEqual(self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(render_backend="", tela_attn=""), True)
+        self.assertIn("render_backend", self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(render_backend="gpu"))
+        self.assertIn("tela_attn", self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(tela_attn="fp16"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -300,3 +300,17 @@ export function cacheClipsValue(value) {
     return value === true;
 }
 
+// render_backend and tela_attn are appended after ref_codec_prune (before the time_gate_json socket): a workflow saved before them carries
+// master_ui's "" (or nothing) in those slots. "" / unknown = the defaults, "auto (tela)" and "fp4": tela renders what it can, ComfyUI the rest.
+export const RENDER_BACKENDS = ["auto (tela)", "tela", "comfyui"];
+export const RENDER_BACKEND_DEFAULT = "auto (tela)";
+export const TELA_ATTN_MODES = ["fp4", "fp8", "int8"];
+export const TELA_ATTN_DEFAULT = "fp4";
+export function renderBackendValue(value, options) {
+    const allowed = Array.isArray(options) && options.length ? options : RENDER_BACKENDS;
+    return typeof value === "string" && allowed.includes(value) ? value : RENDER_BACKEND_DEFAULT;
+}
+export function telaAttnValue(value, options) {
+    const allowed = Array.isArray(options) && options.length ? options : TELA_ATTN_MODES;
+    return typeof value === "string" && allowed.includes(value) ? value : TELA_ATTN_DEFAULT;
+}
