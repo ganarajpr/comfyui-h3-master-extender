@@ -1568,6 +1568,22 @@ class ServeOptions(unittest.TestCase):
         self.assertFalse(any(o.startswith("cfg") for o in opts), "cfg is a top-level request field")
         self.assertEqual(te.flags_to_serve_options([]), [])
 
+    def test_spectral_flags_are_per_request_not_serve_startup(self):
+        flags = ["--steps", "4", "--spectral-trace", "fixed", "--spectral-schedule", "0.65@0,1.0@2", "--spectral-delta", "0.01",
+                 "--spectral-min-scale", "0.5", "--spectral-calib", "c.json", "--spark", "on"]
+        cmd = te.build_serve_cmd("/bin/tela", 8788, "ck.safetensors", flags)
+        self.assertFalse(any(c.startswith("--spectral") for c in cmd))
+        for value in ("fixed", "0.65@0,1.0@2", "0.01", "0.5", "c.json"):
+            self.assertNotIn(value, cmd)
+        self.assertEqual(cmd[cmd.index("--steps"):cmd.index("--steps") + 2], ["--steps", "4"])
+        self.assertEqual(cmd[cmd.index("--spark"):cmd.index("--spark") + 2], ["--spark", "on"])
+        for mode in te.TELA_SPECTRAL_MODES:
+            sf = te.spectral_flags(mode, te.PIH3_ACCEL_MODE, pih3_steps=4)
+            self.assertFalse(any(c.startswith("--spectral") for c in te.build_serve_cmd("/bin/tela", 1, "ck", ["--steps", "4"] + sf)))
+            opts = te.flags_to_serve_options(["--steps", "4"] + sf)
+            self.assertTrue(all(any(o.startswith(f[2:] + "=") for o in opts) for f in sf if f.startswith("--")), mode)
+        self.assertIn("spectral-schedule=0.65@0,1.0@2", te.flags_to_serve_options(flags))
+
     def test_env_switches_and_port(self):
         self.assertTrue(te.serve_enabled({}))
         for off in ("0", "off", "False", "no"):

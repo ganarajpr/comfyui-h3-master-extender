@@ -1126,13 +1126,33 @@ def flags_to_serve_options(flags, checkpoint_name=None, text_encoder=None, first
     return options
 
 
+# Per-request options: sent on every POST /render (flags_to_serve_options), never at `tela serve` startup, where they would be baked into
+# serve's base options and stop a later request from switching Spectral Tracing to off / online.
+_SERVE_STARTUP_DROPPED_FLAGS = ("--spectral-trace", "--spectral-schedule", "--spectral-delta", "--spectral-min-scale", "--spectral-calib")
+
+
+def _strip_flags(flags, dropped):
+    """``flags`` without the ``dropped`` ``--key`` flags and the value that follows each (if any)."""
+    items = [str(f) for f in flags]
+    kept, i = [], 0
+    while i < len(items):
+        if items[i] in dropped:
+            i += 1
+            if i < len(items) and not items[i].startswith("--"):
+                i += 1
+            continue
+        kept.append(items[i])
+        i += 1
+    return kept
+
+
 def build_serve_cmd(tela_bin, port, checkpoint_name, flags, text_encoder=None):
     """``tela serve`` warm for the first render: checkpoint, text encoder, sampling / quant / spark flags, audio on, no preview."""
     cmd = [str(tela_bin), "serve", "--listen", f"127.0.0.1:{int(port)}", "--allow-legacy-render", "--allow-local-paths",
            "--checkpoint", str(checkpoint_name)]
     if text_encoder:
         cmd += ["--text-encoder", str(text_encoder)]
-    return cmd + list(flags) + ["--audio", "generate", "--preview", "off"]
+    return cmd + _strip_flags(flags, _SERVE_STARTUP_DROPPED_FLAGS) + ["--audio", "generate", "--preview", "off"]
 
 
 class TelaServeClient:
