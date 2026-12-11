@@ -778,6 +778,7 @@ def parse_pih3_adapter_opts(text):
     "blocks": "0-49", "nonblock": false}: the loaded adapter's weights become (1-mix)*this + mix*file, see blend_pih3_adapters;
     applied first, before the other options)."""
     import json as _json
+    import math
     if not text or not str(text).strip():
         return {}
     o = _json.loads(text)
@@ -786,9 +787,10 @@ def parse_pih3_adapter_opts(text):
     bad = set(o) - {"strength", "blocks", "keep_base_audio_out", "keep_base_final_layer", "final_layer_mix",
                     "final_layer_mix_parts", "pre_loras", "block_strength",
                     "audio_channel_mix", "audio_mod_mix", "audio_lora_mask", "audio_neuron_mask", "activation_probe", "mod_edits",
-                    "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context", "colour_neurons",
+                    "audio_neuron_full", "adapter_blend", "audio_out_gain", "raw_context", "context_source", "colour_neurons",
                     "audio_token_mlp", "video_token_mlp", "audio_final_adaln", "dwd_norm_scale", "dwd_rgb_fold",
-                    "text_attn_boost", "audio_first", "audio_post", "chain_overlap_stab"}
+                    "text_attn_boost", "audio_first", "audio_post", "chain_overlap_stab",
+                    "split_b46_lora", "dwd_norm_shift_scale", "dwd_norm_var_scale", "dwd_rgb_matrix"}
     if bad:
         raise ValueError(f"pih3_adapter_json: unknown keys {sorted(bad)}")
     out = {}
@@ -1014,6 +1016,53 @@ def parse_pih3_adapter_opts(text):
         if not 0.0 <= sat <= 2.0:
             raise ValueError("pih3_adapter_json: dwd_rgb_fold.sat must be in [0.0, 2.0]")
         out["dwd_rgb_fold"] = {"contrast": contrast, "lift": lift, "sat": sat}
+    if "split_b46_lora" in o and o["split_b46_lora"] is not None and o["split_b46_lora"] is not False:
+        sb = o["split_b46_lora"]
+        if sb is True:
+            out["split_b46_lora"] = True
+        elif isinstance(sb, str) and sb.strip():
+            out["split_b46_lora"] = sb.strip()
+        else:
+            raise ValueError("pih3_adapter_json: split_b46_lora must be true or a LoRA file name under the loras folder")
+    for _dk in ("dwd_norm_shift_scale", "dwd_norm_var_scale"):
+        if o.get(_dk) is not None:
+            _dv = o[_dk]
+            if isinstance(_dv, bool) or not isinstance(_dv, (int, float)) or not math.isfinite(float(_dv)) or not 0.0 <= float(_dv) <= 2.0:
+                raise ValueError(f"pih3_adapter_json: {_dk} must be a number in [0, 2]")
+            out[_dk] = float(_dv)
+    if o.get("dwd_rgb_matrix") is not None:
+        drm = o["dwd_rgb_matrix"]
+        if not isinstance(drm, dict):
+            raise ValueError("pih3_adapter_json: dwd_rgb_matrix must be an object")
+        bad_drm = set(drm) - {"M", "d", "equalize_first_frame"}
+        if bad_drm:
+            raise ValueError(f"pih3_adapter_json: dwd_rgb_matrix unknown keys {sorted(bad_drm)}")
+
+        def _drm_nums(vals):
+            if not isinstance(vals, (list, tuple)):
+                return None
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in vals):
+                return None
+            return [float(v) for v in vals]
+        m_in = drm.get("M")
+        if m_in is None:
+            m_out = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        else:
+            rows = [_drm_nums(r) for r in m_in] if isinstance(m_in, (list, tuple)) else None
+            if rows is None or len(rows) != 3 or any(r is None or len(r) != 3 for r in rows):
+                raise ValueError("pih3_adapter_json: dwd_rgb_matrix.M must be a 3x3 list of finite numbers")
+            m_out = rows
+        d_in = drm.get("d")
+        if d_in is None:
+            d_out = [0.0, 0.0, 0.0]
+        else:
+            d_out = _drm_nums(d_in)
+            if d_out is None or len(d_out) != 3:
+                raise ValueError("pih3_adapter_json: dwd_rgb_matrix.d must be a list of 3 finite numbers")
+        eq = drm.get("equalize_first_frame", False)
+        if not isinstance(eq, bool):
+            raise ValueError("pih3_adapter_json: dwd_rgb_matrix.equalize_first_frame must be a boolean")
+        out["dwd_rgb_matrix"] = {"M": m_out, "d": d_out, "equalize_first_frame": eq}
     if o.get("text_attn_boost") is not None:
         tab = dict(o["text_attn_boost"])
         bad_tab = set(tab) - {"blocks", "k_scale", "v_scale", "sigma_min"}
@@ -1042,6 +1091,10 @@ def parse_pih3_adapter_opts(text):
         out["text_attn_boost"] = {"blocks": blk_str, "k_scale": k_scale, "v_scale": v_scale, "sigma_min": sigma_min}
     if "raw_context" in o:
         out["raw_context"] = bool(o["raw_context"])
+    if "context_source" in o:
+        if o["context_source"] not in PIH3_CONTEXT_SOURCES:
+            raise ValueError(f"pih3_adapter_json: context_source must be one of {list(PIH3_CONTEXT_SOURCES)}, got {o['context_source']!r}")
+        out["context_source"] = o["context_source"]
     if "chain_overlap_stab" in o:
         out["chain_overlap_stab"] = parse_chain_overlap_stab(o["chain_overlap_stab"])
     _af_on = o.get("audio_first") not in (None, False)
@@ -2487,6 +2540,299 @@ def edit_pih3_dwd_rgb_fold(dwd_sd, contrast=1.0, lift=0.0, sat=1.0):
     return dwd_sd
 
 
+def edit_pih3_dwd_norm_shift_var(dwd_sd, shift_scale=1.0, var_scale=1.0):
+    """dwd_norm_shift_scale / dwd_norm_var_scale on dwd_norm_out.linear.{weight, bias} ([2H, 8] / [2H]; first half = scale, second half = shift).
+    shift' = shift_scale * shift. scale' = mean_c(scale) + var_scale * (scale - mean_c(scale)), the mean over the H channels: LN(x) * (1 + scale)
+    is linear in scale, so the channel-mean gain is kept at EVERY timestep embedding while the channel-wise spread shrinks by exactly var_scale."""
+    import torch
+    ss, vs = float(shift_scale), float(var_scale)
+    wk, bk = "dwd_norm_out.linear.weight", "dwd_norm_out.linear.bias"
+    if wk not in dwd_sd:
+        _LOG.warning("pi-H3: dwd_norm_shift/var skipped (%s missing from dwd_sd)", wk)
+        return dwd_sd
+    w = dwd_sd[wk]
+    half = w.shape[0] // 2
+    wf = w.float().clone()
+    w_s = wf[:half]
+    wf[:half] = w_s.mean(dim=0, keepdim=True) + vs * (w_s - w_s.mean(dim=0, keepdim=True))
+    wf[half:] *= ss
+    dwd_sd[wk] = wf.to(w.dtype)
+    if bk in dwd_sd:
+        b = dwd_sd[bk]
+        bf = b.float().clone()
+        b_s = bf[:half]
+        bf[:half] = b_s.mean() + vs * (b_s - b_s.mean())
+        bf[half:] *= ss
+        dwd_sd[bk] = bf.to(b.dtype)
+    _LOG.info("pi-H3: dwd_norm_out shift x%.3f, channel spread of scale x%.3f (half=%d)", ss, vs, half)
+    return dwd_sd
+
+
+def edit_pih3_dwd_rgb_matrix(dwd_sd, M=None, d=None, equalize_first_frame=False):
+    """dwd_rgb_matrix: the exact affine RGB transform rgb' = M @ rgb + d (rgb in [0, 1]) folded into dwd_pixel_refiner.{proj_out,
+    first_frame_proj_out}, through sol_h3's COLOR_STD / COLOR_MEAN codec (same math as edit_pih3_dwd_rgb_fold, any 3x3 M).
+    equalize_first_frame: FIRST rescale each RGB channel of first_frame_proj_out.weight so its mean row L2 norm equals proj_out's
+    (the first frame's gain pulse), THEN fold the same affine into both."""
+    import torch
+    color_mean = torch.tensor((-0.03, -0.088, -0.188), dtype=torch.float64)
+    color_std = torch.tensor((0.458, 0.448, 0.45), dtype=torch.float64)
+    a = 0.5 * color_std
+    b0 = 0.5 * (color_mean + 1.0)
+    Mt = torch.eye(3, dtype=torch.float64) if M is None else torch.as_tensor(M, dtype=torch.float64).reshape(3, 3)
+    dt = torch.zeros(3, dtype=torch.float64) if d is None else torch.as_tensor(d, dtype=torch.float64).reshape(3)
+    M_y = (Mt * (a[None, :] / a[:, None])).to(torch.float32)
+    d_y = ((Mt @ b0 + dt - b0) / a).to(torch.float32)
+
+    wk_p, wk_f = "dwd_pixel_refiner.proj_out.weight", "dwd_pixel_refiner.first_frame_proj_out.weight"
+    if equalize_first_frame and wk_p in dwd_sd and wk_f in dwd_sd:
+        Wp, Wf = dwd_sd[wk_p], dwd_sd[wk_f]
+        if Wp.shape[0] % 3 or Wf.shape[0] % 3:
+            raise ValueError(f"dwd_rgb_matrix: unexpected shapes proj_out={tuple(Wp.shape)} first_frame_proj_out={tuple(Wf.shape)}")
+        np_ = Wp.float().view(3, -1, Wp.shape[1]).norm(dim=-1).mean(dim=-1)
+        nf_ = Wf.float().view(3, -1, Wf.shape[1]).norm(dim=-1).mean(dim=-1)
+        gain = np_ / nf_.clamp_min(1e-12)
+        dwd_sd[wk_f] = (Wf.float().view(3, -1, Wf.shape[1]) * gain[:, None, None]).reshape_as(Wf).to(Wf.dtype)
+        _LOG.info("pi-H3: dwd_rgb_matrix equalized first_frame_proj_out per-channel row norms by %s", [round(float(g), 4) for g in gain])
+
+    n_folded = 0
+    for prefix in ("dwd_pixel_refiner.proj_out", "dwd_pixel_refiner.first_frame_proj_out"):
+        wk, bk = f"{prefix}.weight", f"{prefix}.bias"
+        if wk not in dwd_sd or bk not in dwd_sd:
+            continue
+        W, B = dwd_sd[wk], dwd_sd[bk]
+        if W.shape[0] % 3 != 0 or B.shape[0] != W.shape[0]:
+            raise ValueError(f"dwd_rgb_matrix: unexpected shapes for {prefix}: W={tuple(W.shape)}, B={tuple(B.shape)}")
+        K, D = W.shape[0] // 3, W.shape[1]
+        my, dy = M_y.to(device=W.device), d_y.to(device=B.device)
+        dwd_sd[wk] = torch.einsum("ij,jkd->ikd", my, W.float().view(3, K, D)).reshape_as(W).to(W.dtype)
+        dwd_sd[bk] = (torch.einsum("ij,jk->ik", my, B.float().view(3, K)) + dy[:, None]).reshape_as(B).to(B.dtype)
+        n_folded += 1
+    _LOG.info("pi-H3: dwd_rgb_matrix M=%s d=%s equalize_first_frame=%s folded into %d DWD pixel projections",
+              Mt.tolist(), dt.tolist(), bool(equalize_first_frame), n_folded)
+    return dwd_sd
+
+
+PIH3_SPLIT_B46_DEFAULT_LORAS = {
+    "1.5": {4: "pi-H3\\minimax_pi_h3_1_5_4step_fl2va_pruned_rank_64_fp16.safetensors",
+            2: "pi-H3\\minimax_pi_h3_1_5_2step_fl2va_pruned_rank_64_fp16.safetensors"},
+    "1.0": {4: "pi-H3\\minimax_pi_h3_4step_fl2va_pruned_rank_64_fp16.safetensors",
+            2: "pi-H3\\minimax_pi_h3_2step_fl2va_pruned_rank_64_fp16.safetensors"},
+}
+
+
+def pih3_split_b46_lora_file(value, adapter_file):
+    """The LoRA file (relative to the loras folder) for split_b46_lora: the string itself, or for True the Kijai LoRA matching the
+    adapter's version and step count (read from the adapter file name: '1_5' = 1.5 DWD, else a 'pi_h3_' name = 1.0 DWD; '4step' / '2step').
+    None for True when the adapter is anything else (UltraFrame, an unknown file): the caller skips split_b46_lora with a warning."""
+    if isinstance(value, str):
+        return value
+    name = str(adapter_file or "").replace("/", "\\").split("\\")[-1]
+    m = re.search(r"(\d)step", name)
+    steps = int(m.group(1)) if m else None
+    if "1_5" in name:
+        family = "1.5"
+    elif name.startswith("pi_h3_"):
+        family = "1.0"
+    else:
+        return None
+    return PIH3_SPLIT_B46_DEFAULT_LORAS[family].get(steps)
+
+
+def pih3_resolve_split_b46_lora(value, adapter_file):
+    """Full path of the split_b46_lora LoRA, or None (with a WARNING) when `value` is True and either the adapter has no matching Kijai LoRA
+    or that LoRA is not installed: the render then runs as plain 1.5 DWD instead of crashing. An explicit file name that is missing raises."""
+    import folder_paths
+    rel = pih3_split_b46_lora_file(value, adapter_file)
+    if isinstance(value, str):
+        return rel if os.path.isfile(rel) else folder_paths.get_full_path_or_raise("loras", rel)
+    if rel is None:
+        _LOG.warning("pi-H3: split_b46_lora skipped: no matching Kijai LoRA for adapter %r (only the 1.5 / 1.0 DWD 2- and 4-step adapters have one)",
+                     adapter_file)
+        return None
+    full = folder_paths.get_full_path("loras", rel)
+    if not full:
+        _LOG.warning("pi-H3: split_b46_lora skipped: LoRA %r is not in the ComfyUI loras folder (install it to enable the split); "
+                     "blocks 46-49 run the DWD weights on every step", rel)
+        return None
+    return full
+
+
+def _pih3_is_final_step(transformer_options):
+    """Same test as minimax_h3_dwd.py: the DWD head fires when this call's sigma is the last positive sigma of the sampler's schedule.
+    Missing sigmas -> True (safe: behave like the stock DWD adapter)."""
+    import torch
+    if not isinstance(transformer_options, dict):
+        return True
+    sigmas = transformer_options.get("sigmas")
+    sample_sigmas = transformer_options.get("sample_sigmas")
+    if sigmas is None or sample_sigmas is None:
+        return True
+    pos = sample_sigmas[sample_sigmas > 0]
+    return bool(pos.numel() > 0 and torch.isclose(sigmas.flatten()[0].float(), pos[-1].float().to(sigmas.device), rtol=1e-4, atol=1e-5))
+
+
+def _pih3_load_b46_lora(lora_path, blocks):
+    """blocks.{n}.* tensors of a Kijai pi-H3 LoRA -> {n: {...}} (CPU fp16 factors, float scales). Both 'diffusion_model.blocks.N.' and
+    'blocks.N.' prefixes. Raises if a needed tensor is missing, so a wrong file cannot silently do nothing."""
+    from safetensors import safe_open
+    out = {}
+    with safe_open(lora_path, framework="pt", device="cpu") as f:
+        keys = set(f.keys())
+        for n in blocks:
+            def find(suffix):
+                for pfx in (f"diffusion_model.blocks.{n}.", f"blocks.{n}."):
+                    if pfx + suffix in keys:
+                        return pfx + suffix
+                return None
+            ent = {}
+            k = find("adaln_proj.linear.diff")
+            if k is None:
+                raise ValueError(f"split_b46_lora: {os.path.basename(lora_path)} has no blocks.{n}.adaln_proj.linear.diff")
+            ent["adaln_diff"] = f.get_tensor(k)
+            for layer in ("attn.out_proj", "mlp.fc1", "mlp.fc2"):
+                ka, kb = find(f"{layer}.lora_A.weight"), find(f"{layer}.lora_B.weight")
+                if ka is None or kb is None:
+                    raise ValueError(f"split_b46_lora: {os.path.basename(lora_path)} has no blocks.{n}.{layer}.lora_A/B.weight")
+                A, B = f.get_tensor(ka), f.get_tensor(kb)
+                kal = find(f"{layer}.alpha")
+                scale = float(f.get_tensor(kal).float().item()) / A.shape[0] if kal is not None else 1.0
+                ent[layer] = (A, B, scale)
+            out[n] = ent
+    return out
+
+
+def patch_pih3_split_b46_lora(patched, lora_path, blocks=(46, 47, 48, 49)):
+    """split_b46_lora: on every step BEFORE the last one (the steps where the DWD head is idle) run `blocks` as BASE + the Kijai 1.5 LoRA
+    (adaln_proj diff, attn.out_proj, mlp.fc1, mlp.fc2) instead of the adapter's full-rank DWD tensors; on the last step call the previous
+    forward untouched (bit-for-bit the stock DWD adapter, plus any audio/video_token_mlp wrapper already installed).
+    adaln_proj goes through the block's own AdalnProj with only its `linear` swapped, so silu / reshape / chunk stay the model's own code;
+    attn.out_proj is swapped only while `state['step13']` is set around the attention call. Base weights are pinned host copies of the
+    UNPATCHED base (int8 stays int8). Call this AFTER patch_pih3_token_mlps so it wraps that wrapper."""
+    import torch
+    import torch.nn.functional as F
+    _mod_scale_shift, _mod_gate, _ = _pih3_minimax_helpers()
+    dm = patched.model.diffusion_model
+    blocks = tuple(int(b) for b in blocks)
+    lora = _pih3_load_b46_lora(lora_path, blocks)
+    obj_patches = getattr(patched, "object_patches", None) or {}
+    logged = {"first": False}
+
+    def _prev(name, live):
+        return obj_patches.get(name) or live
+
+    for n in blocks:
+        blk = dm.blocks[n]
+        ent = lora[n]
+        lin = blk.adaln_proj.linear
+        w_ad = _pih3_base_raw(dm, f"blocks.{n}.adaln_proj.linear.weight")
+        w_ad = (w_ad.dequantize() if hasattr(w_ad, "dequantize") else w_ad).detach().to(device="cpu", dtype=torch.float32)
+        adaln_w = _pih3_pinned_copy((w_ad + ent["adaln_diff"].float()).to(torch.float16))
+        adaln_b = (_pih3_pinned_copy(_pih3_base_raw(dm, f"blocks.{n}.adaln_proj.linear.bias"))
+                   if getattr(lin, "bias", None) is not None else None)
+        base = {}
+        for layer, mod in (("attn.out_proj", blk.attn.out_proj), ("mlp.fc1", blk.mlp.fc1), ("mlp.fc2", blk.mlp.fc2)):
+            base[layer] = (_pih3_pinned_copy(_pih3_base_raw(dm, f"blocks.{n}.{layer}.weight")),
+                           _pih3_pinned_copy(_pih3_base_raw(dm, f"blocks.{n}.{layer}.bias")) if getattr(mod, "bias", None) is not None else None)
+        state = {"step13": False, "adaln": False}
+        dev_cache = {}
+
+        def _factors(layer, dev, dt, ent=ent, dev_cache=dev_cache):
+            key = (layer, str(dev), dt)
+            if key not in dev_cache:
+                A, B, s = ent[layer]
+                dev_cache[key] = (A.to(device=dev, dtype=dt), B.to(device=dev, dtype=dt), s)
+            return dev_cache[key]
+
+        def _lin_lora(x, layer, dev_w=None, base=base, factors=_factors):
+            dev, cdt = x.device, (x.dtype if x.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float16)
+            A, B, s = factors(layer, dev, cdt)
+            if dev_w is not None:
+                y = _pih3_linear_safe(x, dev_w[0], dev_w[1])
+            else:
+                w, b = base[layer]
+                with _pih3_outside_malloc_graph():
+                    wd = _pih3_to_compute_device(w, dev, cdt)
+                    bd = _pih3_to_compute_device(b, dev, cdt) if b is not None else None
+                    y = _pih3_linear_safe(x, wd, bd)
+                    del wd, bd
+            lo = F.linear(F.linear(x.to(cdt), A), B)
+            if s != 1.0:
+                lo = lo * s
+            return y + lo.to(y.dtype)
+
+        def _mlp_lora(h, base=base, _lin_lora=_lin_lora):
+            chunk = _pih3_mlp_chunk_size(h.device)
+            n_tok = int(h.shape[0])
+            dev, cdt = h.device, (h.dtype if h.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float16)
+            outs = []
+            with _pih3_outside_malloc_graph():
+                # the base fc1 / fc2 cross PCIe once per call, not once per token chunk
+                dev_w = {layer: (_pih3_to_compute_device(base[layer][0], dev, cdt),
+                                 _pih3_to_compute_device(base[layer][1], dev, cdt) if base[layer][1] is not None else None)
+                         for layer in ("mlp.fc1", "mlp.fc2")}
+                try:
+                    for i in range(0, n_tok, chunk):
+                        y = _lin_lora(h[i:i + chunk], "mlp.fc1", dev_w["mlp.fc1"])
+                        gate, up = y.chunk(2, dim=-1)
+                        act = F.silu(gate).mul_(up)
+                        del y, gate, up
+                        outs.append(_lin_lora(act, "mlp.fc2", dev_w["mlp.fc2"]))
+                        del act
+                finally:
+                    del dev_w
+            return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+
+        fwd_name = f"diffusion_model.blocks.{n}.forward"
+        out_name = f"diffusion_model.blocks.{n}.attn.out_proj.forward"
+        lin_name = f"diffusion_model.blocks.{n}.adaln_proj.linear.forward"
+        prev_forward = _prev(fwd_name, blk.forward)
+        prev_out = _prev(out_name, blk.attn.out_proj.forward)
+        prev_lin = _prev(lin_name, lin.forward)
+
+        def _make(block, n, state, prev_forward, prev_out, prev_lin, adaln_w, adaln_b, _lin_lora, _mlp_lora):
+            def _out_proj_forward(y):
+                return _lin_lora(y, "attn.out_proj") if state["step13"] else prev_out(y)
+
+            def _lin_forward(x):
+                if not state["adaln"]:
+                    return prev_lin(x)
+                dev, cdt = x.device, (x.dtype if x.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float16)
+                with _pih3_outside_malloc_graph():
+                    return F.linear(x, _pih3_to_compute_device(adaln_w, dev, cdt),
+                                    _pih3_to_compute_device(adaln_b, dev, cdt) if adaln_b is not None else None)
+
+            def _forward(x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
+                kw = {} if attention is None else {"attention": attention}
+                if _pih3_is_final_step(transformer_options):
+                    return prev_forward(x, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options, **kw)
+                if not logged["first"]:
+                    logged["first"] = True
+                    _LOG.info("pi-H3: split_b46_lora is active on a pre-final step (block %d runs base + 1.5 LoRA)", n)
+                attn_fn = block.attn if attention is None else attention
+                state["adaln"] = True
+                try:
+                    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
+                finally:
+                    state["adaln"] = False
+                h = _mod_scale_shift(block.norm1(x), shift_msa, scale_msa, mod_segments)
+                state["step13"] = True
+                try:
+                    a_out = attn_fn(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                finally:
+                    state["step13"] = False
+                x = _mod_gate(x, gate_msa, a_out, mod_segments)
+                h = _mod_scale_shift(block.norm2(x), shift_mlp, scale_mlp, mod_segments)
+                return _mod_gate(x, gate_mlp, _mlp_lora(h), mod_segments)
+            return _forward, _out_proj_forward, _lin_forward
+
+        f_fwd, f_out, f_lin = _make(blk, n, state, prev_forward, prev_out, prev_lin, adaln_w, adaln_b, _lin_lora, _mlp_lora)
+        patched.add_object_patch(lin_name, f_lin)
+        patched.add_object_patch(out_name, f_out)
+        patched.add_object_patch(fwd_name, f_fwd)
+    _LOG.info("pi-H3: split_b46_lora patched blocks %s from %s", list(blocks), lora_path)
+    return patched
+
+
 def patch_pih3_audio_final_adaln(patched, mix, parts=("shift", "scale"), sigma_max=1.0):
     """audio_final_adaln: wrap diffusion_model.final_layer.forward via ModelPatcher.add_object_patch so video_seg keeps
     the adapter's exact final_layer.adaln_proj (shift, scale), while audio_seg blends selected parts with the unpatched
@@ -2725,7 +3071,7 @@ def load_pih3_model(pack, base_model, adapter_file, strength=1.0, keep_dwd=False
             model = apply_pih3_pre_loras(model, opts["pre_loras"])
         lora_sd = comfy.utils.load_torch_file(folder_paths.get_full_path_or_raise("loras", adapter_file))
         patched = comfy.sd.load_lora_for_models(model, None, lora_sd, float(strength), 0)[0]
-        _apply_pih3_post_opts(patched, opts)
+        _apply_pih3_post_opts(patched, opts, adapter_file)
         _LOG.info("pi-H3: loaded %s + %s as a ComfyUI LoRA (%d tensors, strength %.2f, no DWD head: VAE decode)",
                   base_file, adapter_file, len(lora_sd), float(strength))
         return patched
@@ -2778,21 +3124,26 @@ def load_pih3_model(pack, base_model, adapter_file, strength=1.0, keep_dwd=False
             if opts.get("dwd_rgb_fold") is not None:
                 drf = opts["dwd_rgb_fold"]
                 edit_pih3_dwd_rgb_fold(dwd_sd, drf["contrast"], drf["lift"], drf["sat"])
+            if opts.get("dwd_norm_shift_scale") is not None or opts.get("dwd_norm_var_scale") is not None:
+                edit_pih3_dwd_norm_shift_var(dwd_sd, opts.get("dwd_norm_shift_scale", 1.0), opts.get("dwd_norm_var_scale", 1.0))
+            if opts.get("dwd_rgb_matrix") is not None:
+                drm = opts["dwd_rgb_matrix"]
+                edit_pih3_dwd_rgb_matrix(dwd_sd, drm["M"], drm["d"], drm["equalize_first_frame"])
             patched = mod.DWD_HEAD_PATCHES[image_model](patched, dwd_sd, mod.load_adapter_module)
-        _apply_pih3_post_opts(patched, opts)
+        _apply_pih3_post_opts(patched, opts, adapter_file)
         _LOG.info("pi-H3: loaded %s + %s with the dwd_ head kept (adapter options applied)", base_file, adapter_file)
         return patched
     dwd = [k for k in list(adapter_sd) if k.startswith("dwd_")]
     for k in dwd:
         del adapter_sd[k]
     patched = pack.patch_model_with_adapter(model, adapter_sd, key_mapping, float(strength))
-    _apply_pih3_post_opts(patched, opts)
+    _apply_pih3_post_opts(patched, opts, adapter_file)
     _LOG.info("pi-H3: loaded %s + %s (%d adapter tensors, %d dwd_ head tensors dropped)", base_file, adapter_file,
               len(adapter_sd), len(dwd))
     return patched
 
 
-def _apply_pih3_post_opts(patched, opts):
+def _apply_pih3_post_opts(patched, opts, adapter_file=None):
     """The adapter options that edit the PATCHED model (final layer / audio edits / token-gated hooks)."""
     if opts.get("final_layer_mix", 1.0) < 1:
         blend_pih3_final_layer(patched, opts["final_layer_mix"], opts.get("final_layer_mix_parts"))
@@ -2814,6 +3165,10 @@ def _apply_pih3_post_opts(patched, opts):
         scale_pih3_audio_out(patched, opts["audio_out_gain"])
     if opts.get("audio_token_mlp") or opts.get("video_token_mlp"):
         patch_pih3_token_mlps(patched, audio_cfg=opts.get("audio_token_mlp"), video_cfg=opts.get("video_token_mlp"))
+    if opts.get("split_b46_lora"):
+        _sb = pih3_resolve_split_b46_lora(opts["split_b46_lora"], adapter_file)
+        if _sb:
+            patch_pih3_split_b46_lora(patched, _sb)
     if opts.get("audio_final_adaln"):
         afa = opts["audio_final_adaln"]
         patch_pih3_audio_final_adaln(patched, afa["mix"], afa.get("parts", ["shift", "scale"]), afa.get("sigma_max", 1.0))
@@ -2933,6 +3288,17 @@ def capture_x0_callback(base, store):
     (CFGGuider drops its `inner_model` as soon as sample() returns)."""
     def callback(step, x0, x, total_steps):
         store["x0"] = x0
+        if base is not None:
+            return base(step, x0, x, total_steps)
+    return callback
+
+
+def capture_x0_at_step_callback(base, store, step_index):
+    """Sampler callback that keeps a copy of the x0 handed over at 0-based `step_index` (in `store["x0"]`) and then defers to `base`."""
+    def callback(step, x0, x, total_steps):
+        if int(step) == step_index:
+            # a nested AV x0 is kept by reference (the sampler hands over a fresh tensor every step and never edits it)
+            store["x0"] = x0 if getattr(x0, "is_nested", False) or not torch.is_tensor(x0) else x0.clone()
         if base is not None:
             return base(step, x0, x, total_steps)
     return callback
@@ -3127,6 +3493,34 @@ def resolve_sparse_settings(hyperflow, method, start_percent, dense_blocks, sink
     return {"start": start, "dense_blocks": blocks, "sink": pick, "sources": sources}
 
 
+PIH3_CONTEXT_SOURCES = ("dwd_pixels", "x0_prev")
+
+
+def _pih3_context_steps(frames):
+    """(latent steps, frames covered) for `frames` pixel frames: H3's first latent step is 1 frame, the rest 4 each, with the
+    (1, 4, 4, 4, 4) phase the motion context slices by."""
+    steps = 0
+    covered = 0
+    while covered < frames:
+        covered += (1, 4, 4, 4, 4)[steps % 5]
+        steps += 1
+    return steps, covered
+
+
+def splice_video_tail(video, x0_tail, steps):
+    """`video` ([B, C, T, H, W]) with its last `steps` latent steps replaced by the last `steps` of `x0_tail`; earlier steps are
+    bit-identical. None when the tail cannot cover `steps` or its channel / spatial dims differ."""
+    steps = int(steps)
+    if steps <= 0 or x0_tail.ndim != 5 or video.ndim != 5 or steps > int(x0_tail.shape[2]) or steps > int(video.shape[2]):
+        return None
+    if (int(x0_tail.shape[0]), int(x0_tail.shape[1])) != (int(video.shape[0]), int(video.shape[1])) \
+            or tuple(x0_tail.shape[3:]) != tuple(video.shape[3:]):
+        return None
+    out = video.clone()
+    out[:, :, -steps:] = x0_tail[:, :, -steps:].to(device=out.device, dtype=out.dtype)
+    return out
+
+
 def _pih3_context_tail_frames(total_t, tail_frames, context_frames):
     """Minimum phase-aligned H3 tail frame count (<= tail_frames) covering `context_frames`.
     MiniMaxH3VideoVAE.encode_temporal encodes independent 17-frame (5-latent-step) chunks with zero
@@ -3258,6 +3652,7 @@ class MasterEngine:
         self.pih3_adapter_opts = parse_pih3_adapter_opts(pih3_adapter_json)
         self.pih3_probe_cfg = self.pih3_adapter_opts.pop("activation_probe", None)
         self.pih3_raw_context = bool(self.pih3_adapter_opts.pop("raw_context", False))
+        self.pih3_x0_context = self.pih3_adapter_opts.pop("context_source", "dwd_pixels") == "x0_prev"
         # audio_first does not change any adapter weight: keep it out of pih3_adapter_key (the _PIH3_CACHE patch key).
         _audio_first = self.pih3_adapter_opts.pop("audio_first", None)
         self.pih3_audio_first = _audio_first if self.pih3_mode else None
@@ -3896,6 +4291,35 @@ class MasterEngine:
         so encoding 22 frames instead of 39 for context_length=22 is bit-identical on the 7 steps motion_ram slices and 33% faster)."""
         return self._pih3_clean_context_for_size(previous_draft, None, clip_index, context_frames)
 
+    def _pih3_x0_context_latent(self, previous_draft, clip_index, context_frames):
+        """previous_draft with the last latent steps of its video stream replaced by the previous clip's step-(N-1) x0 latent
+        (registered by render_clip), the audio stream untouched. None (with the reason logged) when there is no usable x0, so
+        the caller falls back to the DWD pixel re-encode."""
+        from . import motion_context_disk as mcd
+        video, audio = _streams_from_latent(previous_draft, "previous_draft")
+        x0_tail = mcd._x0_context_tail(video)
+        if x0_tail is None:
+            _LOG.info("Clip %d: pi-H3 x0 context: no x0 latent registered for the previous clip (cache hit or truncated chain-memory "
+                      "context); falling back to the DWD pixel context", clip_index + 1)
+            return None
+        steps, _ = _pih3_context_steps(int(context_frames))
+        new_video = splice_video_tail(video, x0_tail, steps)
+        if new_video is None:
+            _LOG.info("Clip %d: pi-H3 x0 context: registered x0 tail %s does not fit the previous latent %s (%d steps); falling back to "
+                      "the DWD pixel context", clip_index + 1, tuple(x0_tail.shape), tuple(video.shape), steps)
+            return None
+        samples = previous_draft["samples"]
+        parts = [new_video, audio]
+        if getattr(samples, "is_nested", False):
+            new_samples = comfy.nested_tensor.NestedTensor(tuple(parts))
+        else:
+            new_samples = type(samples)(parts)
+        out = {k: previous_draft[k] for k in previous_draft.keys() if k != "samples"}
+        out["samples"] = new_samples
+        _LOG.info("Clip %d: pi-H3 context: last %d latent steps are the previous clip's step-%d x0 latent (no pixel re-encode)",
+                  clip_index + 1, steps, max(int(self.pih3_steps) - 1, 1))
+        return out
+
     def _pih3_clean_context_for_size(self, previous_latent, target_video_hw, clip_index, context_frames=None, template=None):
         """_pih3_clean_context at a chosen size. `previous_latent` is the clip whose DWD pixels are registered (its finished
         latent, at the pass-2 size). `target_video_hw` = (h, w) PIXEL size of the pass this context is for; None / the registered
@@ -3914,11 +4338,7 @@ class MasterEngine:
         if need_frames < int(tail.shape[0]):
             tail = tail[-need_frames:]
         frames = int(tail.shape[0])
-        steps = 0
-        covered = 0
-        while covered < frames:
-            covered += (1, 4, 4, 4, 4)[steps % 5]
-            steps += 1
+        steps, covered = _pih3_context_steps(frames)
         if covered != frames or steps > int(tvideo.shape[2]) or (int(tvideo.shape[2]) - steps) % 5 != 0:
             _LOG.warning("Clip %d: pi-H3 context: DWD tail of %d frames does not fit the latent; using its stored latent", clip_index + 1, frames)
             return fallback
@@ -5112,7 +5532,8 @@ class MasterEngine:
                                   add_noise=False)
 
     def _sample_euler(self, model, positive, latent_image, sigmas, seed, return_denoised=False, ff_chunk=True,
-                      sampler_name=None, add_noise=True, cfg=1.0, negative=None, zero_audio_noise=False):
+                      sampler_name=None, add_noise=True, cfg=1.0, negative=None, zero_audio_noise=False,
+                      capture_x0_at_step=None):
         """Standard Euler sampling using ComfyUI core sampler internals directly.
 
         NOTE: Do NOT place any bare 'import comfy' statements inside this function.
@@ -5184,6 +5605,10 @@ class MasterEngine:
         if dumper is not None:
             callback = dumper.wrap(callback)
 
+        x0_at_step = {}
+        if capture_x0_at_step is not None:
+            callback = capture_x0_at_step_callback(callback, x0_at_step, int(capture_x0_at_step))
+
         disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
 
         if use_cfg:
@@ -5215,12 +5640,23 @@ class MasterEngine:
             audio_noisy = None
         samples = samples.to(comfy.model_management.intermediate_device())
 
+        x0_prev = None
+        if capture_x0_at_step is not None:
+            if "x0" in x0_at_step:
+                x0_prev = clean_latent_from_x0(guider.model_patcher, x0_at_step["x0"])
+                x0_prev = x0_prev.unbind()[0] if getattr(x0_prev, "is_nested", False) else x0_prev
+                x0_prev = x0_prev.to(comfy.model_management.intermediate_device())
+            else:
+                _LOG.warning("x0 capture: the sampler never called back at step %d; no x0 latent kept", int(capture_x0_at_step))
+
         out = latent.copy()
         out.pop("downscale_ratio_spacial", None)
         out.pop("downscale_ratio_temporal", None)
         out["samples"] = samples
         if audio_noisy is not None:
             out["_audio_noisy"] = audio_noisy
+        if x0_prev is not None:
+            out["_x0_prev"] = x0_prev
         return out
 
     def _run_steppe_upscaler(self, v_tensor, target_w, target_h, seed=0):
@@ -5726,7 +6162,10 @@ class MasterEngine:
                 previous_draft = self._pih3_clean_context_for_size(previous_latent, (h1, w1), clip_index, int(context_length),
                                                                    template=previous_draft)
             elif self.pih3_mode and not pass2_enabled and not self.pih3_raw_context:
-                previous_draft = self._pih3_clean_context(previous_draft, clip_index, context_frames=int(context_length))
+                x0_ctx = self._pih3_x0_context_latent(previous_draft, clip_index, int(context_length)) \
+                    if getattr(self, "pih3_x0_context", False) else None
+                previous_draft = x0_ctx if x0_ctx is not None else \
+                    self._pih3_clean_context(previous_draft, clip_index, context_frames=int(context_length))
             elif self.handover_steps > 0 and not self.pih3_raw_context and previous_latent is not None:
                 # The stored draft is a noisy half-denoised latent: the previous clip's finished latent (its DWD pixels
                 # re-encoded) is the only clean context there is, at the same size.
@@ -5846,6 +6285,12 @@ class MasterEngine:
                 early_stop = True
                 _LOG.info("Clip %d: UltraFrame %d+%d: pass 1 runs grid[:%d] (%d steps) %s, x0 estimate -> upscale -> pass 2 finishes",
                           clip_index + 1, k_uf, self.pih3_refine_tail, len(sigmas_p1), k_uf, [round(float(x), 4) for x in sigmas_p1])
+            x0_capture_step = None
+            if self.pih3_mode and not pass2_enabled and getattr(self, "pih3_x0_context", False) and not early_stop:
+                if len(sigmas_p1) - 1 < 2 or self.handoff_mode or self.cfg_handoff_mode or self._diversity_active():
+                    _LOG.warning("Clip %d: pi-H3 x0 context needs a plain sampler with at least 2 steps; the pixel context is used", clip_index + 1)
+                else:
+                    x0_capture_step = len(sigmas_p1) - 3
             with self._time_gate_scope(model, clip_index, trim_p1), self._pih3_probe_scope(model):
                 if self.handoff_mode:
                     sampled_p1 = self._sample_handoff(model, sigmas_p1, pos_p1, latent_p1, seed)
@@ -5865,6 +6310,7 @@ class MasterEngine:
                         ff_chunk=not self.flash_mode,
                         cfg=self.pass1_cfg if self.cfg_mode else 1.0,
                         negative=neg_p1,
+                        capture_x0_at_step=x0_capture_step,
                     )
             if a_clean is not None:
                 # Only the audio is swapped, bit-exact. The video tensor is carried verbatim, so the DWD pixels (keyed by its
@@ -5885,12 +6331,26 @@ class MasterEngine:
 
         # The early-stop sampler's noisy audio state (continuous audio hand-over): never part of a draft, cache or chain context.
         audio_noisy = sampled_p1.pop("_audio_noisy", None) if isinstance(sampled_p1, dict) else None
+        x0_prev = sampled_p1.pop("_x0_prev", None) if isinstance(sampled_p1, dict) else None
+        _x0_dump_dir = os.environ.get("PIH3_DUMP_X0_DIR") if x0_prev is not None else None
+        if _x0_dump_dir:
+            # Opt-in diagnostic: the step-(N-1) x0 latent, for offline drift analysis. Never allowed to break a render.
+            try:
+                os.makedirs(_x0_dump_dir, exist_ok=True)
+                _x0_dump_path = os.path.join(_x0_dump_dir, f"clip_{clip_index + 1:02d}_x0.pt")
+                torch.save(x0_prev.detach().cpu().to(torch.float16), _x0_dump_path)
+                _LOG.info("Clip %d: dumped x0_prev %s to %s", clip_index + 1, tuple(x0_prev.shape), _x0_dump_path)
+            except Exception as exc:
+                _LOG.warning("Clip %d: PIH3_DUMP_X0_DIR dump failed (%s); render continues", clip_index + 1, exc)
         p1_end_sigma = float(sigmas_p1[-1]) if (audio_noisy is not None and early_stop) else None
 
         if not pass2_enabled:
             if self.pih3_mode and not cached:
                 # The DWD head fired on pass 1's last step: its pixels are the clip (no half-finished VAE decode, #21).
                 self._collect_dwd_pixels(sampled_p1, clip_index)
+                if x0_prev is not None:
+                    from .motion_context_disk import register_x0_context
+                    register_x0_context(_streams_from_latent(sampled_p1, "samples")[0], x0_prev)
             if self._audio_post_active() and not cached:
                 sampled_p1 = self._apply_audio_post(sampled_p1, pos_ap, neg_ap, seed, clip_index, previous_draft, audio_context_length,
                                                     context_length, progress_cb)

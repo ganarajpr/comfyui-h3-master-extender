@@ -36,6 +36,7 @@ NS = {"contextlib": __import__("contextlib"), "os": os, "re": re, "torch": torch
       "BLOCK_MOD_ORDER": ("shift", "scale", "gate", "shift", "scale", "gate"),
       "comfy": types.SimpleNamespace(nested_tensor=types.SimpleNamespace(NestedTensor=FakeNested))}
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
+exec([l for l in SRC.splitlines() if l.startswith("PIH3_CONTEXT_SOURCES = ")][0], NS)
 for _prefix in ("PIH3_AUDIO_FIRST_DEFAULTS = ", "PIH3_AUDIO_POST_DEFAULTS = ", "PIH3_AUDIO_POST_PRECISIONS = ", "PIH3_AUDIO_POST_BACKENDS = ", "_AP_KV_D = ", "_AP_KV_BLOCKS = ", "_AP_KV_AUDIO_ROWS = ", "_AP_KV_TEXT_ROWS_FALLBACK = ", "MOD_TAGS = "):
     _i = SRC.index(_prefix)
     _j = SRC.index("\n", _i)
@@ -415,7 +416,7 @@ class Orchestration(unittest.TestCase):
     # --- wiring in render_clip / preencode_clip / collect
     def test_wiring(self):
         rc = SRC[SRC.index("    def render_clip("):]
-        collect = rc.index("self._collect_dwd_pixels(sampled_p1, clip_index)\n            if self._audio_post_active() and not cached:")
+        collect = rc.index("self._collect_dwd_pixels(sampled_p1, clip_index)\n                if x0_prev is not None:")
         self.assertLess(collect, rc.index("sampled_p1 = self._apply_audio_post("))
         self.assertLess(rc.index("sampled_p1 = self._apply_audio_post("), rc.index("self.last_draft = None if cached else sampled_p1\n            return sampled_p1"))
         self.assertLess(rc.index("pos_ap, neg_ap = self._encode_audio_post("), rc.index("del out_p1, out_p2"))

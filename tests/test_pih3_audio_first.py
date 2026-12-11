@@ -35,6 +35,7 @@ NS = {"contextlib": __import__("contextlib"), "os": os, "re": re, "torch": torch
       "BLOCK_MOD_ORDER": ("shift", "scale", "gate", "shift", "scale", "gate"),
       "comfy": types.SimpleNamespace(nested_tensor=types.SimpleNamespace(NestedTensor=FakeNested))}
 exec([l for l in SRC.splitlines() if l.startswith("FINAL_LAYER_PARTS = ")][0], NS)
+exec([l for l in SRC.splitlines() if l.startswith("PIH3_CONTEXT_SOURCES = ")][0], NS)
 for _prefix in ("PIH3_AUDIO_FIRST_DEFAULTS = ", "PIH3_AUDIO_POST_PRECISIONS = ", "MOD_TAGS = "):
     exec([l for l in SRC.splitlines() if l.startswith(_prefix)][0], NS)
 _i = SRC.index("PIH3_AUDIO_POST_DEFAULTS = "); exec(SRC[_i:SRC.index("\n\n", _i)], NS)

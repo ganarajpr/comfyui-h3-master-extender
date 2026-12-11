@@ -809,11 +809,10 @@ class OptV1ChainRecipe(unittest.TestCase):
     def test_recipe_json_and_parse_through_parse_pih3_adapter_opts(self):
         text = self.recipes()[self.KEY]
         self.assertEqual(json.loads(text), {
-            "keep_base_audio_out": True, "audio_token_mlp": {"blocks": "46-49", "mix": 0.0},
+            "keep_base_audio_out": True, "context_source": "x0_prev", "split_b46_lora": True, "audio_token_mlp": {"blocks": "46-49", "mix": 0.0},
             "audio_final_adaln": {"mix": 0.45, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7},
             "chain_overlap_stab": {"enabled": True, "lut_hf": True, "mode": "smooth_ycbcr", "hf_radius": 0.70, "hf_max": 0.0,
-                                   "anchor_pull": 0.20, "xfade_frames": 4},
-            "dwd_rgb_fold": {"contrast": 0.96, "lift": 0.0, "sat": 0.96}})
+                                   "anchor_pull": 0.20, "xfade_frames": 4}})
         ns = _engine_ns()
         tree = ast.parse(ENGINE_SRC)
         wanted = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith(("parse_", "_parse_", "_check_", "_norm"))

@@ -387,18 +387,20 @@ class RecipesAndParsing(unittest.TestCase):
     CHAIN = "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)"
     FOLD = "1.5 DWD 4-step clean audio + chainable NSFW / high-contrast (opt_v1_chain_fold)"
 
-    def test_opt_v1_chain_uses_smooth_ycbcr_with_a_weak_anchor_and_the_fold(self):
+    def test_opt_v1_chain_uses_smooth_ycbcr_with_a_weak_anchor_and_no_fold(self):
         r = _recipes()
         o = json.loads(r[self.CHAIN])
         self.assertEqual(o["chain_overlap_stab"],
                          {"enabled": True, "lut_hf": True, "mode": "smooth_ycbcr", "hf_radius": 0.70, "hf_max": 0.0, "anchor_pull": 0.20, "xfade_frames": 4})
-        self.assertEqual(o["dwd_rgb_fold"], {"contrast": 0.96, "lift": 0.0, "sat": 0.96}, "zero-lift fold is the default")
+        self.assertNotIn("dwd_rgb_fold", o, "opt_v1_chain is neutral: no fixed fold")
 
-    def test_fold_recipe_is_kept_as_an_identical_compatibility_entry(self):
+    def test_fold_recipe_is_opt_v1_chain_plus_the_zero_lift_fold(self):
         r = _recipes()
         names = list(r)
         self.assertEqual(names[names.index(self.CHAIN) + 1], self.FOLD, "immediately after opt_v1_chain")
-        self.assertEqual(json.loads(r[self.FOLD]), json.loads(r[self.CHAIN]))
+        chain, fold = json.loads(r[self.CHAIN]), json.loads(r[self.FOLD])
+        self.assertEqual(fold.pop("dwd_rgb_fold"), {"contrast": 0.96, "lift": 0.0, "sat": 0.96})
+        self.assertEqual(fold, chain)
 
     def test_parse_chain_overlap_stab(self):
         P = _engine_fn("parse_chain_overlap_stab")["parse_chain_overlap_stab"]

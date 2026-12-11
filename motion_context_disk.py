@@ -1341,9 +1341,36 @@ def register_dwd_truncated_tail(full_video, truncated_video, context_end_frame):
     return trunc_tail
 
 
+_X0_CONTEXT = collections.OrderedDict()
+_X0_CONTEXT_TAIL_STEPS = 12
+
+
+def register_x0_context(video, x0_video):
+    """Keep the last latent steps of the model's own x0 prediction from the step before the last (a VAE-space latent, the
+    same shape as `video`), keyed like the clip's DWD pixels. Returns False (nothing kept) on a shape mismatch."""
+    if x0_video.ndim == 4:
+        x0_video = x0_video.unsqueeze(0)
+    if x0_video.ndim != 5 or video.ndim != 5 or tuple(x0_video.shape) != tuple(video.shape):
+        log.warning("x0 context: x0 %s does not match the clip latent %s; not kept", tuple(x0_video.shape), tuple(video.shape))
+        return False
+    keep = min(int(video.shape[2]), _X0_CONTEXT_TAIL_STEPS)
+    tail = x0_video[:, :, -keep:].detach().to(device="cpu").clone()
+    with _DWD_LOCK:
+        _X0_CONTEXT[dwd_latent_key(video)] = tail
+        while len(_X0_CONTEXT) > _DWD_MAX_ENTRIES:
+            _X0_CONTEXT.popitem(last=False)
+    return True
+
+
+def _x0_context_tail(video):
+    with _DWD_LOCK:
+        return _X0_CONTEXT.get(dwd_latent_key(video))
+
+
 def clear_dwd_frames():
     with _DWD_LOCK:
         _DWD_FRAMES.clear()
+        _X0_CONTEXT.clear()
 
 
 def dwd_guide_frame(video):
