@@ -1150,7 +1150,8 @@ class MiniMaxH3MasterExtender:
                 accel_mode=accel_mode, pih3_steps=pih3_steps, turbo_lora=turbo_lora, turbo_lora_strength=turbo_lora_strength, turbo_sampler=turbo_sampler,
                 pdd_nfe=pdd_nfe, sla_enabled=sla_enabled, sparse_method=sparse_method, sla_sparsity=sla_sparsity, tela_attn=tela_attn,
                 tela_spectral_trace=tela_spectral_trace, rewrite_notes=rewrite_notes, semantic_bridge=kwargs.get("semantic_bridge", "none"),
-                sparse_start_percent=sparse_start_percent, recipe_json=effective_pih3_adapter_json)
+                sparse_start_percent=sparse_start_percent, recipe_json=effective_pih3_adapter_json,
+                context_length=context_length, audio_context_length=audio_context_length)
 
         disk_join = MiniMaxH3MotionContextDiskJoin()
 
@@ -1753,7 +1754,8 @@ class MiniMaxH3MasterExtender:
     def _extend_tela(self, *, owner, unique_id, prompt, extra_pnginfo, clips, run_mode, refs, refs_json, ref_videos, ref_video_audios,
                      ref_audios, size, data_path, manifest_path, chain_key, export_profile, accel_mode, pih3_steps, turbo_lora,
                      turbo_lora_strength, turbo_sampler, pdd_nfe, sla_enabled, sparse_method, sla_sparsity, tela_attn, rewrite_notes, semantic_bridge="none",
-                     sparse_start_percent=-1.0, recipe_json="", tela_spectral_trace=tela_engine.DEFAULT_TELA_SPECTRAL):
+                     sparse_start_percent=-1.0, recipe_json="", tela_spectral_trace=tela_engine.DEFAULT_TELA_SPECTRAL, context_length="22",
+                     audio_context_length=0):
         """Render the pending clips with the tela CLI and store each as a decoded chain segment (no ComfyUI model is loaded).
 
         The clip loop mirrors the ComfyUI path: a clip rendered from the same inputs is reused, the first miss and everything after it
@@ -1773,16 +1775,34 @@ class MiniMaxH3MasterExtender:
         clip_loras_notes = []
         upstream_loras = tela_engine.resolve_upstream_loras(prompt, unique_id, notes=clip_loras_notes)
         eff_spectral = tela_engine.effective_spectral_trace(tela_spectral_trace, accel_mode, pih3_steps=pih3_steps, pdd_nfe=pdd_nfe)
+        # Motion context (true multi-frame chaining) needs tela serve: the CLI has no context-video. A resident tela that predates the
+        # capability renders with first_frame, so it must not invalidate caches that never used motion context.
+        wanted_mctx = tela_engine.motion_context_wanted(context_length)
+        sig_mctx = wanted_mctx if tela_engine.serve_enabled() else 0
+        live_caps = tela_engine.live_serve_capabilities()
+        if sig_mctx and live_caps is not None and tela_engine.motion_context_enabled(context_length, live_caps) == 0:
+            sig_mctx = 0
+        # split_b46_lora / x0 context (opt_v1_chain*): counted in the cache signature only when the running tela can honour them.
+        # can_use_tela guarantees pi-H3 1.5 DWD.
+        split_b46_path = tela_engine.split_b46_lora_path(accel_mode, tela_engine.PIH3_VERSION_15, pih3_steps, recipe_opts)
+        sig_sb46 = bool(split_b46_path) and (live_caps is None or live_caps.get("pih3_split_b46") is True)
+        sig_x0 = bool(sig_mctx) and accel_mode == tela_engine.PIH3_ACCEL_MODE and isinstance(recipe_opts, dict) \
+            and recipe_opts.get("context_source") == "x0_prev" \
+            and (live_caps is None or tela_engine.x0_context_enabled(accel_mode, recipe_opts, live_caps))
         backend = tela_engine.backend_signature(True, tela_attn, f1_audio=f1_audio, dwd_rgb_fold=dwd_fold, upstream_loras=upstream_loras,
-                                                spectral_trace=eff_spectral)
+                                                spectral_trace=eff_spectral, motion_context=sig_mctx,
+                                                audio_context=int(audio_context_length or 0) if sig_mctx else 0,
+                                                split_b46=sig_sb46, x0_context=sig_x0)
         tela_bin = tela_engine.find_tela_bin()
         ffmpeg = motion_context_disk._find_ffmpeg()
         models_root = tela_engine.resolve_comfyui_models_root()
         checkpoint = tela_engine.resolve_checkpoint_name(prompt, unique_id)
         text_encoder = tela_engine.resolve_text_encoder_name(prompt, unique_id)
-        _LOG.info("tela backend: %d clip(s) at %dx%d, checkpoint %s, text encoder %s, attention %s. tela chains clips through first_frame + references "
+        _LOG.info("tela backend: %d clip(s) at %dx%d, checkpoint %s, text encoder %s, attention %s. tela chains clips through %s + references "
                   "and runs the stock DWD adapter (F1 audio fix %s): it does not apply chain_memory, identity_continuity, ref_codec_prune, TST%s.",
-                  len(clips), w, h, checkpoint, text_encoder or "(tela default)", tela_attn, "on" if f1_audio else "off",
+                  len(clips), w, h, checkpoint, text_encoder or "(tela default)", tela_attn,
+                  "motion_context=%df (when the running tela reports it; first_frame otherwise)" % sig_mctx if sig_mctx else "first_frame",
+                  "on" if f1_audio else "off",
                   ", semantic_bridge (%s)" % semantic_bridge if semantic_bridge not in (None, "", "none") else "")
 
         if eff_spectral != tela_engine.TELA_SPECTRAL_OFF:
@@ -1881,7 +1901,7 @@ class MiniMaxH3MasterExtender:
                                                 turbo_sampler=turbo_sampler, pdd_nfe=pdd_nfe, checkpoint_name=checkpoint, resolve_lora=_resolve_lora_path,
                                                 f1_audio=f1_audio,
                                                 video_mlp=tela_engine.video_mlp_enabled(accel_mode, pih3_steps, recipe_opts),
-                                                dwd_rgb_fold=dwd_fold)
+                                                dwd_rgb_fold=dwd_fold, split_b46_lora=split_b46_path)
                          + tela_engine.upstream_lora_flags(upstream_loras, checkpoint_name=checkpoint, resolve_lora=_resolve_lora_path)
                          + tela_engine.quant_flags(checkpoint, models_root, tela_attn, text_encoder)
                          + tela_engine.spark_flags(sla_enabled, sparse_method, sla_sparsity, sparse_start_percent)
@@ -1894,6 +1914,24 @@ class MiniMaxH3MasterExtender:
                         first_frame_png = tela_engine.save_frame_png(guide, work / "first_frame.png")
                     else:
                         _LOG.warning("Clip %d: the cached clip before it has no last frame; tela starts it without a first_frame", pending_start + 1)
+                prev_ctx_mp4 = prev_ctx_pcm = None
+                if sig_mctx and pending_start > 0:
+                    # resume: tela continues from the cached clip before it (its blob is already trimmed + stabilized)
+                    try:
+                        previous = _load_manifest_from_paths(data_path, manifest_path)["segments"][pending_start - 1]
+                        if isinstance(previous.get("decoded_mp4_blob"), dict):
+                            prev_ctx_mp4 = work / "prev_ctx.mp4"
+                            motion_context_disk._copy_blob_to_file(data_path, previous["decoded_mp4_blob"], prev_ctx_mp4)
+                        cached_audio = motion_context_disk._load_cached_decoded_audio(data_path, previous) if prev_ctx_mp4 else None
+                        if cached_audio is not None:
+                            wave = cached_audio["waveform"].detach().to(device="cpu", dtype=torch.float32)[0]
+                            if wave.shape[0] == 2:
+                                prev_ctx_pcm = work / "prev_ctx.f32"
+                                wave.t().contiguous().numpy().astype("<f4").tofile(str(prev_ctx_pcm))
+                    except Exception as exc:
+                        _LOG.warning("Clip %d: cannot extract the cached clip before it as motion context (%s); falling back to first_frame",
+                                     pending_start + 1, exc)
+                        prev_ctx_mp4 = prev_ctx_pcm = None
                 current = {"i": pending_start}
 
                 def progress_hook(stage, message, pct):
@@ -1904,11 +1942,14 @@ class MiniMaxH3MasterExtender:
                 results = tela_engine.render_pending_rich(
                     tela_bin, ffmpeg, serve=tela_engine.get_serve_manager() if tela_engine.serve_enabled() else None, jobs=jobs, work_dir=work / "render", models_root=models_root, first_frame_png=first_frame_png,
                     settings={"checkpoint": checkpoint, "width": w, "height": h, "flags": flags, "pictures": list(ref_paths.values()),
-                              "media_refs": media, "text_encoder": text_encoder, "chain_stab": chain_stab},
-                    progress_hook=progress_hook)
+                              "media_refs": media, "text_encoder": text_encoder, "chain_stab": chain_stab,
+                              "accel_mode": accel_mode, "recipe_opts": recipe_opts,
+                              "context_length": int(wanted_mctx), "audio_context_length": int(audio_context_length or 0)},
+                    progress_hook=progress_hook, context_video_mp4=prev_ctx_mp4, context_audio_pcm=prev_ctx_pcm)
                 for job, result in zip(jobs, results):
                     i = job["index"]
                     info = result.get("media_info") or {}
+                    # A motion-context clip arrives already stabilized and trimmed of its overlap (video AND PCM): trim_frames stays 0.
                     _send_progress(owner, i, len(clips), "decode", f"Clip {i + 1} - caching the decoded clip...", 0.9)
                     store_predecoded_mp4_segment(
                         data_path, manifest_path, i, result["mp4"], float(FPS), export_profile=export_profile, trim_frames=0, validated=False,
