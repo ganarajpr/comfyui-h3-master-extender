@@ -333,7 +333,7 @@ class RenderJobsChainStab(unittest.TestCase):
             manager.capabilities = caps or {}
             manager.ensure = lambda *a, **k: object()
 
-            def render_one(client, jobs, frames, idx, settings, work_, first, progress_hook, interrupted):
+            def render_one(client, jobs, frames, idx, settings, work_, first, progress_hook, interrupted, **_kw):
                 seen.append({"idx": idx, "first": first, "flags": list(settings["flags"]),
                              "first_bytes": Path(first).read_bytes() if first else None})
                 last = work_ / f"clip_{idx:03d}_last.png"
@@ -540,7 +540,10 @@ class DoubleFeedbackSuppression(unittest.TestCase):
                        "tela_engine.spark_flags(sla_enabled, sparse_method, sla_sparsity, sparse_start_percent)",
                        "tela_engine.spectral_flags(tela_spectral_trace, accel_mode, pih3_steps=pih3_steps, pdd_nfe=pdd_nfe))",
                        "video_mlp=tela_engine.video_mlp_enabled(accel_mode, pih3_steps, recipe_opts)",
-                       "dwd_rgb_fold=dwd_fold)",
+                       "dwd_rgb_fold=dwd_fold, split_b46_lora=split_b46_path)",
+                       "split_b46_path = tela_engine.split_b46_lora_path(accel_mode, tela_engine.PIH3_VERSION_15, pih3_steps, recipe_opts)",
+                       "split_b46=sig_sb46, x0_context=sig_x0)",
+                       '"accel_mode": accel_mode, "recipe_opts": recipe_opts',
                        "backend = tela_engine.backend_signature(True, tela_attn, f1_audio=f1_audio, dwd_rgb_fold=dwd_fold, upstream_loras=upstream_loras,\n                                                spectral_trace=eff_spectral, motion_context=sig_mctx,",
                        "progress_hook=progress_hook, context_video_mp4=prev_ctx_mp4, context_audio_pcm=prev_ctx_pcm)",
                        "context_length=context_length, audio_context_length=audio_context_length)",
