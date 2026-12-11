@@ -398,7 +398,7 @@ PIH3_VERSIONS = {
     PIH3_VERSION_ULTRAFRAME: ({2: "DWD_Ultraframe.safetensors", 3: "DWD_Ultraframe.safetensors", 4: "DWD_Ultraframe.safetensors"},
                               PIH3_SCHEDULE_ULTRAFRAME),
 }
-UF_DEFAULT_CHAIN_STAB = {"lut_hf": True, "hf_radius": 2.0, "hf_max": 0.0, "xfade_frames": 4}   # LUT-only: tone / colour match, zero blur
+UF_DEFAULT_CHAIN_STAB = {"lut_hf": True, "hf_radius": 2.0, "hf_max": 0.0, "xfade_frames": 4, "anchor_pull": 0.20}   # LUT-only: tone / colour match, zero blur
 PIH3_UF_SHIFT_AUDIO = 6.0      # UltraFrame is trained with audio shift 6 (the other pi-H3 versions use 3)
 PIH3_DEFAULT_SHIFT_AUDIO = 3.0
 
@@ -724,7 +724,7 @@ def parse_chain_overlap_stab(value):
         return {"enabled": value, "lut_hf": True} if value else {"enabled": False}
     if not isinstance(value, dict):
         raise ValueError("pih3_adapter_json: chain_overlap_stab must be true, false, null or an object")
-    bad = set(value) - {"enabled", "lut_hf", "hf_radius", "hf_max", "xfade_frames"}
+    bad = set(value) - {"enabled", "lut_hf", "hf_radius", "hf_max", "xfade_frames", "mode", "anchor_pull"}
     if bad:
         raise ValueError(f"pih3_adapter_json: chain_overlap_stab unknown keys {sorted(bad)}")
     if value.get("lut_hf") is not None and not isinstance(value["lut_hf"], bool):
@@ -747,6 +747,18 @@ def parse_chain_overlap_stab(value):
     if not 0 <= xf <= 48:
         raise ValueError("pih3_adapter_json: chain_overlap_stab.xfade_frames must be in [0, 48]")
     out.update(hf_radius=hf_radius, hf_max=hf_max, xfade_frames=xf)
+    # optional: only present when the recipe sets them, so older recipes parse to exactly what they did before
+    if value.get("mode") is not None:
+        if value["mode"] not in ("smooth_ycbcr", "legacy_lut"):
+            raise ValueError('pih3_adapter_json: chain_overlap_stab.mode must be null, "smooth_ycbcr" or "legacy_lut"')
+        out["mode"] = value["mode"]
+    if value.get("anchor_pull") is not None:
+        ap = value["anchor_pull"]
+        if isinstance(ap, bool) or not isinstance(ap, (int, float)):
+            raise ValueError("pih3_adapter_json: chain_overlap_stab.anchor_pull must be a number")
+        if not 0.0 <= float(ap) <= 0.5:
+            raise ValueError("pih3_adapter_json: chain_overlap_stab.anchor_pull must be in [0, 0.5]")
+        out["anchor_pull"] = float(ap)
     return out
 
 
@@ -3268,9 +3280,12 @@ class MasterEngine:
             self.chain_overlap_stab = {"lut_hf": bool(_stab.get("lut_hf", True)),
                                        "hf_radius": _stab.get("hf_radius", uf_overlap.DEFAULT_HF_RADIUS),
                                        "hf_max": _stab.get("hf_max", uf_overlap.DEFAULT_HF_MAX),
-                                       "xfade_frames": _stab.get("xfade_frames", uf_overlap.DEFAULT_XFADE_FRAMES)}
+                                       "xfade_frames": _stab.get("xfade_frames", uf_overlap.DEFAULT_XFADE_FRAMES),
+                                       "mode": _stab.get("mode"),
+                                       "anchor_pull": float(_stab.get("anchor_pull", 0.0))}
         self._uf_prev_tail = None          # previous clip's registered (stabilized) DWD tail
         self._uf_floor_lap_v = None        # 0.92 x clip 1's tail lapV: the sharpness floor of the whole chain
+        self._uf_anchor_stats = None       # clip 1's body grade stats: the weak long-chain anchor (re-anchored only on a real lighting change)
         self._uf_overlap = 22
         self._uf_ctx_tail = None           # chain-memory context truncation: the DWD frames that actually conditioned this clip
         self._uf_ctx_truncated = False     # ... and that its physical join to the previous clip is therefore a visual cut
@@ -3817,6 +3832,11 @@ class MasterEngine:
         cut = {"xfade_frames": 0, "skip_seam_correct": True}
         overlap = int(self._uf_overlap)
         if clip_index == 0:
+            if cfg.get("lut_hf", True):
+                try:
+                    self._uf_anchor_stats = uf_overlap.compute_body_grade_stats(pixels)
+                except Exception as exc:
+                    _LOG.debug("Clip 1: anchor stats unavailable (%s)", exc)
             if cfg.get("lut_hf", True) and float(cfg.get("hf_max", 0.0)) > 0.0 and pixels.shape[0] > overlap:
                 self._uf_floor_lap_v = uf_overlap.tail_floor_lap_v(pixels[-overlap:])
                 _LOG.info("Clip %d: overlap stabilizer: sharpness floor lapV %.2f (0.92 x this clip's tail)", clip_index + 1, self._uf_floor_lap_v)
@@ -3832,7 +3852,12 @@ class MasterEngine:
                 _LOG.info("Clip %d: overlap stabilizer skipped (no reference tail)", clip_index + 1)
             else:
                 info = uf_overlap.stabilize_dwd_overlap_frames(pixels, ref_tail, overlap, self._uf_floor_lap_v,
-                                                               cfg["hf_radius"], cfg["hf_max"], force_overlap_sensor=ctx_truncated)
+                                                               cfg["hf_radius"], cfg["hf_max"], force_overlap_sensor=ctx_truncated,
+                                                               mode=cfg.get("mode"), anchor_stats=getattr(self, "_uf_anchor_stats", None),
+                                                               anchor_pull=float(cfg.get("anchor_pull", 0.0)))
+                body = pixels[overlap:] if pixels.shape[0] > overlap + 4 else pixels
+                self._uf_anchor_stats = uf_overlap.maybe_update_anchor(getattr(self, "_uf_anchor_stats", None),
+                                                                        uf_overlap.compute_body_grade_stats(body))
                 lut_skipped = bool(info.get("lut_skipped"))
                 applied = bool(info.get("applied"))
                 mode = info.get("mode")
@@ -5544,9 +5569,9 @@ class MasterEngine:
         if ((self.pih3_mode or self.pih3_refine) and getattr(self, "chain_overlap_stab", None) is not None
                 and self.chain_overlap_stab.get("lut_hf", True)):
             if memory_frame is not None:
-                memory_frame = uf_overlap.soften_feedback_ref(memory_frame, radius=0.6, alpha=0.25)
+                memory_frame = uf_overlap.soften_feedback_ref(memory_frame, radius=0.6, alpha=0.25, chroma_radius=2.0, chroma_alpha=0.35)
             if last_frame_guide is not None:
-                last_frame_guide = uf_overlap.soften_feedback_ref(last_frame_guide, radius=0.6, alpha=0.25)
+                last_frame_guide = uf_overlap.soften_feedback_ref(last_frame_guide, radius=0.6, alpha=0.25, chroma_radius=2.0, chroma_alpha=0.35)
         if memory_frame is not None:
             if len(ref_images) >= 9:
                 _LOG.warning("Clip %d: chain memory skipped, all nine picture slots are in use", clip_index + 1)

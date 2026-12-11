@@ -10,9 +10,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -162,6 +164,58 @@ class Discovery(unittest.TestCase):
         self.assertFalse(te.has_upstream_active_loras(graph({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["0", 0], "lora_name": "x", "strength_model": 0}}), "9")[0])
         self.assertFalse(te.has_upstream_active_loras(graph({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["0", 0], "lora_name": "none", "strength_model": 1}}), "9")[0])
 
+    def test_resolve_upstream_loras(self):
+        def g(*nodes):
+            """a chain UNET(0) -> nodes[0] (id 1) -> nodes[1] (id 2) ... -> Master Extender (id 9)"""
+            graph = {"0": {"class_type": "UNETLoader", "inputs": {"unet_name": "u"}}}
+            previous = "0"
+            for n, node in enumerate(nodes, 1):
+                graph[str(n)] = {"class_type": node[0], "inputs": {"model": [previous, 0], **node[1]}}
+                previous = str(n)
+            graph["9"] = {"class_type": "MiniMaxH3MasterExtender", "inputs": {"model": [previous, 0]}}
+            return graph
+        ltx = lambda stack, as_str=True: ("LTX_lora_loader", {"stack_data": json.dumps(stack) if as_str else stack})
+        loader = lambda name, m=1.0, c=0.0: ("LoraLoader", {"lora_name": name, "strength_model": m, "strength_clip": c})
+        only = lambda name, m=1.0: ("LoraLoaderModelOnly", {"lora_name": name, "strength_model": m})
+        resolve = te.resolve_upstream_loras
+        self.assertEqual(resolve(g(), "9"), [])
+        self.assertEqual(resolve({}, "9"), [])
+        # LTX_lora_loader: stack order, enabled / zero strength / none dropped, strength defaults 1.0, list or JSON string
+        stack = [{"lora": "a.safetensors", "strength": 0.8}, {"lora": "off.safetensors", "enabled": False}, {"lora": "none"},
+                 {"lora": "zero.safetensors", "strength": 0}, {"lora": "b.safetensors"}, {"lora": "c.safetensors", "strength": -0.5, "enabled": True}]
+        want = [("a.safetensors", 0.8), ("b.safetensors", 1.0), ("c.safetensors", -0.5)]
+        self.assertEqual(resolve(g(ltx(stack)), "9"), want)
+        self.assertEqual(resolve(g(ltx(stack, as_str=False)), "9"), want)
+        self.assertEqual(resolve(g(("LTX_lora_loader", {"stack_data": "not json"})), "9"), [])
+        # LoraLoader / LoraLoaderModelOnly
+        self.assertEqual(resolve(g(loader("x.safetensors", 0.7)), "9"), [("x.safetensors", 0.7)])
+        self.assertEqual(resolve(g(only("y.safetensors")), "9"), [("y.safetensors", 1.0)])
+        self.assertEqual(resolve(g(only("y.safetensors", 0), loader("none")), "9"), [])
+        # chained loaders: nearest the UNET first, the loader next to the Master Extender last
+        self.assertEqual(resolve(g(only("first.safetensors", 0.5), ltx([{"lora": "s1.safetensors", "strength": 0.1}, {"lora": "s2.safetensors", "strength": 0.2}]),
+                                   loader("last.safetensors", 0.9)), "9"),
+                         [("first.safetensors", 0.5), ("s1.safetensors", 0.1), ("s2.safetensors", 0.2), ("last.safetensors", 0.9)])
+        # strength_clip is reported, not forwarded
+        notes = []
+        self.assertEqual(resolve(g(loader("x.safetensors", 1.0, 0.6), only("z.safetensors")), "9", notes=notes), [("x.safetensors", 1.0), ("z.safetensors", 1.0)])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("strength_clip", notes[0])
+        self.assertIn("x.safetensors", notes[0])
+        # switches: a boolean switch follows its active branch only
+        graph = g(only("base.safetensors"))
+        graph["7"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "true.safetensors", "strength_model": 1}}
+        graph["8"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "false.safetensors", "strength_model": 1}}
+        graph["6"] = {"class_type": "ComfySwitchNode", "inputs": {"switch": True, "on_true": ["7", 0], "on_false": ["8", 0]}}
+        graph["9"]["inputs"]["model"] = ["6", 0]
+        self.assertEqual(resolve(graph, "9"), [("base.safetensors", 1.0), ("true.safetensors", 1.0)])
+        graph["6"]["inputs"]["switch"] = False
+        self.assertEqual(resolve(graph, "9"), [("base.safetensors", 1.0), ("false.safetensors", 1.0)])
+        # the legacy helpers delegate
+        self.assertEqual(te.has_upstream_active_loras(g(only("a.safetensors"), only("b.safetensors")), "9"), (True, "a.safetensors, b.safetensors"))
+        self.assertEqual(te.unsupported_upstream_loras(g(only("a.safetensors"), only("b.safetensors")), "9"), (False, ""))
+        self.assertEqual(te.unsupported_upstream_loras(g(only("a.safetensors"), only("old.PT")), "9"), (True, "old.PT"))
+        self.assertEqual(te.unsupported_upstream_loras(g(only("old.ckpt", 0)), "9"), (False, ""), "an inactive LoRA never blocks")
+
     def test_quant_detection(self):
         self.assertEqual(te.checkpoint_dit_quant("a-nvfp4.safetensors"), "nvfp4")
         self.assertEqual(te.checkpoint_dit_quant("h3\\a-int4.safetensors"), "w4a8")
@@ -216,6 +270,17 @@ class Compatibility(unittest.TestCase):
         verdict, reason = ok(upstream_loras="LoraLoader: x.safetensors")
         self.assertFalse(verdict)
         self.assertIn("upstream LoRA stack is not forwarded to tela", reason)
+
+    def test_upstream_safetensors_loras_are_accepted_and_other_formats_refused(self):
+        for loras in ([], [("a.safetensors", 0.8)], [("h3\\a.safetensors", 0.8), ("B.SAFETENSORS", 0.5)], (("a.safetensors", 1.0),), ""):
+            for kw in (dict(), dict(pih3_steps=4), dict(accel_mode="Turbo LoRA", turbo_lora="h3\\pika.safetensors"),
+                       dict(accel_mode=te.ANYFLOW2_ACCEL_MODE, turbo_lora="h3\\anyflow.safetensors")):
+                self.assertTrue(ok(upstream_loras=loras, **kw)[0], f"{loras} {kw}")
+        verdict, reason = ok(upstream_loras=[("a.safetensors", 1.0), ("old.pt", 1.0)])
+        self.assertFalse(verdict)
+        self.assertIn("old.pt", reason)
+        self.assertIn(".safetensors", reason)
+        self.assertFalse(ok(upstream_loras=[("x.ckpt", 1.0)])[0])
 
     def test_pass2_variants_are_all_refused(self):
         for engine in ("LoRA refine", "pi-H3 refine (DWD, no VAE decode)", "upscale only (no Pass 2)"):
@@ -358,6 +423,58 @@ class CommandLine(unittest.TestCase):
     def test_env(self):
         env = te.tela_env("/models", {"PATH": "p"})
         self.assertEqual((env["COMFYUI_MODELS"], env["TELA_OVERWRITE"], env["PATH"]), ("/models", "1", "p"))
+
+
+class UpstreamLoraFlags(unittest.TestCase):
+    LORAS = [("h3\\style.safetensors", 0.8), ("detail.safetensors", 0.5)]
+
+    def test_modes_by_checkpoint(self):
+        resolve = lambda name: "C:\\loras\\" + name
+        for checkpoint, mode in (("hyb25-int8.safetensors", "fold"), ("hyb25-bf16.safetensors", "fold"),
+                                 ("hyb25-nvfp4.safetensors", "branch"), ("hyb25-int4.safetensors", "branch")):
+            flags = te.upstream_lora_flags(self.LORAS, checkpoint_name=checkpoint, resolve_lora=resolve)
+            self.assertEqual(flags, ["--lora", f"C:\\loras\\h3\\style.safetensors:0.8:{mode}", "--lora", f"C:\\loras\\detail.safetensors:0.5:{mode}"], checkpoint)
+        self.assertEqual(te.upstream_lora_flags([], checkpoint_name="x-int8.safetensors"), [])
+        self.assertEqual(te.upstream_lora_flags([("a.safetensors", 1)]), ["--lora", f"a.safetensors:1.0:{te.lora_apply_mode(te.FALLBACK_CHECKPOINT)}"])
+
+    def test_pih3_clears_first_then_stacks_the_user_loras(self):
+        mode = te.mode_flags(te.PIH3_ACCEL_MODE, pih3_steps=4, checkpoint_name="c-int8.safetensors")
+        flags = mode + te.upstream_lora_flags(self.LORAS, checkpoint_name="c-int8.safetensors")
+        loras = [flags[i + 1] for i, f in enumerate(flags) if f == "--lora"]
+        self.assertEqual(loras, ["none", "h3\\style.safetensors:0.8:fold", "detail.safetensors:0.5:fold"])
+        self.assertLess(flags.index("--dwd-adapter"), flags.index("--lora"))
+
+    def test_turbo_lora_stays_first_and_the_user_loras_stack_after_it(self):
+        mode = te.mode_flags("Turbo LoRA", turbo_lora="h3\\pika.safetensors", turbo_lora_strength=1.0, checkpoint_name="c-nvfp4.safetensors")
+        flags = mode + te.upstream_lora_flags(self.LORAS, checkpoint_name="c-nvfp4.safetensors")
+        loras = [flags[i + 1] for i, f in enumerate(flags) if f == "--lora"]
+        self.assertEqual(loras, ["h3\\pika.safetensors:1.0:branch", "h3\\style.safetensors:0.8:branch", "detail.safetensors:0.5:branch"])
+
+    def test_serve_options_keep_every_lora_in_order(self):
+        flags = te.mode_flags(te.PIH3_ACCEL_MODE, pih3_steps=2, checkpoint_name="c-int8.safetensors") + \
+            te.upstream_lora_flags([("/l/p1.safetensors", 0.8), ("/l/p2.safetensors", 0.5)], checkpoint_name="c-int8.safetensors") + \
+            te.quant_flags("c-int8.safetensors", None, "fp8")
+        options = te.flags_to_serve_options(flags, checkpoint_name="c-int8.safetensors")
+        self.assertEqual([o for o in options if o.startswith("lora=")], ["lora=none", "lora=/l/p1.safetensors:0.8:fold", "lora=/l/p2.safetensors:0.5:fold"])
+        self.assertEqual([o for o in options if o.startswith("quant=")], ["quant=dit=int8", "quant=text=auto", "quant=attn=fp8"])
+
+    def test_loggable_flags_show_lora_file_names_only(self):
+        flags = ["--lora", "none", "--lora", "C:\\ComfyUI\\models\\loras\\h3\\style.safetensors:0.8:fold", "--lora", "/m/loras/detail.safetensors:0.5:branch"]
+        logged = te._loggable_flags(flags)
+        self.assertIn("style.safetensors:0.8:fold", logged)
+        self.assertIn("detail.safetensors:0.5:branch", logged)
+        self.assertNotIn("models", logged)
+        self.assertNotIn("/m/", logged)
+
+    def test_signature_only_changes_when_loras_are_forwarded(self):
+        base = te.backend_signature(True, "fp8")
+        self.assertEqual(te.backend_signature(True, "fp8", upstream_loras=[]), base)
+        self.assertEqual(base, ["tela", "fp8"])
+        one = te.backend_signature(True, "fp8", upstream_loras=[("a.safetensors", 0.8)])
+        self.assertEqual(one, ["tela", "fp8", "loras:a.safetensors:0.8"])
+        self.assertNotEqual(one, te.backend_signature(True, "fp8", upstream_loras=[("a.safetensors", 0.7)]))
+        self.assertNotEqual(one, te.backend_signature(True, "fp8", upstream_loras=[("a.safetensors", 0.8), ("b.safetensors", 1.0)]))
+        self.assertIsNone(te.backend_signature(False, "fp8", upstream_loras=[("a.safetensors", 0.8)]))
 
 
 class RunProcess(unittest.TestCase):
@@ -550,7 +667,7 @@ class Fingerprints(unittest.TestCase):
 
     def test_master_node_wires_the_new_inputs(self):
         source = (ROOT / "master_node.py").read_text(encoding="utf-8")
-        order = [source.index(f'"{name}": (') for name in ("ref_codec_prune", "render_backend", "tela_attn", "time_gate_json")]
+        order = [source.index(f'"{name}": (') for name in ("ref_codec_prune", "render_backend", "tela_attn", "tela_spectral_trace", "time_gate_json")]
         self.assertEqual(order, sorted(order), "new inputs sit after ref_codec_prune, before the time_gate_json socket")
         self.assertIn('"default": tela_engine.BACKEND_AUTO', source)
         self.assertIn("backend=backend", source)
@@ -667,6 +784,106 @@ class PredecodedSegments(unittest.TestCase):
                                capture_output=True, check=True).stdout
         first = torch.from_numpy(np.frombuffer(first, dtype=np.uint8).astype(np.float32) / 255.0).reshape(1, 96, 128, 3)
         self.assertGreater(float((guide - first).abs().mean()), float((guide - want).abs().mean()))
+
+    def sidecars(self, mp4, name, sr=48000, last_index=None):
+        """What tela serve writes next to a clip: the lossless last frame PNG and the raw interleaved float32 PCM."""
+        from PIL import Image
+        probe = te.probe_media(FFMPEG, mp4)
+        raw = subprocess.run([FFMPEG, "-v", "error", "-i", mp4, "-vf", f"select=eq(n\\,{probe['frames'] - 1})", "-frames:v", "1", "-f", "rawvideo",
+                              "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(probe["height"], probe["width"], 3)
+        png = self.root / f"{name}.png"
+        Image.fromarray(arr).save(png)
+        pcm = self.root / f"{name}.f32"
+        pcm.write_bytes(subprocess.run([FFMPEG, "-v", "error", "-i", mp4, "-map", "0:a:0", "-f", "f32le", "-ac", "2", "-ar", str(sr), "-"],
+                                       capture_output=True, check=True).stdout)
+        return str(png), str(pcm), probe
+
+    def test_sidecars_skip_every_ffmpeg_pass_and_match_the_slow_path(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("PIL is required")
+        mp4 = self.clip("a0.mp4", 36)
+        png, pcm, probe = self.sidecars(mp4, "a0")
+        slow_manifest, slow_info = self.store(0, mp4)
+        slow_desc = slow_manifest["segments"][0]
+        slow_audio = self.disk._load_cached_decoded_audio(self.data_path, slow_desc)["waveform"]
+        slow_guide = self.disk._load_guide_frame(self.data_path, slow_desc)
+
+        data2, manifest2, _ = self.disk._manifest_for_first("tela_test_fast", 24.0)
+        media_info = {"frames": 36, "width": 128, "height": 96, "sample_rate": 48000, "has_audio": True}
+        boom = mock.Mock(side_effect=AssertionError("ffmpeg pass that the sidecars should have replaced"))
+        with mock.patch.object(self.disk, "_probe_media", boom), mock.patch.object(self.disk, "_read_last_frame_tensor", boom), \
+                mock.patch.object(self.disk, "_read_segment_pcm", boom):
+            fast_manifest, fast_info = self.disk.store_predecoded_mp4_segment(
+                data2, manifest2, 0, mp4, 24.0, video_passthrough=True, media_info=media_info, last_frame_png=png, audio_pcm_f32=pcm, audio_pcm_rate=48000)
+        boom.assert_not_called()
+        fast_desc = fast_manifest["segments"][0]
+        for key in ("source", "frames", "trim_frames", "index", "width", "height"):
+            self.assertEqual(fast_desc[key], slow_desc[key], key)
+        self.assertEqual(fast_manifest["final_frame_count"], slow_manifest["final_frame_count"])
+        self.assertEqual((fast_info["frames"], fast_info["sample_rate"]), (36, 48000))
+        # the guide frame is the PNG exactly (lossless), equal to the ffmpeg-decoded one
+        fast_guide = self.disk._load_guide_frame(data2, fast_desc)
+        self.assertEqual((tuple(fast_guide.shape), fast_guide.dtype), ((1, 96, 128, 3), torch.float32))
+        self.assertLess(float((fast_guide - slow_guide).abs().max()), 1.5 / 255)
+        # the audio is the raw PCM, exactly frames / fps long, equal to the ffmpeg-decoded one
+        fast_audio = self.disk._load_cached_decoded_audio(data2, fast_desc)
+        self.assertEqual((fast_audio["sample_rate"], tuple(fast_audio["waveform"].shape)), (48000, tuple(slow_audio.shape)))
+        self.assertLess(float((fast_audio["waveform"] - slow_audio).abs().max()), 1e-3)
+        # video_passthrough kept the stream as it was: a real H.264 blob with all frames
+        blob = self.root / "fast_blob.mp4"
+        self.disk._copy_blob_to_file(data2, fast_desc["decoded_mp4_blob"], blob)
+        self.assertEqual(te.probe_media(FFMPEG, blob)["frames"], 36)
+
+    def test_unusable_sidecars_fall_back_to_ffmpeg(self):
+        mp4 = self.clip("a0.mp4", 36)
+        calls = {"pcm": 0, "frame": 0}
+        real_pcm, real_frame = self.disk._read_segment_pcm, self.disk._read_last_frame_tensor
+
+        def pcm(*a, **k):
+            calls["pcm"] += 1
+            return real_pcm(*a, **k)
+
+        def frame(*a, **k):
+            calls["frame"] += 1
+            return real_frame(*a, **k)
+
+        wrong_rate = self.root / "wrong.f32"
+        wrong_rate.write_bytes(np.zeros(1000, dtype="<f4").tobytes())
+        with mock.patch.object(self.disk, "_read_segment_pcm", pcm), mock.patch.object(self.disk, "_read_last_frame_tensor", frame):
+            manifest, _ = self.store(0, mp4, media_info={"frames": 0, "width": 128, "height": 96},          # invalid info: probed instead
+                                     last_frame_png=str(self.root / "missing.png"), audio_pcm_f32=str(wrong_rate), audio_pcm_rate=44100)
+        self.assertEqual(calls, {"pcm": 1, "frame": 1})
+        self.assertEqual(manifest["segments"][0]["frames"], 36)
+        self.assertEqual(manifest["segments"][0]["decoded_audio"]["sample_rate"], 48000)
+
+    def test_pcm_sidecar_is_cut_or_padded_to_the_exact_length(self):
+        short = self.root / "short.f32"
+        short.write_bytes(np.ones(2 * 1000, dtype="<f4").tobytes())
+        wave = self.disk._read_pcm_f32_file(short, 2, 24, 24.0, 48000)           # 1 s = 48000 samples wanted
+        self.assertEqual(tuple(wave.shape), (1, 2, 48000))
+        self.assertEqual(float(wave[0, 0, 999]), 1.0)
+        self.assertEqual(float(wave[0, 0, 1000]), 0.0)
+        long = self.root / "long.f32"
+        long.write_bytes(np.ones(2 * 60000, dtype="<f4").tobytes())
+        self.assertEqual(tuple(self.disk._read_pcm_f32_file(long, 2, 24, 24.0, 48000).shape), (1, 2, 48000))
+        self.assertIsNone(self.disk._read_pcm_f32_file(self.root / "none.f32", 2, 24, 24.0, 48000))
+
+    def test_tail_seek_returns_the_exact_last_frame(self):
+        mp4 = self.clip("a0.mp4", 120)
+        got = self.disk._read_last_frame_tensor(FFMPEG, mp4, 128, 96, 120)
+        want = subprocess.run([FFMPEG, "-v", "error", "-i", mp4, "-vf", "select=eq(n\\,119)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                              capture_output=True, check=True).stdout
+        want = torch.from_numpy(np.frombuffer(want, dtype=np.uint8).astype(np.float32) / 255.0).reshape(1, 96, 128, 3)
+        self.assertLess(float((got - want).abs().max()), 1.5 / 255)
+        with mock.patch.object(self.disk, "_read_last_frame_tail", return_value=None) as tail:
+            self.disk._read_last_frame_tensor(FFMPEG, mp4, 128, 96, 120)
+            tail.assert_called_once()
+        with mock.patch.object(self.disk, "_read_last_frame_tail") as tail:
+            self.disk._read_last_frame_tensor(FFMPEG, self.clip("b0.mp4", 24), 128, 96, 24)
+            tail.assert_not_called()                                             # short clips decode directly
 
     def test_manifest_survives_reload_and_recovery(self):
         self.store(0, self.clip("a0.mp4", 24))
@@ -925,7 +1142,7 @@ class MasterNodeWithTela(unittest.TestCase):
         wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {self.root / 'fake_tela.py'} \"$@\"\n")
         wrapper.chmod(0o755)
         self.log = self.root / "tela_calls.jsonl"
-        env = {"TELA_BIN": str(wrapper), "FAKE_TELA_LOG": str(self.log), "FAKE_TELA_FFMPEG": FFMPEG}
+        env = {"TELA_BIN": str(wrapper), "FAKE_TELA_LOG": str(self.log), "FAKE_TELA_FFMPEG": FFMPEG, "TELA_SERVE": "0"}
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -967,6 +1184,27 @@ class MasterNodeWithTela(unittest.TestCase):
     def cache_manifest(self, handle):
         return json.loads(Path(handle["manifest_path"]).read_text())
 
+    def test_four_step_pih3_gets_the_f1_audio_flag_and_a_new_chain_signature(self):
+        handle, *_ = self.run_extend(self.clips(1), pih3_steps=4)
+        argv = self.calls()[0]["argv"]
+        self.assertEqual(argv[argv.index("--pih3-f1-audio") + 1], "on")
+        self.assertEqual((argv[argv.index("--crf") + 1], argv[argv.index("--pix-fmt") + 1]), ("16", "yuv420p"))
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "f1", "fold:0.96,0.0,0.96"])
+        self.assertEqual(self.cache_manifest(handle)["segments"][0]["frames"], 124)
+
+    def test_two_step_pih3_has_no_f1_flag_and_the_old_signature(self):
+        handle, *_ = self.run_extend(self.clips(1), pih3_steps=2)
+        self.assertNotIn("--pih3-f1-audio", self.calls()[0]["argv"])
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "fold:0.96,0.0,0.96"])
+
+    def test_serve_is_used_when_enabled_and_the_cli_when_it_cannot_start(self):
+        with mock.patch.dict(os.environ, {"TELA_SERVE": "1", "TELA_SERVE_URL": "http://127.0.0.1:1"}), \
+                mock.patch.object(self.master.tela_engine, "_MANAGER", None), \
+                mock.patch.object(self.master.tela_engine.TelaServeManager, "ensure", side_effect=self.master.tela_engine.ServeUnavailable("down")):
+            handle, count, validated, status, last = self.run_extend(self.clips(1))
+        self.assertEqual(len(self.calls()), 1, "serve was unavailable: the CLI rendered the clip")
+        self.assertEqual(self.cache_manifest(handle)["segments"][0]["source"], "tela")
+
     def test_full_batch_runs_one_warm_process_and_caches_every_clip(self):
         clips = self.clips(3)
         handle, count, validated, status, last = self.run_extend(clips)
@@ -991,7 +1229,7 @@ class MasterNodeWithTela(unittest.TestCase):
         manifest = self.cache_manifest(handle)
         self.assertEqual([s["source"] for s in manifest["segments"]], ["tela"] * 3)
         self.assertEqual([s["frames"] for s in manifest["segments"]], [124, 124, 124])
-        self.assertEqual(manifest["render_backend"], ["tela", "fp8"])
+        self.assertEqual(manifest["render_backend"], ["tela", "fp8", "fold:0.96,0.0,0.96"])
         self.assertEqual(len([f for f in manifest["clip_fingerprints"] if f]), 3)
         self.assertFalse(handle["stop"])
         self.assertEqual(handle["run_mode"], "full_batch")
@@ -1071,6 +1309,17 @@ class MasterNodeWithTela(unittest.TestCase):
         self.run_extend(clips, tela_attn="int8")
         self.assertEqual(len(self.calls()), 2)
 
+    def test_changing_spectral_tracing_re_renders(self):
+        clips = self.clips(2)
+        # spectral tracing is off under 3 steps (effective_spectral_trace), so this needs a 4-step run
+        self.run_extend(clips, tela_spectral_trace="off", pih3_steps=4)
+        self.run_extend(clips, tela_spectral_trace="balanced (1.4x)", pih3_steps=4)
+        self.assertEqual(len(self.calls()), 2, "tela_spectral_trace is part of the cache key")
+        self.run_extend(clips, tela_spectral_trace="balanced (1.4x)", pih3_steps=4)
+        self.assertEqual(len(self.calls()), 2)
+        argv = self.calls()[-1]["argv"]
+        self.assertEqual(argv[argv.index("--spectral-schedule") + 1], "0.65@0,1.0@2")
+
     def test_turbo_lora_uses_fold_or_branch_and_the_resolved_lora(self):
         self.graph["2"]["inputs"]["unet_name"] = "plain-int8.safetensors"
         self.run_extend(self.clips(1), accel_mode="Turbo LoRA", turbo_lora="h3\\minimax_h3_DMAD_4step.safetensors", turbo_lora_strength=1.0,
@@ -1122,9 +1371,54 @@ class MasterNodeWithTela(unittest.TestCase):
         self.assertEqual(argv[argv.index("--text-encoder") + 1], "qwen-heretic-nvfp4.safetensors")
         self.assertIn("text=nvfp4a8", argv)
 
-    def test_active_upstream_lora_sends_auto_to_comfyui_and_explicit_tela_errors(self):
-        self.graph["3"]["inputs"].update({"lora_name": "style.safetensors", "strength_model": 1.0})
-        with self.assertRaisesRegex(ValueError, "upstream LoRA stack is not forwarded"):
+    def test_safetensors_upstream_loras_are_forwarded_to_tela(self):
+        self.graph["3"]["inputs"].update({"lora_name": "h3\\style.safetensors", "strength_model": 0.8})
+        self.graph["4"] = {"class_type": "LTX_lora_loader", "inputs": {"model": ["3", 0], "stack_data": json.dumps(
+            [{"lora": "a.safetensors", "strength": 0.5}, {"lora": "off.safetensors", "enabled": False}])}}
+        self.graph["5"]["inputs"]["model"] = ["4", 0]
+        with mock.patch.object(self.master, "_resolve_lora_path", side_effect=lambda n: "/models/loras/" + n.replace("\\", "/")), \
+                self.assertLogs(self.master._LOG, "INFO") as logs:
+            handle, *_ = self.run_extend(self.clips(1))
+        argv = self.calls()[0]["argv"]
+        loras = [argv[i + 1] for i, v in enumerate(argv) if v == "--lora"]
+        self.assertEqual(loras, ["none", "/models/loras/h3/style.safetensors:0.8:branch", "/models/loras/a.safetensors:0.5:branch"])
+        self.assertLess(argv.index("--lora"), argv.index("--quant"), "LoRAs go right after the mode flags, before quant / spark")
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "fold:0.96,0.0,0.96", "loras:h3\\style.safetensors:0.8,a.safetensors:0.5"])
+        self.assertTrue(any("forwarding 2 upstream LoRA(s)" in line and "style.safetensors" in line for line in logs.output))
+
+    def test_the_serve_request_carries_the_upstream_loras_in_order(self):
+        self.graph["3"]["inputs"].update({"lora_name": "p1.safetensors", "strength_model": 0.8})
+        self.graph["4"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["3", 0], "lora_name": "p2.safetensors", "strength_model": 0.5}}
+        self.graph["5"]["inputs"]["model"] = ["4", 0]
+        seen = []
+        real = self.master.tela_engine.render_pending_rich
+        def spy(*args, **kwargs):
+            seen.append(kwargs["settings"])
+            return real(*args, **kwargs)
+        with mock.patch.object(self.master, "_resolve_lora_path", side_effect=lambda n: "/l/" + n), \
+                mock.patch.object(self.master.tela_engine, "render_pending_rich", side_effect=spy):
+            self.run_extend(self.clips(1))
+        options = self.master.tela_engine.flags_to_serve_options(seen[0]["flags"], checkpoint_name=seen[0]["checkpoint"])
+        self.assertEqual([o for o in options if o.startswith("lora=")], ["lora=none", "lora=/l/p1.safetensors:0.8:branch", "lora=/l/p2.safetensors:0.5:branch"])
+
+    def test_changing_the_upstream_loras_changes_the_clip_fingerprints_and_none_keeps_them(self):
+        def fingerprints(graph_lora):
+            self.graph["3"]["inputs"].pop("lora_name", None)
+            if graph_lora:
+                self.graph["3"]["inputs"].update({"lora_name": graph_lora[0], "strength_model": graph_lora[1]})
+            handle, *_ = self.run_extend(self.clips(2), cache_clips=False)
+            return self.cache_manifest(handle)["clip_fingerprints"]
+        plain = fingerprints(None)
+        a = fingerprints(("a.safetensors", 0.8))
+        self.assertNotEqual(plain, a, "adding a LoRA re-renders")
+        self.assertNotEqual(a, fingerprints(("a.safetensors", 0.7)), "a strength change re-renders")
+        self.assertNotEqual(a, fingerprints(("b.safetensors", 0.8)), "another LoRA re-renders")
+        self.assertEqual(plain, fingerprints(None), "removing it gives the original fingerprints back")
+        self.assertEqual(plain, fingerprints(("none", 1.0)), "an unset / zero-strength loader changes nothing")
+
+    def test_unsupported_upstream_lora_format_sends_auto_to_comfyui_and_explicit_tela_errors(self):
+        self.graph["3"]["inputs"].update({"lora_name": "style.pt", "strength_model": 1.0})
+        with self.assertRaisesRegex(ValueError, "not a .safetensors file"):
             self.run_extend(self.clips(1), render_backend="tela")
         self.master.MasterEngine = mock.Mock(side_effect=RuntimeError("engine reached"))
         self.master.pih3_pack_module = lambda: object()
@@ -1148,12 +1442,555 @@ class MasterNodeWithTela(unittest.TestCase):
 
     def test_workflow_without_the_new_inputs_defaults_to_tela_fp4(self):
         handle, *_ = self.run_extend(self.clips(1), render_backend=None, tela_attn=None)
-        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4"])
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4", "fold:0.96,0.0,0.96"])
         handle, *_ = self.run_extend(self.clips(1), render_backend="", tela_attn="")
-        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4"])
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4", "fold:0.96,0.0,0.96"])
         self.assertEqual(self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(render_backend="", tela_attn=""), True)
         self.assertIn("render_backend", self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(render_backend="gpu"))
         self.assertIn("tela_attn", self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(tela_attn="fp16"))
+
+    def test_spectral_trace_validation_and_default(self):
+        validate = self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS
+        for ok in (None, "", *te.TELA_SPECTRAL_MODES):
+            self.assertIs(validate(tela_spectral_trace=ok), True, repr(ok))
+        self.assertIn("tela_spectral_trace", validate(tela_spectral_trace="turbo"))
+        handle, *_ = self.run_extend(self.clips(1), tela_spectral_trace=None)
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "fold:0.96,0.0,0.96"])
+        handle, *_ = self.run_extend(self.clips(1), tela_spectral_trace="")
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "fold:0.96,0.0,0.96"])
+
+    def test_spectral_trace_input_order(self):
+        keys = list(self.master.MiniMaxH3MasterExtender.INPUT_TYPES()["optional"])
+        i = keys.index("ref_codec_prune")
+        self.assertEqual(keys[i + 1:i + 5], ["render_backend", "tela_attn", "tela_spectral_trace", "time_gate_json"])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# --pih3-f1-audio, serve options, and the persistent tela serve (against a local mock server)
+# ---------------------------------------------------------------------------------------------------------------------
+
+class SpectralTracing(unittest.TestCase):
+    P = te.PIH3_ACCEL_MODE
+
+    def test_native_1080p_pass1_resolution(self):
+        source = (ROOT / "master_node.py").read_text(encoding="utf-8")
+        block = source[source.index('"pass1_resolution": ('):source.index('"pass2_resolution": (')]
+        options = re.search(r"\[(.*?)\],\s*\{", block, re.S).group(1)
+        self.assertEqual(re.findall(r'"([^"]+)"', options)[-2:], ["1920x1088 (16:9)", "1088x1920 (9:16)"], "appended at the end, no index moves")
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))
+        self.assertEqual(fixture["pass1_resolution"]["options"][-2:], ["1920x1088 (16:9)", "1088x1920 (9:16)"])
+        pdd = (ROOT / "pdd_pure_engine.py").read_text(encoding="utf-8")
+        ns = {}
+        exec(pdd[pdd.index("def parse_resolution"):pdd.index("\n\n\n", pdd.index("def parse_resolution"))], ns)
+        self.assertEqual(ns["parse_resolution"]("1920x1088 (16:9)", 1, 1), (1920, 1088))
+        self.assertEqual(ns["parse_resolution"]("1088x1920 (9:16)", 1, 1), (1088, 1920))
+        self.assertIn('id: "pih3_opt_v1_clean_1080p"', (ROOT / "web" / "presets.js").read_text(encoding="utf-8"))
+
+    def test_effective_mode(self):
+        for mode in te.TELA_SPECTRAL_MODES:
+            self.assertEqual(te.effective_spectral_trace(mode, self.P, pih3_steps=4), mode)
+            self.assertEqual(te.effective_spectral_trace(mode, self.P, pih3_steps=3), mode)
+            self.assertEqual(te.effective_spectral_trace(mode, self.P, pih3_steps=2), te.TELA_SPECTRAL_OFF, "2-step forces off")
+            self.assertEqual(te.effective_spectral_trace(mode, te.TURBO_ACCEL_MODE, pdd_nfe=2), te.TELA_SPECTRAL_OFF)
+            self.assertEqual(te.effective_spectral_trace(mode, te.TURBO_ACCEL_MODE, pdd_nfe=6.0), mode)
+        for bad in (None, "", "bogus", 3):
+            self.assertEqual(te.effective_spectral_trace(bad, self.P, pih3_steps=4), "off")
+        self.assertEqual(te.DEFAULT_TELA_SPECTRAL, "off")
+
+    def test_flags(self):
+        f = lambda mode, **kw: te.spectral_flags(mode, kw.pop("accel", self.P), **kw)
+        sched = lambda flags: flags[flags.index("--spectral-schedule") + 1]
+        self.assertEqual(f("off"), ["--spectral-trace", "off"])
+        self.assertEqual(f("balanced (1.4x)", pih3_steps=2), ["--spectral-trace", "off"])
+        self.assertEqual(f("fast (1.75x)", pih3_steps=2), ["--spectral-trace", "off"])
+        self.assertEqual(f("balanced (1.4x)", pih3_steps=4), ["--spectral-trace", "fixed", "--spectral-schedule", "0.65@0,1.0@2"])
+        self.assertEqual(f("fast (1.75x)", pih3_steps=4), ["--spectral-trace", "fixed", "--spectral-schedule", "0.65@0,1.0@3"])
+        self.assertEqual(sched(f("balanced (1.4x)", pih3_steps=3)), "0.65@0,1.0@1")
+        self.assertEqual(sched(f("fast (1.75x)", pih3_steps=3)), "0.65@0,1.0@2")
+        self.assertEqual(sched(f("balanced (1.4x)", accel=te.TURBO_ACCEL_MODE, pdd_nfe=12)), "0.65@0,0.82@4,1.0@6")
+        self.assertEqual(sched(f("fast (1.75x)", accel=te.TURBO_ACCEL_MODE, pdd_nfe=12)), "0.65@0,1.0@9")
+        online = f("online (auto)", pih3_steps=4)
+        self.assertEqual(online, ["--spectral-trace", "on", "--spectral-delta", "0.01"])
+        self.assertNotIn("--spectral-calib", online)
+
+    def test_serve_options_round_trip(self):
+        for mode in te.TELA_SPECTRAL_MODES:
+            opts = te.flags_to_serve_options(te.spectral_flags(mode, self.P, pih3_steps=4))
+            if mode == "off":
+                self.assertEqual(opts, ["spectral-trace=off"])
+            elif mode == "online (auto)":
+                self.assertEqual(opts, ["spectral-trace=on", "spectral-delta=0.01"])
+            else:
+                self.assertEqual(opts[0], "spectral-trace=fixed")
+                self.assertTrue(opts[1].startswith("spectral-schedule=0.65@0,1.0@"))
+
+    def test_signature(self):
+        base = te.backend_signature(True, "fp4")
+        self.assertEqual(te.backend_signature(True, "fp4", spectral_trace="off"), base)
+        self.assertEqual(te.backend_signature(True, "fp4", spectral_trace=None), base)
+        self.assertEqual(te.backend_signature(True, "fp4", spectral_trace=""), base)
+        self.assertEqual(base, ["tela", "fp4"])
+        sigs = [repr(te.backend_signature(True, "fp4", spectral_trace=m)) for m in te.TELA_SPECTRAL_MODES]
+        self.assertEqual(len(set(sigs)), 4)
+        self.assertEqual(te.backend_signature(True, "fp4", f1_audio=True, spectral_trace="balanced (1.4x)"), ["tela", "fp4", "f1", "spectral:balanced (1.4x)"])
+        self.assertIsNone(te.backend_signature(False, "fp4", spectral_trace="balanced (1.4x)"))
+
+
+class F1Audio(unittest.TestCase):
+    def test_enabled_for_pih3_four_step_by_default(self):
+        self.assertTrue(te.f1_audio_enabled(te.PIH3_ACCEL_MODE, 4, env={}))
+        self.assertTrue(te.f1_audio_enabled(te.PIH3_ACCEL_MODE, "4", env={}))
+        self.assertFalse(te.f1_audio_enabled(te.PIH3_ACCEL_MODE, 2, env={}))
+        self.assertFalse(te.f1_audio_enabled(te.PIH3_ACCEL_MODE, None, env={}))
+
+    def test_env_override(self):
+        for off in ("off", "0", "False", " NO "):
+            self.assertFalse(te.f1_audio_enabled(te.PIH3_ACCEL_MODE, 4, env={"TELA_F1_AUDIO": off}), off)
+        self.assertTrue(te.f1_audio_enabled(te.PIH3_ACCEL_MODE, 2, env={"TELA_F1_AUDIO": "on"}))
+
+    def test_other_modes_never_use_it(self):
+        for mode in (te.TURBO_ACCEL_MODE, te.ANYFLOW2_ACCEL_MODE):
+            self.assertFalse(te.f1_audio_enabled(mode, 4, env={}))
+            self.assertFalse(te.f1_audio_enabled(mode, 4, env={"TELA_F1_AUDIO": "on"}))
+
+    def test_mode_flags_and_signature(self):
+        base = te.mode_flags(te.PIH3_ACCEL_MODE, pih3_steps=4)
+        self.assertNotIn("--pih3-f1-audio", base)
+        self.assertEqual(te.mode_flags(te.PIH3_ACCEL_MODE, pih3_steps=4, f1_audio=True), base + ["--pih3-f1-audio", "on"])
+        self.assertNotIn("--pih3-f1-audio", te.mode_flags(te.TURBO_ACCEL_MODE, f1_audio=True))
+        self.assertEqual(te.backend_signature(True, "fp8"), ["tela", "fp8"])
+        self.assertEqual(te.backend_signature(True, "fp8", f1_audio=True), ["tela", "fp8", "f1"])
+        self.assertIsNone(te.backend_signature(False, "fp8", f1_audio=True))
+
+    def test_cli_and_env_carry_the_cache_format(self):
+        cmd = te.build_render_cmd("/bin/tela", checkpoint_name="c", width=608, height=352, out_path="o.mp4", flags=[], prompt_file="p", frames=10)
+        self.assertEqual(cmd[cmd.index("--crf") + 1], "16")
+        self.assertEqual(cmd[cmd.index("--pix-fmt") + 1], "yuv420p")
+        self.assertEqual(te.tela_env("/m", base={})["TELA_X264_PRESET"], "fast")
+        self.assertEqual(te.tela_env("/m", base={"TELA_X264_PRESET": "slow"})["TELA_X264_PRESET"], "slow")
+
+
+class ServeOptions(unittest.TestCase):
+    def test_flags_become_key_value_options(self):
+        flags = ["--dwd-adapter", "a.safetensors", "--sampler", "piflow", "--steps", "4", "--cfg", "1.0", "--quant", "dit=int8", "--quant", "text=auto",
+                 "--spark", "on", "--pih3-f1-audio", "on", "--flag-only"]
+        opts = te.flags_to_serve_options(flags, checkpoint_name="ck.safetensors", text_encoder="te.safetensors", first_frame="/w/f.png")
+        self.assertEqual(opts[:3], ["checkpoint=ck.safetensors", "text-encoder=te.safetensors", "first-frame=/w/f.png"])
+        self.assertIn("dwd-adapter=a.safetensors", opts)
+        self.assertEqual([o for o in opts if o.startswith("quant=")], ["quant=dit=int8", "quant=text=auto"])
+        self.assertIn("pih3-f1-audio=on", opts)
+        self.assertIn("flag-only", opts)
+        self.assertFalse(any(o.startswith("cfg") for o in opts), "cfg is a top-level request field")
+        self.assertEqual(te.flags_to_serve_options([]), [])
+
+    def test_spectral_flags_are_per_request_not_serve_startup(self):
+        flags = ["--steps", "4", "--spectral-trace", "fixed", "--spectral-schedule", "0.65@0,1.0@2", "--spectral-delta", "0.01",
+                 "--spectral-min-scale", "0.5", "--spectral-calib", "c.json", "--spark", "on"]
+        cmd = te.build_serve_cmd("/bin/tela", 8788, "ck.safetensors", flags)
+        self.assertFalse(any(c.startswith("--spectral") for c in cmd))
+        for value in ("fixed", "0.65@0,1.0@2", "0.01", "0.5", "c.json"):
+            self.assertNotIn(value, cmd)
+        self.assertEqual(cmd[cmd.index("--steps"):cmd.index("--steps") + 2], ["--steps", "4"])
+        self.assertEqual(cmd[cmd.index("--spark"):cmd.index("--spark") + 2], ["--spark", "on"])
+        for mode in te.TELA_SPECTRAL_MODES:
+            sf = te.spectral_flags(mode, te.PIH3_ACCEL_MODE, pih3_steps=4)
+            self.assertFalse(any(c.startswith("--spectral") for c in te.build_serve_cmd("/bin/tela", 1, "ck", ["--steps", "4"] + sf)))
+            opts = te.flags_to_serve_options(["--steps", "4"] + sf)
+            self.assertTrue(all(any(o.startswith(f[2:] + "=") for o in opts) for f in sf if f.startswith("--")), mode)
+        self.assertIn("spectral-schedule=0.65@0,1.0@2", te.flags_to_serve_options(flags))
+
+    def test_env_switches_and_port(self):
+        self.assertTrue(te.serve_enabled({}))
+        for off in ("0", "off", "False", "no"):
+            self.assertFalse(te.serve_enabled({"TELA_SERVE": off}))
+        self.assertEqual(te.serve_idle_free_s({}), 600.0)
+        self.assertEqual(te.serve_idle_free_s({"TELA_SERVE_IDLE_FREE_S": "0"}), 0.0)
+        self.assertEqual(te.serve_idle_free_s({"TELA_SERVE_IDLE_FREE_S": "x"}), 600.0)
+        import socket
+        busy = socket.socket()
+        busy.bind(("127.0.0.1", 0))
+        try:
+            port = te.pick_port(busy.getsockname()[1])
+            self.assertNotEqual(port, busy.getsockname()[1])
+            self.assertGreater(port, 0)
+        finally:
+            busy.close()
+
+    def test_serve_command(self):
+        cmd = te.build_serve_cmd("/bin/tela", 8788, "ck.safetensors", ["--steps", "4"], text_encoder="te.safetensors")
+        self.assertEqual(cmd[:2], ["/bin/tela", "serve"])
+        self.assertEqual(cmd[cmd.index("--listen") + 1], "127.0.0.1:8788")
+        self.assertIn("--allow-legacy-render", cmd)
+        self.assertIn("--allow-local-paths", cmd)
+        self.assertEqual(cmd[cmd.index("--checkpoint") + 1], "ck.safetensors")
+        self.assertEqual(cmd[cmd.index("--text-encoder") + 1], "te.safetensors")
+        self.assertEqual(cmd[-4:], ["--audio", "generate", "--preview", "off"])
+        self.assertLess(cmd.index("--steps"), cmd.index("--audio"))
+
+    def test_progress_mapping(self):
+        self.assertEqual(te.serve_progress({"stage": "denoise", "step": 2, "steps": 4}, 1, 2)[:2], ("sample", "step 2/4 (shot 2/2)"))
+        self.assertAlmostEqual(te.serve_progress({"stage": "denoise", "step": 4, "steps": 4}, 0, 2)[2], 0.45)
+        self.assertEqual(te.serve_progress({"stage": "encode"}, 0, 1)[0], "encode")
+        self.assertEqual(te.serve_progress({"stage": "decode"}, 0, 1)[0], "decode")
+        self.assertIsNone(te.serve_progress({"stage": "idle"}, 0, 1))
+
+
+class MockServe:
+    """A real ThreadingHTTPServer speaking the tela serve protocol; records every request."""
+
+    def __init__(self, status_code=200, render_delay=0.0, drop_renders=0):
+        self.requests = []
+        self.status_code = status_code
+        self.render_delay = render_delay
+        self.drop_renders = drop_renders
+        self.render_active = False
+        self.cancelled = threading.Event()
+        self.status_calls = 0
+        mock_self = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, status, body):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def body(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                return json.loads(self.rfile.read(length) or b"{}")
+
+            def do_GET(self):
+                mock_self.requests.append(("GET", self.path, None))
+                if self.path == "/readyz":
+                    return self.reply(200, {"ready": True})
+                if self.path == "/status":
+                    mock_self.status_calls += 1
+                    if mock_self.status_code != 200:
+                        return self.reply(mock_self.status_code, {"error": "not found"})
+                    n = mock_self.status_calls
+                    return self.reply(200, {"ok": True, "busy": mock_self.render_active, "stage": "denoise", "step": min(4, n), "steps": 4,
+                                            "block": 0, "blocks": 0, "pct": 10 * n})
+                self.reply(404, {"ok": False})
+
+            def do_POST(self):
+                payload = self.body()
+                mock_self.requests.append(("POST", self.path, payload))
+                if self.path == "/cancel":
+                    mock_self.cancelled.set()
+                    return self.reply(200, {"ok": True, "cancelled": True})
+                if self.path == "/free":
+                    return self.reply(200, {"ok": True, "vram_free_mb": 30000, "vram_total_mb": 32000})
+                if self.path == "/render":
+                    if mock_self.drop_renders > 0:
+                        mock_self.drop_renders -= 1
+                        self.connection.close()
+                        return
+                    mock_self.render_active = True
+                    try:
+                        if mock_self.render_delay and mock_self.cancelled.wait(mock_self.render_delay):
+                            return self.reply(499, {"ok": False, "error": "cancelled"})
+                    finally:
+                        mock_self.render_active = False
+                    Path(payload["out"]).write_bytes(b"mp4")
+                    Path(payload["last_frame_out"]).write_bytes(b"png")
+                    Path(payload["audio_pcm_out"]).write_bytes(b"\0" * 32)
+                    return self.reply(200, {"ok": True, "out": payload["out"], "frames": payload["frames"], "width": payload["width"],
+                                            "height": payload["height"], "wall_ms": 1.0, "dit_ms": 1.0, "encode_ms": 1.0, "decode_ms": 1.0,
+                                            "io_ms": 1.0, "cache_hit": False, "audio_samples": 4, "audio_rate": 32000,
+                                            "last_frame_out": payload["last_frame_out"], "audio_pcm_out": payload["audio_pcm_out"]})
+                self.reply(404, {"ok": False})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def posts(self, path):
+        return [r[2] for r in self.requests if r[0] == "POST" and r[1] == path]
+
+
+SETTINGS = {"checkpoint": "ck.safetensors", "width": 608, "height": 352, "flags": ["--steps", "4", "--cfg", "1.0", "--quant", "dit=int8"],
+            "pictures": ["/p/a.png"], "media_refs": [], "text_encoder": None}
+
+
+class TelaServe(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.work = Path(self.tmp.name)
+        self.mock = MockServe()
+        self.addCleanup(self.mock.stop)
+        self.manager = te.TelaServeManager(env={"TELA_SERVE_URL": self.mock.url}, startup_timeout=5, poll_interval=0.02, status_interval=0.02,
+                                           idle_free_s=0)
+        self.addCleanup(self.manager.shutdown)
+        self.events = []
+
+    def jobs(self, n):
+        return [{"prompt": f"SECRET prompt {i}", "duration": 5, "seed": 10 + i, "refs": None} for i in range(n)]
+
+    def render(self, n=1, **kw):
+        kw.setdefault("interrupted", lambda: False)
+        return te.render_pending_rich("/bin/tela", "ffmpeg", jobs=self.jobs(n), settings=SETTINGS, work_dir=self.work, models_root="/m",
+                                      progress_hook=lambda *a: self.events.append(a), prepare=lambda: None, serve=self.manager, **kw)
+
+    def test_single_clip_request_and_rich_result(self):
+        (result,) = self.render(1)
+        req = self.mock.posts("/render")[0]
+        self.assertEqual(req["prompt"], "SECRET prompt 0")
+        self.assertEqual((req["width"], req["height"], req["frames"], req["seed"]), (608, 352, 124, 10))
+        self.assertEqual((req["cfg"], req["crf"], req["pix_fmt"]), (1.0, 16, "yuv420p"))
+        self.assertEqual(req["refs"], ["/p/a.png"])
+        self.assertEqual(Path(req["out"]).name, "clip_000.mp4")
+        self.assertEqual(Path(req["last_frame_out"]).name, "clip_000_last.png")
+        self.assertEqual(Path(req["audio_pcm_out"]).name, "clip_000.f32")
+        self.assertIn("checkpoint=ck.safetensors", req["options"])
+        self.assertIn("quant=dit=int8", req["options"])
+        self.assertFalse(any(o.startswith("first-frame=") for o in req["options"]))
+        self.assertEqual(result["mp4"], req["out"])
+        self.assertEqual(result["last_frame_png"], req["last_frame_out"])
+        self.assertEqual(result["audio_pcm_f32"], req["audio_pcm_out"])
+        self.assertEqual(result["media_info"], {"frames": 124, "width": 608, "height": 352, "fps": 24.0, "sample_rate": 32000, "channels": 2, "has_audio": True})
+        self.assertTrue(self.manager.vram_resident)
+        self.assertIn("/readyz", [r[1] for r in self.mock.requests])
+
+    def test_resume_first_frame_goes_to_the_first_clip(self):
+        self.render(1, first_frame_png="/w/resume.png")
+        self.assertIn("first-frame=/w/resume.png", self.mock.posts("/render")[0]["options"])
+
+    def test_multi_clip_chains_through_the_last_frame_png(self):
+        results = self.render(3)
+        reqs = self.mock.posts("/render")
+        self.assertEqual([Path(r["out"]).name for r in reqs], ["clip_000.mp4", "clip_001.mp4", "clip_002.mp4"])
+        self.assertFalse(any(o.startswith("first-frame=") for o in reqs[0]["options"]))
+        for k in (1, 2):
+            self.assertIn(f"first-frame={reqs[k - 1]['last_frame_out']}", reqs[k]["options"])
+        self.assertEqual([r["mp4"] for r in results], [r["out"] for r in reqs])
+        self.assertEqual(len(self.manager.output_tail), 0)
+
+    def test_progress_is_forwarded_and_scaled_across_clips(self):
+        slow = MockServe(render_delay=0.3)       # the render takes 0.3 s, so /status is polled while it runs
+        self.addCleanup(slow.stop)
+        manager = te.TelaServeManager(env={"TELA_SERVE_URL": slow.url}, startup_timeout=5, poll_interval=0.02, status_interval=0.02, idle_free_s=0)
+        self.addCleanup(manager.shutdown)
+        te.render_pending_rich("/bin/tela", "ffmpeg", jobs=self.jobs(2), settings=SETTINGS, work_dir=self.work, models_root="/m",
+                               progress_hook=lambda *a: self.events.append(a), interrupted=lambda: False, prepare=lambda: None, serve=manager)
+        stages = [e[0] for e in self.events]
+        self.assertEqual(stages.count("shot"), 2)
+        self.assertEqual([e[1] for e in self.events if e[0] == "shot"], ["shot 1/2", "shot 2/2"])
+        self.assertIn("load", stages)
+        samples = [e for e in self.events if e[0] == "sample"]
+        self.assertTrue(samples)
+        self.assertTrue(all(0.0 <= e[2] <= 0.95 for e in self.events))
+        self.assertTrue(any("(shot 2/2)" in e[1] for e in samples))
+        self.assertFalse(any("SECRET" in str(e) for e in self.events))
+
+    def test_cancel_posts_cancel_and_raises(self):
+        slow = MockServe(render_delay=30)
+        self.addCleanup(slow.stop)
+        manager = te.TelaServeManager(env={"TELA_SERVE_URL": slow.url}, startup_timeout=5, poll_interval=0.02, status_interval=0.02, idle_free_s=0)
+        self.addCleanup(manager.shutdown)
+        state = {"n": 0}
+
+        def interrupted():
+            state["n"] += 1
+            return state["n"] > 6
+
+        started = time.time()
+        with self.assertRaises(Exception) as ctx:
+            te.render_pending_rich("/bin/tela", "ffmpeg", jobs=self.jobs(1), settings=SETTINGS, work_dir=self.work, models_root="/m",
+                                   interrupted=interrupted, prepare=lambda: None, serve=manager)
+        self.assertLess(time.time() - started, 15)
+        self.assertEqual(len(slow.posts("/cancel")), 1)
+        self.assertNotIsInstance(ctx.exception, te.ServeUnavailable)
+
+    def test_free_vram_posts_free_once(self):
+        self.render(1)
+        self.assertTrue(self.manager.vram_resident)
+        self.assertTrue(self.manager.free_vram())
+        self.assertFalse(self.manager.vram_resident)
+        self.assertFalse(self.manager.free_vram(), "not resident: nothing to free")
+        self.assertEqual(len(self.mock.posts("/free")), 1)
+        self.render(1)
+        self.assertTrue(self.manager.vram_resident, "a render makes it resident again")
+
+    def test_module_free_serve_vram_uses_the_singleton(self):
+        self.assertFalse(te.free_serve_vram() if te._MANAGER is None else False)
+        with mock.patch.object(te, "_MANAGER", self.manager):
+            self.render(1)
+            self.assertTrue(te.free_serve_vram())
+        self.assertEqual(len(self.mock.posts("/free")), 1)
+
+    def test_idle_timer_frees_vram(self):
+        manager = te.TelaServeManager(env={"TELA_SERVE_URL": self.mock.url}, startup_timeout=5, poll_interval=0.02, status_interval=0.02, idle_free_s=0.2)
+        self.addCleanup(manager.shutdown)
+        te.render_pending_rich("/bin/tela", "ffmpeg", jobs=self.jobs(1), settings=SETTINGS, work_dir=self.work, models_root="/m",
+                               interrupted=lambda: False, prepare=lambda: None, serve=manager)
+        deadline = time.time() + 5
+        while manager.vram_resident and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(manager.vram_resident)
+        self.assertEqual(len(self.mock.posts("/free")), 1)
+
+    def test_unpatched_tela_without_status_falls_back_to_the_cli(self):
+        self.mock.status_code = 404
+        cli = [{"mp4": "/cli/clip.mp4", "last_frame_png": None, "audio_pcm_f32": None, "media_info": None}]
+        with mock.patch.object(te, "_render_cli", return_value=cli) as render_cli, self.assertLogs("minimax_h3_master_extender.tela", "WARNING") as logs:
+            results = self.render(1)
+        self.assertEqual(results, cli)
+        render_cli.assert_called_once()
+        self.assertEqual(self.mock.posts("/render"), [])
+        self.assertTrue(any("no /status endpoint" in line for line in logs.output))
+        self.assertFalse(any("SECRET" in line for line in logs.output))
+        before = len(self.mock.requests)
+        with mock.patch.object(te, "_render_cli", return_value=cli):
+            self.render(1)
+        self.assertEqual(len(self.mock.requests), before, "an unsupported build is not probed again")
+
+    def test_server_dying_once_restarts_it_and_retries_the_clip(self):
+        self.mock.drop_renders = 1
+        with self.assertLogs("minimax_h3_master_extender.tela", "WARNING") as logs:
+            results = self.render(2)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(self.mock.posts("/render")), 3)         # dropped, retried, second clip
+        self.assertTrue(any("restarting" in line for line in logs.output))
+
+    def test_server_dying_twice_finishes_the_rest_with_the_cli(self):
+        self.mock.drop_renders = 5
+        cli = [{"mp4": "/cli/clip.mp4", "last_frame_png": None, "audio_pcm_f32": None, "media_info": None}]
+        with mock.patch.object(te, "_render_cli", return_value=cli) as render_cli, self.assertLogs("minimax_h3_master_extender.tela", "WARNING"):
+            results = self.render(1)
+        self.assertEqual(results, cli)
+        render_cli.assert_called_once()
+
+    def test_a_failed_render_is_an_error_not_a_fallback(self):
+        def failing(handler):
+            handler.body()
+            handler.reply(500, {"ok": False, "error": "CUDA out of memory"})
+
+        with mock.patch.object(self.mock.server.RequestHandlerClass, "do_POST", failing):
+            with self.assertRaisesRegex(RuntimeError, "CUDA out of memory"):
+                self.render(1)
+
+    def test_free_memory_hook_frees_serve_first_and_skips_inside_prepare(self):
+        calls = []
+        mm = types.ModuleType("comfy.model_management")
+        mm.free_memory = lambda *a, **k: calls.append(("comfy", a))
+        comfy = types.ModuleType("comfy")
+        comfy.model_management = mm
+        with mock.patch.dict(sys.modules, {"comfy": comfy, "comfy.model_management": mm}), \
+                mock.patch.object(te, "_HOOK_INSTALLED", False), mock.patch.object(te, "free_serve_vram", side_effect=lambda: calls.append(("free",))):
+            te.install_free_memory_hook()
+            te.install_free_memory_hook()                       # idempotent: wraps once
+            self.assertTrue(mm.free_memory._tela_hook)
+            self.assertFalse(getattr(mm.free_memory.__wrapped__, "_tela_hook", False))
+            mm.free_memory(123)
+            self.assertEqual(calls, [("free",), ("comfy", (123,))])
+            calls.clear()
+            with mock.patch.object(te, "_PREPARE_DEPTH", 1):
+                mm.free_memory(5)
+            self.assertEqual(calls, [("comfy", (5,))])
+
+    def test_free_memory_hook_survives_errors(self):
+        mm = types.ModuleType("comfy.model_management")
+        mm.free_memory = lambda *a, **k: "ok"
+        comfy = types.ModuleType("comfy")
+        comfy.model_management = mm
+        with mock.patch.dict(sys.modules, {"comfy": comfy, "comfy.model_management": mm}), mock.patch.object(te, "_HOOK_INSTALLED", False), \
+                mock.patch.object(te, "free_serve_vram", side_effect=RuntimeError("boom")):
+            te.install_free_memory_hook()
+            self.assertEqual(mm.free_memory(1), "ok")
+        with mock.patch.dict(sys.modules, {"comfy": None, "comfy.model_management": None}), mock.patch.object(te, "_HOOK_INSTALLED", False):
+            te.install_free_memory_hook()                       # no comfy: silently nothing
+
+    def test_prepare_gpu_marks_itself(self):
+        seen = []
+        mm = types.ModuleType("comfy.model_management")
+        mm.unload_all_models = lambda: seen.append(te._PREPARE_DEPTH)
+        mm.soft_empty_cache = lambda: None
+        comfy = types.ModuleType("comfy")
+        comfy.model_management = mm
+        with mock.patch.dict(sys.modules, {"comfy": comfy, "comfy.model_management": mm}):
+            te.prepare_gpu()
+        self.assertEqual(seen, [1])
+        self.assertEqual(te._PREPARE_DEPTH, 0)
+
+
+FAKE_SERVE = r"""
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+a = sys.argv[1:]
+open(os.environ["FAKE_SERVE_LOG"], "w").write(json.dumps({"argv": a, "env": {k: os.environ.get(k) for k in ("COMFYUI_MODELS", "TELA_X264_PRESET", "TELA_OVERWRITE")}}))
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *x): pass
+    def reply(self, code, body):
+        d = json.dumps(body).encode(); self.send_response(code); self.send_header("Content-Length", str(len(d))); self.end_headers(); self.wfile.write(d)
+    def do_GET(self):
+        if self.path == "/readyz": return self.reply(200, {"ready": True})
+        if self.path == "/status": return self.reply(200, {"ok": True, "busy": False})
+        self.reply(404, {})
+    def do_POST(self):
+        p = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        if self.path == "/render":
+            open(p["out"], "wb").write(b"mp4"); open(p["last_frame_out"], "wb").write(b"png")
+            return self.reply(200, {"ok": True, "frames": p["frames"], "width": p["width"], "height": p["height"], "audio_samples": 0, "audio_rate": 0})
+        self.reply(200, {"ok": True})
+host, port = a[a.index("--listen") + 1].rsplit(":", 1)
+print("[tela:perf] serve ready f1_audio=on", flush=True)
+ThreadingHTTPServer((host, int(port)), H).serve_forever()
+"""
+
+
+class ManagedServeProcess(unittest.TestCase):
+    def test_spawns_a_child_warm_and_stops_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "fake_serve.py").write_text(FAKE_SERVE)
+            wrapper = root / "tela"
+            wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {root / 'fake_serve.py'} \"$@\"\n")
+            wrapper.chmod(0o755)
+            env = {"FAKE_SERVE_LOG": str(root / "serve.json"), "PATH": os.environ.get("PATH", ""), "TELA_SERVE_PORT": "0"}
+            manager = te.TelaServeManager(env=env, startup_timeout=20, poll_interval=0.05, status_interval=0.02, idle_free_s=0)
+            self.addCleanup(manager.shutdown)
+            settings = {**SETTINGS, "text_encoder": "te.safetensors", "flags": SETTINGS["flags"] + ["--pih3-f1-audio", "on"]}
+            events = []
+            with self.assertLogs("minimax_h3_master_extender.tela", "INFO") as logs:
+                results = te.render_pending_rich(str(wrapper), "ffmpeg", jobs=[{"prompt": "SECRET", "duration": 5, "seed": 1, "refs": None}],
+                                                 settings=settings, work_dir=root / "w", models_root="/models", interrupted=lambda: False,
+                                                 prepare=lambda: None, serve=manager, progress_hook=lambda *a: events.append(a))
+                deadline = time.time() + 5
+                while time.time() < deadline and not any("[tela:perf]" in line for line in logs.output):
+                    time.sleep(0.05)
+            self.assertTrue(Path(results[0]["mp4"]).is_file())
+            self.assertFalse(results[0]["media_info"]["has_audio"])
+            self.assertIsNone(results[0]["audio_pcm_f32"])
+            started = json.loads((root / "serve.json").read_text())
+            argv = started["argv"]
+            self.assertEqual(argv[0], "serve")
+            self.assertEqual(argv[argv.index("--checkpoint") + 1], "ck.safetensors")
+            self.assertEqual(argv[argv.index("--text-encoder") + 1], "te.safetensors")
+            self.assertEqual(argv[argv.index("--pih3-f1-audio") + 1], "on")
+            self.assertEqual(argv[-4:], ["--audio", "generate", "--preview", "off"])
+            self.assertEqual(started["env"], {"COMFYUI_MODELS": "/models", "TELA_X264_PRESET": "fast", "TELA_OVERWRITE": "1"})
+            self.assertIn("starting tela server...", [e[1] for e in events if e[0] == "load"])
+            self.assertTrue(any("f1_audio" in line for line in logs.output))
+            self.assertFalse(any("SECRET" in line for line in logs.output))
+            proc = manager._proc
+            self.assertIsNone(proc.poll())
+            second = te.render_pending_rich(str(wrapper), "ffmpeg", jobs=[{"prompt": "x", "duration": 5, "seed": 2, "refs": None}], settings=settings,
+                                            work_dir=root / "w2", models_root="/models", interrupted=lambda: False, prepare=lambda: None, serve=manager)
+            self.assertIs(manager._proc, proc, "the warm server is reused, not restarted")
+            self.assertTrue(Path(second[0]["mp4"]).is_file())
+            manager.shutdown()
+            self.assertIsNotNone(proc.poll())
 
 
 if __name__ == "__main__":

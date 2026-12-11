@@ -310,6 +310,12 @@ export function renderBackendValue(value, options) {
     const allowed = Array.isArray(options) && options.length ? options : RENDER_BACKENDS;
     return typeof value === "string" && allowed.includes(value) ? value : RENDER_BACKEND_DEFAULT;
 }
+export const TELA_SPECTRAL_MODES = ["off", "balanced (1.4x)", "fast (1.75x)", "online (auto)"];
+export const TELA_SPECTRAL_DEFAULT = "off";
+export function telaSpectralTraceValue(value, options) {
+    const allowed = Array.isArray(options) && options.length ? options : TELA_SPECTRAL_MODES;
+    return typeof value === "string" && allowed.includes(value) ? value : TELA_SPECTRAL_DEFAULT;
+}
 export function telaAttnValue(value, options) {
     const allowed = Array.isArray(options) && options.length ? options : TELA_ATTN_MODES;
     return typeof value === "string" && allowed.includes(value) ? value : TELA_ATTN_DEFAULT;

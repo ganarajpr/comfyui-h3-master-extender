@@ -4262,8 +4262,33 @@ _PLACEHOLDER_VIDEO_SHAPE = (1, 1, 1, 1, 1)
 _PLACEHOLDER_AUDIO_SHAPE = (1, 1, 1)
 
 
+def _read_last_frame_tail(ffmpeg, mp4_path, width, height):
+    """The last frame of an MP4 via a one-second tail seek, or None when the tail cannot be decoded.
+
+    ``-sseof`` seeks to the keyframe before the last second and decodes to the end of the stream, so the final raw frame
+    is the stream's last frame whatever the frame count; far cheaper than decoding a 15 s clip from the start.
+    """
+    frame_bytes = int(width) * int(height) * 3
+    cmd = [
+        str(ffmpeg), "-hide_banner", "-loglevel", "error", "-sseof", "-1.0", "-i", str(mp4_path), "-map", "0:v:0",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-fps_mode", "passthrough", "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        return None
+    if proc.returncode != 0 or len(proc.stdout) < frame_bytes or len(proc.stdout) % frame_bytes:
+        return None
+    arr = np.frombuffer(proc.stdout[-frame_bytes:], dtype=np.uint8).reshape(1, int(height), int(width), 3)
+    return torch.from_numpy(arr.astype(np.float32) / 255.0)
+
+
 def _read_last_frame_tensor(ffmpeg, mp4_path, width, height, frames):
     """The last frame of an MP4 as a (1, H, W, 3) float32 tensor in 0..1, the layout _load_guide_frame returns."""
+    if int(frames) > 30:
+        tail = _read_last_frame_tail(ffmpeg, mp4_path, width, height)
+        if tail is not None:
+            return tail
     cmd = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-i", str(mp4_path), "-map", "0:v:0",
         "-vf", f"select=eq(n\\,{int(frames) - 1})", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
@@ -4277,6 +4302,43 @@ def _read_last_frame_tensor(ffmpeg, mp4_path, width, height, frames):
         raise RuntimeError("tela segment: could not read the last frame: " + proc.stderr.decode("utf-8", "replace")[-300:])
     arr = np.frombuffer(proc.stdout[:expected], dtype=np.uint8).reshape(1, int(height), int(width), 3)
     return torch.from_numpy(arr.astype(np.float32) / 255.0)
+
+
+def _read_last_frame_png(png_path, width, height):
+    """A lossless RGB PNG as a (1, H, W, 3) float32 tensor in 0..1, or None when missing / unreadable / the wrong size."""
+    if not png_path or not Path(png_path).is_file():
+        return None
+    try:
+        from PIL import Image
+        with Image.open(png_path) as img:
+            rgb = img.convert("RGB")
+            if rgb.size != (int(width), int(height)):
+                return None
+            arr = np.asarray(rgb, dtype=np.uint8).reshape(1, int(height), int(width), 3)
+    except Exception:
+        return None
+    return torch.from_numpy(arr.astype(np.float32) / 255.0)
+
+
+def _read_pcm_f32_file(pcm_path, channels, frames, fps, sample_rate):
+    """Raw interleaved float32 PCM as (1, channels, N), N = frames / fps * sample_rate (cut or zero-padded); None if unusable."""
+    if not pcm_path or not Path(pcm_path).is_file():
+        return None
+    try:
+        data = np.fromfile(str(pcm_path), dtype="<f4")
+    except OSError:
+        return None
+    channels = int(channels)
+    data = data[: (data.size // channels) * channels]
+    if data.size == 0:
+        return None
+    data = data.reshape(-1, channels).T
+    samples = int(round(float(frames) / float(fps) * int(sample_rate)))
+    if data.shape[1] > samples:
+        data = data[:, :samples]
+    elif data.shape[1] < samples:
+        data = np.pad(data, ((0, 0), (0, samples - data.shape[1])))
+    return torch.from_numpy(np.ascontiguousarray(data)).unsqueeze(0)
 
 
 def _read_segment_pcm(ffmpeg, mp4_path, sample_rate, channels, frames, fps):
@@ -4325,6 +4387,10 @@ def store_predecoded_mp4_segment(
     validated=False,
     computed=False,
     video_passthrough=False,
+    media_info=None,
+    last_frame_png=None,
+    audio_pcm_f32=None,
+    audio_pcm_rate=None,
 ):
     """Cache one finished MP4 (video + audio) as chain segment ``clip_index`` with no VAE and no latent.
 
@@ -4336,6 +4402,11 @@ def store_predecoded_mp4_segment(
 
     ``video_passthrough`` stores the MP4's video stream as it is (use it for files this pack already encoded as
     H.264 yuv420p); otherwise the video is re-encoded once to the cache's neutral H.264.
+
+    Sidecars (all optional; each one skips an ffmpeg pass and falls back to it when unusable): ``media_info``
+    (``frames``, ``width``, ``height``, ``sample_rate``, ``has_audio``) replaces the probe; ``last_frame_png`` is the lossless
+    last frame; ``audio_pcm_f32`` is the raw interleaved stereo float32 PCM at ``audio_pcm_rate`` Hz, used when that rate is
+    the chain's sample rate (lossless, before AAC).
     Returns ``(manifest, info)``; info has ``frames`` and ``last_frame`` ((1, H, W, 3) float32).
     """
     data_path = Path(data_path)
@@ -4352,7 +4423,16 @@ def store_predecoded_mp4_segment(
         segments = [dict(x) for x in manifest.get("segments", [])]
 
     ffmpeg = _find_ffmpeg()
-    info = _probe_media(ffmpeg, mp4_path)
+    info = None
+    if isinstance(media_info, dict):
+        try:
+            if int(media_info["frames"]) > 0 and int(media_info["width"]) > 0 and int(media_info["height"]) > 0:
+                info = {"frames": int(media_info["frames"]), "width": int(media_info["width"]), "height": int(media_info["height"]),
+                        "sample_rate": int(media_info.get("sample_rate") or 0), "has_audio": bool(media_info.get("has_audio"))}
+        except (KeyError, TypeError, ValueError):
+            info = None
+    if info is None:
+        info = _probe_media(ffmpeg, mp4_path)
     frames = int(info["frames"])
     if frames <= 0 or info["width"] <= 0 or info["height"] <= 0:
         raise ValueError(f"tela segment: {Path(mp4_path).name} has no video frames.")
@@ -4368,8 +4448,14 @@ def store_predecoded_mp4_segment(
             sample_rate = int(meta["sample_rate"])
             break
     sample_rate = sample_rate or int(info["sample_rate"]) or 32000
-    wave = _read_segment_pcm(ffmpeg, mp4_path, sample_rate, channels, frames, fps)
-    last_frame = _read_last_frame_tensor(ffmpeg, mp4_path, info["width"], info["height"], frames)
+    wave = None
+    if audio_pcm_f32 and audio_pcm_rate and int(audio_pcm_rate) == sample_rate:
+        wave = _read_pcm_f32_file(audio_pcm_f32, channels, frames, fps, sample_rate)
+    if wave is None:
+        wave = _read_segment_pcm(ffmpeg, mp4_path, sample_rate, channels, frames, fps)
+    last_frame = _read_last_frame_png(last_frame_png, info["width"], info["height"])
+    if last_frame is None:
+        last_frame = _read_last_frame_tensor(ffmpeg, mp4_path, info["width"], info["height"], frames)
 
     root = _ensure_cache_root()
     temp_mp4 = root / f"_tela_segment_{idx}_{uuid.uuid4().hex[:8]}.mp4"

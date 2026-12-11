@@ -45,8 +45,8 @@ function twoStep(base, id, label, hint, steps) {
 const PIH3_OPT_V1_CLEAN = {
     id: "pih3_opt_v1_clean",
     group: "primary",
-    label: "pi-H3 4s \u00b7 720p Chainable (tela) \u00b7 ~60 s",
-    hint: "pi-H3 1.5 DWD 4-step single-pass at 1280x720 on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49) with opt_v1_chain (step-4 anti-carving video_token_mlp 40-49 0.5, chain-safe clean audio, closed-loop DWD chain_overlap_stab + softened feedback refs) and chain_memory picture + context. Best overall quality for fights, multi-ref scenes and multi-clip chains: crisp DWD detail and clean skin across clips. Spark-Attn sparse attention (ComfyUI-Spark-H3). ~105-115 s per 15 s 720p clip on ComfyUI; ~56 s with the tela backend (render_backend auto (tela), the default, when the tela binary is installed).",
+    label: "pi-H3 4s \u00b7 720p Chainable (tela) \u00b7 ~35 s",
+    hint: "pi-H3 1.5 DWD 4-step single-pass at 1280x720 on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49) with opt_v1_chain (step-4 anti-carving video_token_mlp 40-49 0.5, chain-safe clean audio, smooth YCbCr chain_overlap_stab with a weak clip-1 anchor + softened feedback refs, zero-lift dwd_rgb_fold 0.96 / 0 / 0.96) and chain_memory picture + context. Best overall quality for fights, multi-ref scenes and multi-clip chains: crisp DWD detail and clean skin across clips. Spark-Attn 90% sparse with a dense first step (sparse_start_percent 0.25; ComfyUI-Spark-H3). ~105-115 s per 15 s 720p clip on ComfyUI; ~35 s with the tela backend (render_backend tela, strict: no silent ComfyUI fallback, a run tela cannot render stops with the reason; warm persistent tela serve, F1 audio fix on, Spectral Tracing balanced 1.4x: 2 coarse + 2 full steps; ~50 s with it off).",
     values: {
         ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
         accel_mode: "pi-H3 (FL2VA adapter)",
@@ -55,11 +55,26 @@ const PIH3_OPT_V1_CLEAN = {
         pih3_recipe: "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)",
         chain_memory: "picture + context",
         pass1_steps: 0,
+        // every widget tela_engine.can_use_tela reads, so an old workflow cannot leave a stale value that blocks tela;
+        // render_backend "tela" is strict: anything outside the widgets (upstream LoRA stack, per-clip LoRAs) stops the run with the reason.
+        render_backend: "tela", final_decode: "standard", audio_refine_steps: 0,
+        tela_spectral_trace: "balanced (1.4x)",
         pass1_resolution: "1280x720 (16:9)",
         pass2_resolution: "off (pass 1 only)",
         pass2_engine: "LoRA refine",
         ...SPARK_SPARSE,
+        // Spark w1: 90 % sparse with a dense first step (long chains keep shadows / highlights; opt_v1_chain also carries the zero-lift dwd_rgb_fold)
+        sla_sparsity: 0.9, sparse_start_percent: 0.25,
     },
+};
+
+// Native 1080p twin of the 720p Chainable preset: same recipe and tela settings, only pass 1 is 1920x1088 (no pass 2).
+const PIH3_OPT_V1_CLEAN_1080P = {
+    ...PIH3_OPT_V1_CLEAN,
+    id: "pih3_opt_v1_clean_1080p",
+    label: "pi-H3 4s \u00b7 1080p Chainable (tela) \u00b7 ~80 s",
+    hint: "pi-H3 1.5 DWD 4-step native 1080p single pass (1920x1088, no pass 2) on the same recipe as the 720p Chainable preset: hyb25 base, opt_v1_chain, chain_memory picture + context. Runs on the tela backend (render_backend tela, strict: no silent ComfyUI fallback) with Spark-Attn 90% (dense first step 0.25; 247k-token ceiling; ComfyUI-Spark-H3 on the ComfyUI path) and Spectral Tracing balanced 1.4x. 15 s chainable clips, ~80 s warm / ~85 s cold per clip on an RTX 5090.",
+    values: { ...PIH3_OPT_V1_CLEAN.values, pass1_resolution: "1920x1088 (16:9)" },
 };
 
 const PIH3_FAST_4P1 = {
@@ -109,9 +124,10 @@ const PIH3_STEPPE_FAST = {
 export const MASTER_PRESETS = [
     // pi-H3 presets first, grouped by step count: every label starts "pi-H3 4s" or "pi-H3 2s" (founder 2026-12-09).
     PIH3_OPT_V1_CLEAN,
+    PIH3_OPT_V1_CLEAN_1080P,
     PIH3_FAST_4P1,
     PIH3_STEPPE_FAST,
-    twoStep(PIH3_OPT_V1_CLEAN, "pih3_opt_v1_clean_2step", "pi-H3 2s \u00b7 720p Chainable (tela) \u00b7 ~35 s", "pi-H3 1.5 DWD 2-step single-pass at 1280x720: the 720p Chainable preset with the 2-step adapter (pih3_steps 2) and every other setting the same (hyb25 base in the diffusion model node, opt_v1_chain recipe, chain_memory picture + context, Spark-Attn sparse attention via ComfyUI-Spark-H3). ~71 s per 15 s 720p clip on ComfyUI (measured once on the box, 2026-12-09); ~35 s with the tela backend (render_backend auto (tela), the default, when the tela binary is installed).", { pih3_steps: 2 }),
+    twoStep(PIH3_OPT_V1_CLEAN, "pih3_opt_v1_clean_2step", "pi-H3 2s \u00b7 720p Chainable (tela) \u00b7 ~30 s", "pi-H3 1.5 DWD 2-step single-pass at 1280x720: the 720p Chainable preset with the 2-step adapter (pih3_steps 2) and every other setting the same (hyb25 base in the diffusion model node, opt_v1_chain recipe, chain_memory picture + context, Spark-Attn sparse attention via ComfyUI-Spark-H3). ~71 s per 15 s 720p clip on ComfyUI (measured once on the box, 2026-12-09); ~30 s with the tela backend (render_backend tela, strict: no silent ComfyUI fallback, a run tela cannot render stops with the reason; warm persistent tela serve).", { pih3_steps: 2, tela_spectral_trace: "off" }),
     twoStep(PIH3_FAST_4P1, "pih3_fast_2step_1p1", "pi-H3 2s \u00b7 Fast 480p 1+1 Chainable (hyb25 \u00b7 cons5) \u00b7 ~67 s", "pi-H3 1.5 DWD 2-step 1+1 early-stop: the Fast 480p Chainable preset on the 2-step adapter. 1 step at 864x480 (pass1_steps 1), CONSERVATIVE_v5 3D latent upscale, then the last step of the 2-step grid as the DWD refine at 1280x720 (pih3_refine_steps 2, tail 1) on the same hot model. Every other setting the same (opt_v1_chain, chain_memory picture + context, Spark-Attn sparse attention via ComfyUI-Spark-H3). ~67 s per 15 s 720p clip (measured once on the box, 2026-12-09).", { pih3_steps: 2, pass1_steps: 1, pih3_refine_steps: 2 }),
     {
         id: "uf_best_2p2_dense10",
@@ -306,13 +322,28 @@ export const SLA_ON_RESET = { sla_enabled: true };
 // spark-attn presets set sla_sparsity 0.95; a target that does not set it gets the node default (0.9, what sla / vsa run at) back.
 export const SPARK_EXIT_RESETS = { sla_sparsity: 0.9 };
 
+// A preset with a dense warm-up (sparse_start_percent > 0, e.g. the opt_v1_clean presets) must not leave it on for a target that does not set it.
+export const SPARSE_START_RESET = { sparse_start_percent: -1 };
+
 // What leaving a pi-H3 refine preset that is NOT UltraFrame (pih3_fast_4p1) for a non-refine preset puts back (UltraFrame has UF_EXIT_RESETS).
 export const REFINE_EXIT_RESETS = { pih3_refine_steps: 2, pih3_refine_tail: 1 };
 
 // pass1_steps (the pi-H3 / AnyFlow early stop, set by pih3_fast_4p1) must not stay on after leaving it for a preset that does not set it.
 export const PASS1_STEPS_RESET = { pass1_steps: 0 };
 
-export function presetValuesToApply(previous, target) {
+// opt_v1_clean presets pin render_backend "tela" (strict). A target that does not set render_backend must not inherit it: it gets the node default back.
+export const TELA_ONLY_EXIT_RESET = { render_backend: "auto (tela)" };
+
+// Spectral Tracing (tela_spectral_trace) is set by the opt_v1_clean preset; a target that does not set it gets "off" back.
+export const SPECTRAL_EXIT_RESET = { tela_spectral_trace: "off" };
+
+// `current` (optional getValue(name)) covers the Custom case: previous is null but the widget still reads "tela".
+export function presetValuesToApply(previous, target, current) {
+    const leavingTela = target.values.render_backend === undefined
+        && ((previous && previous.values.render_backend === "tela") || (typeof current === "function" && current("render_backend") === "tela"));
+    const leavingSpectral = target.values.tela_spectral_trace === undefined
+        && ((previous && previous.values.tela_spectral_trace !== undefined && previous.values.tela_spectral_trace !== "off")
+            || (typeof current === "function" && current("tela_spectral_trace") !== undefined && current("tela_spectral_trace") !== "off"));
     const leavingUf = previous && previous.values.pih3_version === UF && target.values.pih3_version !== UF;
     const isSparse = (m) => m === "sol-attn" || m === "spark-attn";
     const leavingSol = previous && isSparse(previous.values.sparse_method) && !isSparse(target.values.sparse_method);
@@ -322,7 +353,10 @@ export function presetValuesToApply(previous, target) {
     const leavingP1Audio = previous && previous.values.pass2_audio === "pass 1" && target.values.pass2_audio === undefined;
     const leavingRefine = !leavingUf && previous && previous.values.pass2_engine === REFINE && target.values.pass2_engine !== REFINE;
     const leavingP1Steps = previous && previous.values.pass1_steps > 0 && !("pass1_steps" in target.values);
-    return { ...(leavingSpark ? SPARK_EXIT_RESETS : {}), ...(leavingDense ? SLA_ON_RESET : {}), ...(leavingP1Steps ? PASS1_STEPS_RESET : {}), ...(leavingRefine ? REFINE_EXIT_RESETS : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
+    // a dense warm-up (sparse_start_percent > 0, set by the opt_v1_clean presets) must not stay on for a target that does not set it
+    const leavingSparseStart = !("sparse_start_percent" in target.values)
+        && ((previous && previous.values.sparse_start_percent > 0) || (typeof current === "function" && Number(current("sparse_start_percent")) > 0));
+    return { ...(leavingTela ? TELA_ONLY_EXIT_RESET : {}), ...(leavingSparseStart ? SPARSE_START_RESET : {}), ...(leavingSpectral ? SPECTRAL_EXIT_RESET : {}), ...(leavingSpark ? SPARK_EXIT_RESETS : {}), ...(leavingDense ? SLA_ON_RESET : {}), ...(leavingP1Steps ? PASS1_STEPS_RESET : {}), ...(leavingRefine ? REFINE_EXIT_RESETS : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
 }
 
 const same = (a, b) => (typeof b === "number" ? Number(a) === b : typeof b === "boolean" ? a === b : String(a) === String(b));

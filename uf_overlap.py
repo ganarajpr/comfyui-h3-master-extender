@@ -201,7 +201,8 @@ def _trim_after_last_cut(frames, cut_mad=INTRA_CUT_MAD):
     return frames
 
 
-def _overlap_sensor_grade(pixels, prev_tail, overlap, info):
+def _overlap_sensor_grade(pixels, prev_tail, overlap, info, anchor_stats=None, anchor_pull=0.0, anchor_max_luma_diff=0.12,
+                          hf_cap=None):
     """Calibrate the generator's own boost from the conditioned overlap (pixels[4:overlap-guard] vs the same instants of the previous tail)
     and cancel it across the WHOLE clip with the smooth YCbCr grade. Used on scene cuts and chain-memory joins, where the body is a different
     shot from the tail and only the overlap is comparable. Always marks the join as a visual cut (`lut_skipped`)."""
@@ -232,13 +233,50 @@ def _overlap_sensor_grade(pixels, prev_tail, overlap, info):
     # boost persists, uniformly (the zero-anchored chroma gain cannot tint neutrals).
     params = _apply_ycbcr_grade_inplace(pixels, src_stats, ref_stats, src_ovl, overlap=0, chroma_str=1.0, luma_str=1.0, ramp_frames=0,
                                         body_persistence=BODY_PERSISTENCE, ease_start=0, ease_frames=0)
-    hf_a, pre_lv, post_lv = _apply_gated_hf_cap(pixels, pixels[SKIP_FRAMES:stop], ref_lv)
+    hf_a, pre_lv, post_lv = _apply_gated_hf_cap(pixels, pixels[SKIP_FRAMES:stop], ref_lv, hf_cap=hf_cap)
     info.update(applied=True, hf_a=hf_a, mode="overlap_sensor_ycbcr", ref_lap_v=ref_lv, pre_hf_lap_v=pre_lv, post_lap_v=post_lv, **params)
+    if anchor_stats is not None and float(anchor_pull) > 0.0:
+        _anchor_second_pass(pixels, overlap, anchor_stats, float(anchor_pull), float(anchor_max_luma_diff), info)
     return info
 
 
+def _anchor_second_pass(pixels, overlap, anchor_stats, anchor_pull, max_luma_diff, info):
+    """After the overlap sensor cancelled the hop's own gain: when the body is in the anchor's lighting regime but its contrast / chroma /
+    shadows / highlights drifted from the clip-1 anchor, a gentle bounded pull (strength = anchor_pull) toward the anchor."""
+    T = int(pixels.shape[0])
+    body = pixels[overlap:] if T > overlap + 4 else pixels
+    st = compute_body_grade_stats(body)
+    if st is None or abs(st["ym"] - anchor_stats["ym"]) >= max_luma_diff:
+        return False
+    drift = any(_log_ratio(st, anchor_stats, k) > 0.06 for k in ("ys", "cb_rms", "cr_rms"))
+    drift = drift or st.get("blk_frac", 0.0) > anchor_stats.get("blk_frac", 0.0) + 0.06 \
+        or st.get("y_p95", 1.0) < anchor_stats.get("y_p95", 1.0) - 0.08
+    if not drift:
+        return False
+    _apply_ycbcr_grade_inplace(pixels, st, anchor_stats, body, overlap=0, chroma_str=anchor_pull, luma_str=anchor_pull,
+                               body_persistence=1.0, ease_start=0, ease_frames=0, max_gamma=_crush_max_gamma(st, anchor_stats))
+    info["anchor_pulled"] = True
+    return True
+
+
+def _log_ratio(a, b, k):
+    va, vb = float(a.get(k, 0.0)), float(b.get(k, 0.0))
+    if va <= 1e-6 or vb <= 1e-6:
+        return 0.0
+    return abs(math.log(va / vb))
+
+
+def _crush_max_gamma(src_stats, anchor_stats):
+    """1.0 (never darken further) when `src` has more crushed blacks than the anchor and is already darker than it, else None."""
+    if anchor_stats is not None and src_stats.get("blk_frac", 0.0) > anchor_stats.get("blk_frac", 0.0) + 0.06 \
+            and src_stats["ym"] < anchor_stats["ym"]:
+        return 1.0
+    return None
+
+
 def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, hf_radius=DEFAULT_HF_RADIUS,
-                                 hf_max=DEFAULT_HF_MAX, force_overlap_sensor=False):
+                                 hf_max=DEFAULT_HF_MAX, force_overlap_sensor=False, mode=None, anchor_stats=None, anchor_pull=0.0,
+                                 anchor_max_luma_diff=0.12):
     """Match `pixels` ((T, H, W, 3) in [0, 1], edited IN PLACE, all frames) to the previous clip's registered tail. The fit window
     is the first clean generated frames pixels[overlap + 2 : overlap + 18] vs prev_tail[-16:] (pixels[4:overlap] vs
     prev_tail[-(overlap - 4):] only for clips shorter than overlap + 8); the result is applied to ALL frames. Returns an info dict; `applied` is False (pixels
@@ -247,10 +285,21 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
     hf_max > 0: the legacy CDF LUT + HF attenuation path (a cut is simply skipped). hf_max <= 0 (default): a smooth YCbCr grade with
     unity-gain cancellation on a continuous join (mode "smooth_ycbcr"); on a scene cut, an intra-window cut, a big lighting jump or with
     `force_overlap_sensor` (chain-memory joins) the grade is calibrated from the conditioned OVERLAP instead (mode "overlap_sensor_ycbcr",
-    still reported as `lut_skipped` so the caller treats the join as a cut). `cut_reason` names why the body fit was not used."""
+    still reported as `lut_skipped` so the caller treats the join as a cut). `cut_reason` names why the body fit was not used.
+
+    mode: None = legacy dispatch on hf_max (above); "smooth_ycbcr" forces the smooth path (an explicit hf_max > 0 then only caps the gated
+    sharpness blur at min(hf_max, SMOOTH_HF_MAX)); "legacy_lut" forces the CDF LUT path. anchor_stats / anchor_pull: weak pull toward clip 1's
+    stats (see blend_anchor_stats), smooth path only."""
     info = {"applied": False, "hf_a": 0.0, "reason": None}
     overlap = int(overlap)
-    smooth = float(hf_max) <= 0.0
+    if mode not in (None, "smooth_ycbcr", "legacy_lut"):
+        raise ValueError(f"unknown overlap stabilizer mode {mode!r}")
+    smooth = float(hf_max) <= 0.0 if mode is None else mode == "smooth_ycbcr"
+    hf_cap = min(float(hf_max), SMOOTH_HF_MAX) if float(hf_max) > 0.0 else SMOOTH_HF_MAX
+    if not smooth and float(hf_max) <= 0.0:
+        hf_max = DEFAULT_HF_MAX
+    anchor_pull = float(anchor_pull or 0.0)
+    sensor_kw = dict(anchor_stats=anchor_stats, anchor_pull=anchor_pull, anchor_max_luma_diff=float(anchor_max_luma_diff), hf_cap=hf_cap)
     if pixels is None or prev_tail is None or pixels.ndim != 4 or prev_tail.ndim != 4:
         info["reason"] = "no pixels / tail"
         return info
@@ -266,7 +315,7 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
         return info
     if smooth and force_overlap_sensor:
         info["cut_reason"] = "forced overlap sensor"
-        return _overlap_sensor_grade(pixels, prev_tail, overlap, info)
+        return _overlap_sensor_grade(pixels, prev_tail, overlap, info, **sensor_kw)
     if T >= overlap + CLEAN_MIN_BODY:
         # Fit on the first CLEAN generated frames: the conditioned overlap (frames 0..overlap-1) comes out brighter and sharper than
         # the generated body, so fitting on it would darken / flatten everything after it, clip after clip.
@@ -295,7 +344,7 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
         info["reason"] = reason
         info["cut_reason"] = reason
         info["lut_skipped"] = True
-        return _overlap_sensor_grade(pixels, prev_tail, overlap, info) if smooth else info
+        return _overlap_sensor_grade(pixels, prev_tail, overlap, info, **sensor_kw) if smooth else info
 
     if info.get("window") == "body":
         # Scene-cut guards: a hard cut to another shot at the join, a cut INSIDE the fit window, a late cut in the reference tail, or a
@@ -336,15 +385,20 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
         info["body_ym"], info["body_ys"] = src_stats["ym"], src_stats["ys"]
         ref_lv = lap_variance(ref)
         body_win = info.get("window") == "body"
+        if anchor_stats is not None and anchor_pull > 0.0:
+            blended = blend_anchor_stats(ref_stats, anchor_stats, pull=anchor_pull, max_luma_diff=float(anchor_max_luma_diff))
+            info["anchor_blended"] = blended != ref_stats
+            ref_stats = blended
         # Full unity cancellation where it was measured (the fit window), relaxing over SEAM_EASE_FRAMES to the BODY_PERSISTENCE share that
         # still holds at the clip's end. Tiny clips (overlap window) keep the plain full correction.
         params = _apply_ycbcr_grade_inplace(pixels, src_stats, ref_stats, src, overlap=0, chroma_str=1.0, luma_str=1.0, ramp_frames=0,
                                             body_persistence=BODY_PERSISTENCE if body_win else 1.0,
                                             ease_start=overlap + CLEAN_GUARD + CLEAN_FIT_FRAMES if body_win else 0,
-                                            ease_frames=SEAM_EASE_FRAMES if body_win else 0)
+                                            ease_frames=SEAM_EASE_FRAMES if body_win else 0,
+                                            max_gamma=_crush_max_gamma(src_stats, anchor_stats))
         info.update(applied=True, hf_a=0.0, mode="smooth_ycbcr", lut_skipped=False, ref_lap_v=ref_lv, **params)
         if body_win:
-            hf_a, pre_lv, post_lv = _apply_gated_hf_cap(pixels, pixels[overlap + CLEAN_GUARD:min(T, overlap + CLEAN_FIT_FRAMES + CLEAN_GUARD)], ref_lv)
+            hf_a, pre_lv, post_lv = _apply_gated_hf_cap(pixels, pixels[overlap + CLEAN_GUARD:min(T, overlap + CLEAN_FIT_FRAMES + CLEAN_GUARD)], ref_lv, hf_cap=hf_cap)
             info.update(hf_a=hf_a, pre_hf_lap_v=pre_lv, post_lap_v=post_lv)
         return info
     sh, rh = _histograms(src), _histograms(ref)
@@ -364,17 +418,40 @@ def stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, floor_lap_v=None, h
     return info
 
 
-def soften_feedback_ref(img, radius=0.6, alpha=0.25):
+def soften_feedback_ref(img, radius=0.6, alpha=0.25, chroma_radius=0.0, chroma_alpha=0.0):
     """A softened COPY of a continuity picture ((T, H, W, 3) or (H, W, 3), float in [0, 1]) for use as a feedback reference:
     (1 - alpha) * x + alpha * gaussian_blur(x, radius). DWD-sharpened frames fed back as reference pictures amplify high-frequency carving
-    clip after clip; a gentle softening breaks the loop. The input is never modified; shape, dtype and device are preserved."""
-    if img is None or float(alpha) <= 0.0:
+    clip after clip; a gentle softening breaks the loop. With chroma_radius > 0 and chroma_alpha > 0 a second step blurs ONLY Cb / Cr
+    (luma stays sharp) to dissolve chroma blotches. The input is never modified; shape, dtype and device are preserved."""
+    if img is None or (float(alpha) <= 0.0 and not (float(chroma_alpha) > 0.0 and float(chroma_radius) > 0.0)):
         return img
     x = img.unsqueeze(0) if img.ndim == 3 else img
     xf = x.float()
-    out = ((1.0 - float(alpha)) * xf + float(alpha) * gaussian_blur_frames(xf.to(_device()), radius).to(xf.device)).clamp_(0.0, 1.0)
+    out = xf
+    if float(alpha) > 0.0:
+        out = ((1.0 - float(alpha)) * xf + float(alpha) * gaussian_blur_frames(xf.to(_device()), radius).to(xf.device)).clamp_(0.0, 1.0)
+    if float(chroma_alpha) > 0.0 and float(chroma_radius) > 0.0:
+        out = _chroma_soften(out.to(_device()), float(chroma_radius), float(chroma_alpha)).to(xf.device)
     out = out.to(dtype=img.dtype, device=img.device)
     return out.squeeze(0) if img.ndim == 3 else out
+
+
+def _chroma_soften(x, radius, alpha):
+    """Blend Cb / Cr of (T, H, W, 3) toward their Gaussian blur; Y untouched."""
+    y, cb, cr = _rgb_to_ycbcr(x)
+    k = _gauss_kernel(radius, device=x.device)
+    pad = int(k.numel() // 2)
+
+    def blur(c):
+        c4 = c.unsqueeze(1)
+        c4 = torch.nn.functional.pad(c4, (pad, pad, pad, pad), mode="replicate")
+        c4 = torch.nn.functional.conv2d(c4, k.view(1, 1, 1, -1))
+        c4 = torch.nn.functional.conv2d(c4, k.view(1, 1, -1, 1))
+        return c4.squeeze(1)
+
+    cb2 = (1.0 - alpha) * cb + alpha * blur(cb)
+    cr2 = (1.0 - alpha) * cr + alpha * blur(cr)
+    return _ycbcr_to_rgb(y, cb2, cr2).clamp_(0.0, 1.0)
 
 
 BODY_GRADE_MAX_LUMA_DIFF = 0.15   # |mean luma(clip) - mean luma(previous clip)| at or above this = a real lighting / location change: left alone
@@ -399,7 +476,8 @@ def _ycbcr_to_rgb(y, cb, cr):
 def compute_body_grade_stats(frames, max_samples=16):
     """Luma and chroma statistics of a clip's body: up to `max_samples` evenly spaced frames of (T, H, W, 3) in [0, 1]. Chroma stats use
     the non-black pixels (y > 0.03; all pixels when fewer than 100 qualify) so deep shadows do not dilute them. Returns plain floats
-    {"ym", "ys", "cbm", "cbs", "crm", "crs", "cb_rms", "cr_rms"} or None for empty / non-finite / malformed input."""
+    {"ym", "ys", "cbm", "cbs", "crm", "crs", "cb_rms", "cr_rms", "blk_frac", "y_p95", "b_p99"} or None for empty / non-finite / malformed
+    input. blk_frac = share of crushed-black pixels (y < 5/255), y_p95 / b_p99 = highlight percentiles of luma / the blue channel."""
     if frames is None or frames.ndim != 4 or frames.shape[-1] != 3 or int(frames.shape[0]) <= 0:
         return None
     sample = frames[_pick_indices(int(frames.shape[0]), int(max_samples))].to(_device()).float().clamp(0.0, 1.0)
@@ -410,10 +488,54 @@ def compute_body_grade_stats(frames, max_samples=16):
     if int(mask.sum()) < 100:
         mask = torch.ones_like(mask)
     cbv, crv = cb[mask], cr[mask]
+    stride = max(1, int(y.numel()) // 2_000_000)           # torch.quantile has an input-size limit: subsample evenly
+    y_flat, b_flat = y.reshape(-1)[::stride], sample[..., 2].reshape(-1)[::stride]
     return {"ym": float(y.mean()), "ys": float(y.std(unbiased=False)),
+            "blk_frac": float((y < 5.0 / 255.0).float().mean()),
+            "y_p95": float(torch.quantile(y_flat, 0.95)), "b_p99": float(torch.quantile(b_flat, 0.99)),
             "cbm": float(cbv.mean()), "cbs": float(cbv.std(unbiased=False)),
             "crm": float(crv.mean()), "crs": float(crv.std(unbiased=False)),
             "cb_rms": float((cbv * cbv).mean().sqrt()), "cr_rms": float((crv * crv).mean().sqrt())}
+
+
+_ANCHOR_LOG_KEYS = ("ys", "cb_rms", "cr_rms", "cbs", "crs")
+_ANCHOR_LIN_KEYS = ("cbm", "crm", "blk_frac", "y_p95", "b_p99")
+
+
+def blend_anchor_stats(ref_stats, anchor_stats, pull=0.20, max_luma_diff=0.12):
+    """Pull the previous clip's stats `ref_stats` weakly toward the clip-1 `anchor_stats` so the chain cannot random-walk away from clip 1.
+    Unchanged copy when there is no anchor, pull <= 0 or the mean luma differs by max_luma_diff or more (an intentional dark <-> bright
+    lighting change is kept). A shadow-crushed / highlight-collapsed `ref_stats` doubles the pull (capped at 0.45) so one collapsed clip
+    cannot trap the clips after it. `ym` and the chroma means blend linearly, positive scale stats in log space."""
+    out = dict(ref_stats)
+    if anchor_stats is None or float(pull) <= 0.0 or abs(ref_stats["ym"] - anchor_stats["ym"]) >= float(max_luma_diff):
+        return out
+    p = float(pull)
+    if ref_stats.get("blk_frac", 0.0) > anchor_stats.get("blk_frac", 0.0) + 0.06 \
+            or ref_stats.get("y_p95", 1.0) < anchor_stats.get("y_p95", 1.0) - 0.08:
+        p = max(p, min(0.45, p * 2.0))
+    out["ym"] = (1.0 - p) * ref_stats["ym"] + p * anchor_stats["ym"]
+    for k in _ANCHOR_LIN_KEYS:
+        if k in ref_stats and k in anchor_stats:
+            out[k] = (1.0 - p) * ref_stats[k] + p * anchor_stats[k]
+    for k in _ANCHOR_LOG_KEYS:
+        if k in ref_stats and k in anchor_stats:
+            r, a = float(ref_stats[k]), float(anchor_stats[k])
+            out[k] = r ** (1.0 - p) * a ** p if r > 0.0 and a > 0.0 else (1.0 - p) * r + p * a
+    return out
+
+
+def maybe_update_anchor(anchor_stats, clip_stats, lighting_jump=BODY_GRADE_MAX_LUMA_DIFF):
+    """The anchor follows a deliberate lighting change (|dluma| >= lighting_jump) so the next scene is not dragged back, but never
+    re-anchors onto a crushed / collapsed clip (more crushed blacks than the anchor, or y_p95 < 0.45)."""
+    if anchor_stats is None:
+        return clip_stats
+    if clip_stats is None:
+        return anchor_stats
+    if abs(clip_stats["ym"] - anchor_stats["ym"]) >= float(lighting_jump):
+        if clip_stats.get("blk_frac", 0.0) <= anchor_stats.get("blk_frac", 0.0) + 0.08 and clip_stats.get("y_p95", 1.0) >= 0.45:
+            return clip_stats
+    return anchor_stats
 
 
 def _clampf(x, lo, hi):
@@ -446,7 +568,7 @@ SMOOTH_HF_MAX = 0.25
 
 
 def _apply_ycbcr_grade_inplace(pixels, src, ref, probe, overlap=0, chroma_str=0.80, luma_str=0.45, ramp_frames=0, chunk=8,
-                               body_persistence=1.0, ease_start=0, ease_frames=0):
+                               body_persistence=1.0, ease_start=0, ease_frames=0, max_gamma=None):
     """Shared core of the smooth, black / white anchored YCbCr grade (body matcher AND the LUT-free seam match). `src` / `ref` are
     compute_body_grade_stats dicts of what is being fixed and what it should look like; `probe` = the frames `src` came from (for the
     post-gamma contrast statistics).
@@ -457,7 +579,8 @@ def _apply_ycbcr_grade_inplace(pixels, src, ref, probe, overlap=0, chroma_str=0.
     ramp_frames > 0: weight 0 before `overlap`, easing to 1 over ramp_frames frames after it.
     body_persistence < 1: the correction of frame t is raised to a power p(t): 1 up to `ease_start`, easing (half cosine) to body_persistence
     over `ease_frames` frames, then constant (ease_frames 0: constant body_persistence everywhere). The seam correction then relaxes toward
-    the share that persists to the end of the clip instead of over-correcting it. Returns the parameters."""
+    the share that persists to the end of the clip instead of over-correcting it. max_gamma: upper bound for the luma gamma (1.0 = never
+    darken further: the shadow-crush guard). Returns the parameters."""
     def rms(d, k):
         if k in d:
             return float(d[k])
@@ -475,6 +598,8 @@ def _apply_ycbcr_grade_inplace(pixels, src, ref, probe, overlap=0, chroma_str=0.
     ym_t = src["ym"] + luma_str * (ref["ym"] - src["ym"])
     ys_t = src["ys"] + luma_str * (ref["ys"] - src["ys"])
     gamma = _clampf(math.log(_clampf(ym_t, 0.05, 0.95)) / math.log(_clampf(src["ym"], 0.05, 0.95)), GRADE_GAMMA_LO, GRADE_GAMMA_HI)
+    if max_gamma is not None:
+        gamma = min(gamma, float(max_gamma))
     dev = _device()
     pr = probe[_pick_indices(int(probe.shape[0]), 16)].to(dev).float().clamp(0.0, 1.0)
     yp = _rgb_to_ycbcr(pr)[0]
@@ -549,13 +674,13 @@ def _apply_ycbcr_grade_inplace(pixels, src, ref, probe, overlap=0, chroma_str=0.
             "body_persistence": bp}
 
 
-def _apply_gated_hf_cap(pixels, probe_slice, ref_lv):
+def _apply_gated_hf_cap(pixels, probe_slice, ref_lv, hf_cap=None):
     """Sub-pixel sharpness cap, only when the probe frames (a view into `pixels`) are clearly sharper than the reference: lapV above
     SMOOTH_HF_TRIGGER_RATIO x ref is pulled toward SMOOTH_HF_TARGET_RATIO x ref (never below ref) with a tight 0.70 px blur blend of at most
     SMOOTH_HF_MAX, applied to ALL frames. Returns (hf_a, lapV before, lapV after)."""
     post_lv = lap_variance(probe_slice)
     if ref_lv > 1e-3 and post_lv > ref_lv * SMOOTH_HF_TRIGGER_RATIO:
-        hf_a = fit_hf_attenuation(probe_slice, ref_lv * SMOOTH_HF_TARGET_RATIO, hf_radius=SMOOTH_HF_RADIUS, hf_max=SMOOTH_HF_MAX)
+        hf_a = fit_hf_attenuation(probe_slice, ref_lv * SMOOTH_HF_TARGET_RATIO, hf_radius=SMOOTH_HF_RADIUS, hf_max=SMOOTH_HF_MAX if hf_cap is None else float(hf_cap))
         if hf_a > 0.0:
             apply_hf_attenuation_inplace(pixels, hf_a, hf_radius=SMOOTH_HF_RADIUS)
             return float(hf_a), post_lv, lap_variance(probe_slice)

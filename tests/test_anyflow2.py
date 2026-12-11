@@ -682,7 +682,7 @@ class Pih3TwoPassChaining(unittest.TestCase):
     def run_soften(self, version, stab, pih3=True, refine=True):
         node = _render_clip_if(["self.pih3_refine", "chain_overlap_stab"])
         seen = []
-        uf = types.SimpleNamespace(soften_feedback_ref=lambda t, radius, alpha: (seen.append((t, radius, alpha)), "soft(" + t + ")")[1])
+        uf = types.SimpleNamespace(soften_feedback_ref=lambda t, radius, alpha, chroma_radius=0.0, chroma_alpha=0.0: (seen.append((t, radius, alpha, chroma_radius, chroma_alpha)), "soft(" + t + ")")[1])
         me = types.SimpleNamespace(pih3_mode=pih3, pih3_refine=refine, pih3_version=version, chain_overlap_stab=stab)
         ns = {"self": me, "uf_overlap": uf, "memory_frame": "mem", "last_frame_guide": "last"}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
@@ -692,7 +692,7 @@ class Pih3TwoPassChaining(unittest.TestCase):
         for version in ("1.0 DWD", "1.5 DWD", "UltraFrame DWD (Ref2VA)"):
             mem, last, seen = self.run_soften(version, {"lut_hf": True, "xfade_frames": 4})
             self.assertEqual((mem, last), ("soft(mem)", "soft(last)"), version)
-            self.assertEqual([(r, a) for _, r, a in seen], [(0.6, 0.25)] * 2)
+            self.assertEqual([(r, a, cr, ca) for _, r, a, cr, ca in seen], [(0.6, 0.25, 2.0, 0.35)] * 2)   # luma softening + chroma-only blur
         mem, last, _ = self.run_soften("1.5 DWD", {"xfade_frames": 4})                 # lut_hf defaults to True
         self.assertEqual((mem, last), ("soft(mem)", "soft(last)"))
 
@@ -811,7 +811,9 @@ class OptV1ChainRecipe(unittest.TestCase):
         self.assertEqual(json.loads(text), {
             "keep_base_audio_out": True, "audio_token_mlp": {"blocks": "46-49", "mix": 0.0},
             "audio_final_adaln": {"mix": 0.45, "parts": ["shift", "scale"]}, "video_token_mlp": {"blocks": "40-49", "mix": 0.5, "sigma_max": 0.7},
-            "chain_overlap_stab": {"enabled": True, "lut_hf": True, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 4}})
+            "chain_overlap_stab": {"enabled": True, "lut_hf": True, "mode": "smooth_ycbcr", "hf_radius": 0.70, "hf_max": 0.0,
+                                   "anchor_pull": 0.20, "xfade_frames": 4},
+            "dwd_rgb_fold": {"contrast": 0.96, "lift": 0.0, "sat": 0.96}})
         ns = _engine_ns()
         tree = ast.parse(ENGINE_SRC)
         wanted = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith(("parse_", "_parse_", "_check_", "_norm"))
@@ -822,7 +824,8 @@ class OptV1ChainRecipe(unittest.TestCase):
             opts = ns["parse_pih3_adapter_opts"](text)
         except Exception as exc:                                    # pragma: no cover - the full pytest of test_pih3_audio_token_gate covers it
             self.skipTest(f"parser needs the engine namespace ({exc!r})")
-        self.assertEqual(opts["chain_overlap_stab"], {"enabled": True, "lut_hf": True, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 4})
+        self.assertEqual(opts["chain_overlap_stab"], {"enabled": True, "lut_hf": True, "mode": "smooth_ycbcr", "hf_radius": 0.70, "hf_max": 0.0,
+                                                      "anchor_pull": 0.20, "xfade_frames": 4})
         self.assertEqual(opts["audio_token_mlp"]["mix"], 0.0)
 
     def test_preset_uses_it_with_the_hyb25_base_and_the_node_lists_it(self):
@@ -1562,7 +1565,9 @@ class SparkAttention(unittest.TestCase):
         # sla_sparsity 0.95 (topk_ratio 0.05) lives in SPARK_SPARSE only: no other preset sets it, and the node default stays 0.9
         presets = (ROOT / "web" / "presets.js").read_text(encoding="utf-8")
         self.assertEqual(presets.count("sla_sparsity: 0.95"), 1)
-        self.assertNotIn("sla_sparsity: 0.9,", presets.replace("sla_sparsity: 0.95", ""))
+        # ... except the opt_v1_clean family (720p / 1080p / 2-step inherit it), which runs "Spark w1": 90 % sparse (topk 0.10), dense first step
+        self.assertEqual(presets.replace("sla_sparsity: 0.95", "").count("sla_sparsity: 0.9,"), 1)
+        self.assertIn("sla_sparsity: 0.9, sparse_start_percent: 0.25,", presets)
         self.assertIn('"sla_sparsity": ("FLOAT", {"default": 0.9,', NODE_SRC)
         self.assertEqual(round(max(0.01, min(1.0, 1.0 - 0.95)), 4), 0.05)
 

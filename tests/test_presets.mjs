@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET, REFINE_EXIT_RESETS, PASS1_STEPS_RESET, SLA_ON_RESET, SPARK_EXIT_RESETS } from "../web/presets.js";
+import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET, REFINE_EXIT_RESETS, PASS1_STEPS_RESET, SLA_ON_RESET, SPARK_EXIT_RESETS, SPARSE_START_RESET, TELA_ONLY_EXIT_RESET, SPECTRAL_EXIT_RESET } from "../web/presets.js";
 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
 // The dropdown is exactly five presets, all primary: the four benchmarked UltraFrame configurations and Standard (Pika + DMAD).
-const IDS = ["pih3_opt_v1_clean", "pih3_fast_4p1", "pih3_steppe_fast", "pih3_opt_v1_clean_2step", "pih3_fast_2step_1p1", "uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_steppe_fast", "anyflow2_single", "standard"];
+const IDS = ["pih3_opt_v1_clean", "pih3_opt_v1_clean_1080p", "pih3_fast_4p1", "pih3_steppe_fast", "pih3_opt_v1_clean_2step", "pih3_fast_2step_1p1", "uf_best_2p2_dense10", "uf_best_photoreal_2p2_dense10", "uf_allrounder_2p2", "uf_fast_3p1", "pika_uf_refine", "anyflow2_uf_refine", "anyflow2_4p1", "anyflow2_steppe_fast", "anyflow2_single", "standard"];
 assert.deepEqual(MASTER_PRESETS.map(p => p.id), IDS, "exact dropdown order");
 assert(MASTER_PRESETS.every(p => p.group === "primary"), "all primary");
 const REMOVED = ["standard_sol", "pika_single_4_720", "pika_single_720", "pih3_15_dwd_single_4_720_audiopost", "pih3_15_dwd_single_4_720_fast_audiopost",
@@ -22,8 +22,9 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
     anyflow2_4p1: "AnyFlow 2.0 · 4+1 Steppe 768p · ~80 s",
     anyflow2_steppe_fast: "AnyFlow 2.0 · Fast Steppe 768p (no Pass 2) · ~45 s",
     anyflow2_single: "AnyFlow 2.0 · Single-Pass (4-step)",
-    pih3_opt_v1_clean: "pi-H3 4s · 720p Chainable (tela) · ~60 s",
-    pih3_opt_v1_clean_2step: "pi-H3 2s · 720p Chainable (tela) · ~35 s",
+    pih3_opt_v1_clean: "pi-H3 4s · 720p Chainable (tela) · ~35 s",
+    pih3_opt_v1_clean_1080p: "pi-H3 4s · 1080p Chainable (tela) · ~80 s",
+    pih3_opt_v1_clean_2step: "pi-H3 2s · 720p Chainable (tela) · ~30 s",
     pih3_fast_4p1: "pi-H3 4s · Fast 480p 3+1 Chainable (hyb25 · cons5) · ~75 s",
     pih3_fast_2step_1p1: "pi-H3 2s · Fast 480p 1+1 Chainable (hyb25 · cons5) · ~67 s",
     pih3_steppe_fast: "pi-H3 4s · Fast Steppe 768p (no Pass 2) · ~45 s",
@@ -32,7 +33,7 @@ assert.deepEqual(Object.fromEntries(MASTER_PRESETS.map(p => [p.id, p.label])), {
 // every pi-H3 preset leads with its step count and the pi-H3 presets sit together at the top, 4s then 2s (founder 2026-12-09)
 {
     const pi = MASTER_PRESETS.filter(p => p.label.startsWith("pi-H3"));
-    assert.deepEqual(pi.map(p => p.label.slice(0, 8)), ["pi-H3 4s", "pi-H3 4s", "pi-H3 4s", "pi-H3 2s", "pi-H3 2s"]);
+    assert.deepEqual(pi.map(p => p.label.slice(0, 8)), ["pi-H3 4s", "pi-H3 4s", "pi-H3 4s", "pi-H3 4s", "pi-H3 2s", "pi-H3 2s"]);
     assert.deepEqual(MASTER_PRESETS.slice(0, pi.length), pi, "pi-H3 presets grouped first");
     for (const p of pi) assert.equal(p.values.pih3_steps, Number(p.label[6]), `${p.id}: label step count = pih3_steps`);
 }
@@ -234,7 +235,7 @@ assert.deepEqual(single.values, {
 }, "single values");
 assert(single.values.pass2_resolution === inputs.pass2_resolution.options.find(o => o.startsWith("off")), "the node's exact off option");
 // every other preset sets pass2_resolution, so leaving single-pass never leaves pass 2 off
-for (const p of MASTER_PRESETS) if (!["anyflow2_single", "pih3_opt_v1_clean", "pih3_opt_v1_clean_2step"].includes(p.id)) assert(p.values.pass2_resolution && !p.values.pass2_resolution.startsWith("off"), `${p.id}: pass2_resolution on`);
+for (const p of MASTER_PRESETS) if (!["anyflow2_single", "pih3_opt_v1_clean", "pih3_opt_v1_clean_1080p", "pih3_opt_v1_clean_2step"].includes(p.id)) assert(p.values.pass2_resolution && !p.values.pass2_resolution.startsWith("off"), `${p.id}: pass2_resolution on`);
 for (const p of MASTER_PRESETS) {
     if (p.id === single.id) continue;
     // single -> other and other -> single land exactly on the target (incl. UltraFrame -> single resets the UltraFrame-only widgets)
@@ -259,8 +260,8 @@ assert.equal(opt.group, "primary");
 assert.deepEqual(opt.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
     accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_steps: 4,
-    pih3_recipe: RECIPE, chain_memory: "picture + context", pass1_steps: 0, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine",
-    sla_enabled: true, sparse_method: "spark-attn", sla_sparsity: 0.95, sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto",
+    pih3_recipe: RECIPE, chain_memory: "picture + context", pass1_steps: 0, render_backend: "tela", final_decode: "standard", audio_refine_steps: 0, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine",
+    sla_enabled: true, sparse_method: "spark-attn", sla_sparsity: 0.9, sparse_tau: 1, sparse_start_percent: 0.25, sparse_dense_blocks: "auto", sparse_sink: "auto", tela_spectral_trace: "balanced (1.4x)",
 }, "opt_v1_chain values");
 assert(opt.hint.includes("opt_v1_chain") && opt.hint.includes("hyb25") && opt.hint.includes("~105") && !opt.hint.includes("\n"));
 {
@@ -279,7 +280,7 @@ for (const p of MASTER_PRESETS) {
     }
     assert.notEqual(matchPreset((n) => p.values[n])?.id, opt.id, `${p.id} does not read as opt_v1_clean`);
 }
-assert.deepEqual(presetValuesToApply(opt, byId("standard")), { ...SPARK_EXIT_RESETS, ...SOL_ATTN, ...byId("standard").values }, "-> Standard puts the sol-attn tuning widgets and sla_sparsity back");
+assert.deepEqual(presetValuesToApply(opt, byId("standard")), { ...TELA_ONLY_EXIT_RESET, ...SPECTRAL_EXIT_RESET, ...SPARK_EXIT_RESETS, ...SOL_ATTN, ...byId("standard").values }, "-> Standard puts the tela exit reset,  the sol-attn tuning widgets and sla_sparsity back");
 assert.deepEqual(presetValuesToApply(byId("uf_fast_3p1"), opt), { ...UF_EXIT_RESETS, ...opt.values }, "UltraFrame -> opt_v1_clean applies the UltraFrame exit resets");
 assert.equal(presetValuesToApply(byId("anyflow2_uf_refine"), opt).pass2_audio, "pass 2 (refined)", "leaving AnyFlow + UltraFrame resets pass2_audio");
 
@@ -384,12 +385,15 @@ assert.equal(MASTER_PRESETS.every(p => p.id === "anyflow2_steppe_fast" || p.id =
 
 // Spark-Attn defaults: the 720p / 768p primary presets use ComfyUI-Spark-H3; the two low-res Fast No-Pass-2 presets run dense
 const SPARK = { sla_enabled: true, sparse_method: "spark-attn", sla_sparsity: 0.95, sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto" };
-const SPARK_IDS = ["pih3_opt_v1_clean", "pih3_opt_v1_clean_2step", "pih3_fast_4p1", "pih3_fast_2step_1p1", "anyflow2_4p1", "anyflow2_single"];
+// the opt_v1_clean family (720p / 1080p / 2-step) runs "Spark w1": 90 % sparse with a dense first step (sparse_start_percent 0.25) next to the opt_v1_chain fold
+const W1_IDS = ["pih3_opt_v1_clean", "pih3_opt_v1_clean_1080p", "pih3_opt_v1_clean_2step"];
+const SPARK_W1 = { ...SPARK, sla_sparsity: 0.9, sparse_start_percent: 0.25 };
+const SPARK_IDS = ["pih3_opt_v1_clean", "pih3_opt_v1_clean_1080p", "pih3_opt_v1_clean_2step", "pih3_fast_4p1", "pih3_fast_2step_1p1", "anyflow2_4p1", "anyflow2_single"];
 const DENSE_IDS = ["anyflow2_steppe_fast", "pih3_steppe_fast"];
 for (const id of SPARK_IDS) {
     const v = byId(id).values;
     assert.deepEqual({ sla_enabled: v.sla_enabled, sparse_method: v.sparse_method, sla_sparsity: v.sla_sparsity, sparse_tau: v.sparse_tau, sparse_start_percent: v.sparse_start_percent,
-        sparse_dense_blocks: v.sparse_dense_blocks, sparse_sink: v.sparse_sink }, SPARK, `${id}: spark-attn`);
+        sparse_dense_blocks: v.sparse_dense_blocks, sparse_sink: v.sparse_sink }, W1_IDS.includes(id) ? SPARK_W1 : SPARK, `${id}: spark-attn`);
     assert(byId(id).hint.includes("Spark-Attn") && byId(id).hint.includes("ComfyUI-Spark-H3") && !/Sol-Attn|sol-attn/.test(byId(id).hint), `${id}: hint says Spark-Attn`);
 }
 for (const id of DENSE_IDS) {
@@ -447,7 +451,7 @@ for (const a of [...SPARK_IDS, ...DENSE_IDS]) for (const b of ["uf_fast_3p1", "a
 // sla_sparsity: Spark presets run 95% sparse (topk_ratio 0.05); everything else keeps the node default 0.9
 assert.deepEqual(SPARK_EXIT_RESETS, { sla_sparsity: 0.9 });
 for (const p of MASTER_PRESETS) {
-    if (SPARK_IDS.includes(p.id)) assert.equal(p.values.sla_sparsity, 0.95, `${p.id}: sla_sparsity 0.95`);
+    if (SPARK_IDS.includes(p.id)) assert.equal(p.values.sla_sparsity, W1_IDS.includes(p.id) ? 0.9 : 0.95, `${p.id}: sla_sparsity`);
     else assert(!("sla_sparsity" in p.values), `${p.id}: does not set sla_sparsity`);
 }
 for (const id of SPARK_IDS) {
@@ -455,10 +459,10 @@ for (const id of SPARK_IDS) {
         if (p.id === id) continue;
         const out = presetValuesToApply(byId(id), p);
         const node = { ...byId(id).values, ...out };
-        if (SPARK_IDS.includes(p.id)) assert.equal(node.sla_sparsity, 0.95, `${id} -> ${p.id}`);
+        if (SPARK_IDS.includes(p.id)) assert.equal(node.sla_sparsity, p.values.sla_sparsity, `${id} -> ${p.id}`);
         else assert.equal(node.sla_sparsity, 0.9, `${id} -> ${p.id}: sla_sparsity restored to 0.9`);   // standard, UltraFrame, dense presets...
         const back = { ...p.values, sla_sparsity: 0.9, ...presetValuesToApply(p, byId(id)) };
-        assert.equal(back.sla_sparsity, 0.95, `${p.id} -> ${id}`);
+        assert.equal(back.sla_sparsity, byId(id).values.sla_sparsity, `${p.id} -> ${id}`);
         assert.equal(matchPreset((n) => back[n])?.id, id, `${p.id} -> ${id}`);
     }
 }
@@ -470,7 +474,7 @@ for (const id of SPARK_IDS) {
     assert.equal(node.sla_sparsity, 0.9);
     assert.equal(matchPreset((n) => node[n])?.id, "uf_fast_3p1");
     node = { ...node, ...presetValuesToApply(uf, spark) };
-    assert.equal(node.sla_sparsity, 0.95);
+    assert.equal(node.sla_sparsity, spark.values.sla_sparsity);
     assert.equal(matchPreset((n) => node[n])?.id, "pih3_opt_v1_clean");
     // Spark -> Standard -> Spark
     const std = byId("standard");
@@ -538,7 +542,7 @@ console.log("presets ok");
 // 2-step twins: identical to their 4-step preset except the step fields (pih3_steps 2; the 1+1 also pass1_steps 1, pih3_refine_steps 2)
 {
     const byId = (id) => MASTER_PRESETS.find((p) => p.id === id);
-    const twins = { pih3_opt_v1_clean_2step: ["pih3_opt_v1_clean", { pih3_steps: 2 }],
+    const twins = { pih3_opt_v1_clean_2step: ["pih3_opt_v1_clean", { pih3_steps: 2, tela_spectral_trace: "off" }],
                     pih3_fast_2step_1p1: ["pih3_fast_4p1", { pih3_steps: 2, pass1_steps: 1, pih3_refine_steps: 2 }] };
     assert(!MASTER_PRESETS.some((p) => p.id === "pih3_steppe_fast_2step"), "no 2-step Fast Steppe: the 2-step DWD latent VAE-decodes distorted");
     for (const [id, [base, steps]] of Object.entries(twins)) {
@@ -546,4 +550,75 @@ console.log("presets ok");
         assert.equal(matchPreset((n) => byId(id).values[n])?.id, id, `${id} matches itself, not ${base}`);
         assert.equal(matchPreset((n) => byId(base).values[n])?.id, base, `${base} still matches itself`);
     }
+}
+
+// Strict tela presets: every widget can_use_tela reads is pinned, render_backend "tela" never falls back to ComfyUI silently.
+{
+    const byId = (id) => MASTER_PRESETS.find((p) => p.id === id);
+    const TELA_IDS = ["pih3_opt_v1_clean", "pih3_opt_v1_clean_1080p", "pih3_opt_v1_clean_2step"];
+    const dirty = { render_backend: "comfyui", final_decode: "tiled", audio_refine_steps: 4, pass2_resolution: "1280x720", pass1_steps: 3, diversity_lora: "some.safetensors" };
+    // the node's can_use_tela blockers that live in widgets (time_gate_json / pih3_adapter_json are forceInput sockets, never preset values)
+    const canUseTela = (n) => n.pass2_resolution.startsWith("off") && Number(n.pass1_steps) === 0 && n.final_decode === "standard"
+        && n.diversity_lora === "none" && Number(n.audio_refine_steps) === 0 && n.accel_mode === "pi-H3 (FL2VA adapter)"
+        && n.pih3_version === "1.5 DWD" && [2, 4].includes(Number(n.pih3_steps));
+    for (const id of TELA_IDS) {
+        const p = byId(id);
+        for (const [k, v] of Object.entries({ render_backend: "tela", final_decode: "standard", audio_refine_steps: 0, diversity_lora: "none", pass1_steps: 0, pass2_resolution: "off (pass 1 only)", accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD" })) assert.equal(p.values[k], v, `${id}.${k}`);
+        assert(!("time_gate_json" in p.values) && !("pih3_adapter_json" in p.values), `${id}: socket-only inputs are not preset values`);
+        assert(p.hint.includes("render_backend tela") && !p.hint.includes("auto (tela)") && /no silent ComfyUI fallback/.test(p.hint), `${id} hint says strict tela`);
+        // old dirty workflow -> preset: tela-eligible and strict
+        for (const prev of [null, byId("standard"), byId("pih3_fast_4p1")]) {
+            const node = { ...dirty, ...presetValuesToApply(prev, p, (n) => dirty[n]) };
+            assert(canUseTela(node), `${id} over a dirty workflow can use tela`);
+            assert.equal(node.render_backend, "tela");
+            assert.equal(matchPreset((n) => node[n])?.id, id);
+        }
+        // leaving: any preset that does not set render_backend gets the default back (from the matched preset, and from Custom)
+        for (const to of MASTER_PRESETS) {
+            if (TELA_IDS.includes(to.id)) continue;
+            assert.equal(presetValuesToApply(p, to).render_backend, TELA_ONLY_EXIT_RESET.render_backend, `${id} -> ${to.id} resets render_backend`);
+            const custom = { ...p.values, pih3_steps: 3 };        // tweaked: matches no preset, previous = null
+            assert.equal(matchPreset((n) => custom[n]), null);
+            assert.equal(presetValuesToApply(null, to, (n) => custom[n]).render_backend, "auto (tela)", `Custom(tela) -> ${to.id} resets render_backend`);
+            const node = { ...p.values, ...presetValuesToApply(p, to) };
+            assert.equal(matchPreset((n) => node[n])?.id, to.id);
+        }
+    }
+    assert.deepEqual(TELA_ONLY_EXIT_RESET, { render_backend: "auto (tela)" });
+    // tela -> tela twin keeps tela; non-tela -> non-tela and Custom(auto) get no render_backend write
+    assert.equal(presetValuesToApply(byId("pih3_opt_v1_clean"), byId("pih3_opt_v1_clean_2step")).render_backend, "tela");
+    assert(!("render_backend" in presetValuesToApply(byId("pih3_fast_4p1"), byId("standard"))));
+    assert(!("render_backend" in presetValuesToApply(null, byId("standard"), () => "comfyui")), "a user's comfyui choice is not touched");
+    console.log("tela presets ok");
+
+    // native 1080p twin
+    const hd = byId("pih3_opt_v1_clean_1080p");
+    assert.deepEqual(hd.values, { ...byId("pih3_opt_v1_clean").values, pass1_resolution: "1920x1088 (16:9)" });
+    assert.equal(hd.values.pass2_resolution, "off (pass 1 only)");
+    assert.equal(hd.values.render_backend, "tela");
+    assert.equal(hd.values.tela_spectral_trace, "balanced (1.4x)");
+    assert.equal(hd.values.pih3_steps, 4);
+    assert.equal(hd.values.sla_sparsity, 0.9);
+    assert.equal(hd.values.sparse_start_percent, 0.25);
+    assert.equal(hd.values.sparse_method, "spark-attn");
+    assert.equal(matchPreset((n) => hd.values[n])?.id, "pih3_opt_v1_clean_1080p");
+    assert.equal(matchPreset((n) => byId("pih3_opt_v1_clean").values[n])?.id, "pih3_opt_v1_clean");
+}
+
+// Spectral Tracing: the 4-step tela preset turns it on (balanced 1.4x), the 2-step twin pins it off, leaving resets it to off.
+{
+    const byId = (id) => MASTER_PRESETS.find((p) => p.id === id);
+    assert.deepEqual(SPECTRAL_EXIT_RESET, { tela_spectral_trace: "off" });
+    assert.equal(byId("pih3_opt_v1_clean").values.tela_spectral_trace, "balanced (1.4x)");
+    assert.equal(byId("pih3_opt_v1_clean_2step").values.tela_spectral_trace, "off");
+    assert(MASTER_PRESETS.filter((p) => !p.id.startsWith("pih3_opt_v1_clean")).every((p) => p.values.tela_spectral_trace === undefined), "no other preset sets it");
+    for (const to of MASTER_PRESETS) {
+        if (to.values.tela_spectral_trace !== undefined) continue;
+        assert.equal(presetValuesToApply(byId("pih3_opt_v1_clean"), to).tela_spectral_trace, "off", `opt_v1_clean -> ${to.id} resets spectral`);
+        assert.equal(presetValuesToApply(null, to, (n) => (n === "tela_spectral_trace" ? "fast (1.75x)" : undefined)).tela_spectral_trace, "off", `Custom(fast) -> ${to.id}`);
+        assert(!("tela_spectral_trace" in presetValuesToApply(null, to, (n) => (n === "tela_spectral_trace" ? "off" : undefined))), "off needs no write");
+    }
+    assert(!("tela_spectral_trace" in presetValuesToApply(byId("pih3_fast_4p1"), byId("standard"))));
+    assert.equal(presetValuesToApply(byId("pih3_opt_v1_clean"), byId("pih3_opt_v1_clean_2step")).tela_spectral_trace, "off");
+    console.log("spectral presets ok");
 }

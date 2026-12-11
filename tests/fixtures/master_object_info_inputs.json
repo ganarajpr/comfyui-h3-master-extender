@@ -51,7 +51,9 @@
    "640x384 (16:9)",
    "384x640 (9:16)",
    "1280x720 (16:9)",
-   "720x1280 (9:16)"
+   "720x1280 (9:16)",
+   "1920x1088 (16:9)",
+   "1088x1920 (9:16)"
   ]
  },
  "pass2_resolution": {
@@ -1260,6 +1262,7 @@
    "1.5 DWD 4-step clean audio + balanced look, faster (opt_v3_crisp)",
    "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)",
    "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)",
+   "1.5 DWD 4-step clean audio + chainable NSFW / high-contrast (opt_v1_chain_fold)",
    "UltraFrame \u00b7 stock (Ref2VA, overlap stab)",
    "UltraFrame \u00b7 v3 clean chain + polish (recommended)",
    "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)",
@@ -1287,6 +1290,14 @@
    "fp4",
    "fp8",
    "int8"
+  ]
+ },
+ "tela_spectral_trace": {
+  "options": [
+   "off",
+   "balanced (1.4x)",
+   "fast (1.75x)",
+   "online (auto)"
   ]
  },
  "time_gate_json": {
