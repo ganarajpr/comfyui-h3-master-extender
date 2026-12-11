@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET, REFINE_EXIT_RESETS, PASS1_STEPS_RESET, SLA_ON_RESET, SPARK_EXIT_RESETS, TELA_ONLY_EXIT_RESET, SPECTRAL_EXIT_RESET } from "../web/presets.js";
+import { MASTER_PRESETS, matchPreset, presetSelectEntries, presetValuesToApply, CUSTOM_PRESET_ID, UF_EXIT_RESETS, PASS2_AUDIO_RESET, REFINE_EXIT_RESETS, PASS1_STEPS_RESET, SLA_ON_RESET, SPARK_EXIT_RESETS, SPARSE_START_RESET, TELA_ONLY_EXIT_RESET, SPECTRAL_EXIT_RESET } from "../web/presets.js";
 
 const inputs = JSON.parse(fs.readFileSync(new URL("./fixtures/master_object_info_inputs.json", import.meta.url), "utf8"));
 
@@ -261,7 +261,7 @@ assert.deepEqual(opt.values, {
     ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
     accel_mode: "pi-H3 (FL2VA adapter)", pih3_version: "1.5 DWD", pih3_steps: 4,
     pih3_recipe: RECIPE, chain_memory: "picture + context", pass1_steps: 0, render_backend: "tela", final_decode: "standard", audio_refine_steps: 0, pass1_resolution: "1280x720 (16:9)", pass2_resolution: "off (pass 1 only)", pass2_engine: "LoRA refine",
-    sla_enabled: true, sparse_method: "spark-attn", sla_sparsity: 0.95, sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto", tela_spectral_trace: "balanced (1.4x)",
+    sla_enabled: true, sparse_method: "spark-attn", sla_sparsity: 0.9, sparse_tau: 1, sparse_start_percent: 0.25, sparse_dense_blocks: "auto", sparse_sink: "auto", tela_spectral_trace: "balanced (1.4x)",
 }, "opt_v1_chain values");
 assert(opt.hint.includes("opt_v1_chain") && opt.hint.includes("hyb25") && opt.hint.includes("~105") && !opt.hint.includes("\n"));
 {
@@ -385,12 +385,15 @@ assert.equal(MASTER_PRESETS.every(p => p.id === "anyflow2_steppe_fast" || p.id =
 
 // Spark-Attn defaults: the 720p / 768p primary presets use ComfyUI-Spark-H3; the two low-res Fast No-Pass-2 presets run dense
 const SPARK = { sla_enabled: true, sparse_method: "spark-attn", sla_sparsity: 0.95, sparse_tau: 1, sparse_start_percent: -1, sparse_dense_blocks: "auto", sparse_sink: "auto" };
+// the opt_v1_clean family (720p / 1080p / 2-step) runs "Spark w1": 90 % sparse with a dense first step (sparse_start_percent 0.25) next to the opt_v1_chain fold
+const W1_IDS = ["pih3_opt_v1_clean", "pih3_opt_v1_clean_1080p", "pih3_opt_v1_clean_2step"];
+const SPARK_W1 = { ...SPARK, sla_sparsity: 0.9, sparse_start_percent: 0.25 };
 const SPARK_IDS = ["pih3_opt_v1_clean", "pih3_opt_v1_clean_1080p", "pih3_opt_v1_clean_2step", "pih3_fast_4p1", "pih3_fast_2step_1p1", "anyflow2_4p1", "anyflow2_single"];
 const DENSE_IDS = ["anyflow2_steppe_fast", "pih3_steppe_fast"];
 for (const id of SPARK_IDS) {
     const v = byId(id).values;
     assert.deepEqual({ sla_enabled: v.sla_enabled, sparse_method: v.sparse_method, sla_sparsity: v.sla_sparsity, sparse_tau: v.sparse_tau, sparse_start_percent: v.sparse_start_percent,
-        sparse_dense_blocks: v.sparse_dense_blocks, sparse_sink: v.sparse_sink }, SPARK, `${id}: spark-attn`);
+        sparse_dense_blocks: v.sparse_dense_blocks, sparse_sink: v.sparse_sink }, W1_IDS.includes(id) ? SPARK_W1 : SPARK, `${id}: spark-attn`);
     assert(byId(id).hint.includes("Spark-Attn") && byId(id).hint.includes("ComfyUI-Spark-H3") && !/Sol-Attn|sol-attn/.test(byId(id).hint), `${id}: hint says Spark-Attn`);
 }
 for (const id of DENSE_IDS) {
@@ -448,7 +451,7 @@ for (const a of [...SPARK_IDS, ...DENSE_IDS]) for (const b of ["uf_fast_3p1", "a
 // sla_sparsity: Spark presets run 95% sparse (topk_ratio 0.05); everything else keeps the node default 0.9
 assert.deepEqual(SPARK_EXIT_RESETS, { sla_sparsity: 0.9 });
 for (const p of MASTER_PRESETS) {
-    if (SPARK_IDS.includes(p.id)) assert.equal(p.values.sla_sparsity, 0.95, `${p.id}: sla_sparsity 0.95`);
+    if (SPARK_IDS.includes(p.id)) assert.equal(p.values.sla_sparsity, W1_IDS.includes(p.id) ? 0.9 : 0.95, `${p.id}: sla_sparsity`);
     else assert(!("sla_sparsity" in p.values), `${p.id}: does not set sla_sparsity`);
 }
 for (const id of SPARK_IDS) {
@@ -456,10 +459,10 @@ for (const id of SPARK_IDS) {
         if (p.id === id) continue;
         const out = presetValuesToApply(byId(id), p);
         const node = { ...byId(id).values, ...out };
-        if (SPARK_IDS.includes(p.id)) assert.equal(node.sla_sparsity, 0.95, `${id} -> ${p.id}`);
+        if (SPARK_IDS.includes(p.id)) assert.equal(node.sla_sparsity, p.values.sla_sparsity, `${id} -> ${p.id}`);
         else assert.equal(node.sla_sparsity, 0.9, `${id} -> ${p.id}: sla_sparsity restored to 0.9`);   // standard, UltraFrame, dense presets...
         const back = { ...p.values, sla_sparsity: 0.9, ...presetValuesToApply(p, byId(id)) };
-        assert.equal(back.sla_sparsity, 0.95, `${p.id} -> ${id}`);
+        assert.equal(back.sla_sparsity, byId(id).values.sla_sparsity, `${p.id} -> ${id}`);
         assert.equal(matchPreset((n) => back[n])?.id, id, `${p.id} -> ${id}`);
     }
 }
@@ -471,7 +474,7 @@ for (const id of SPARK_IDS) {
     assert.equal(node.sla_sparsity, 0.9);
     assert.equal(matchPreset((n) => node[n])?.id, "uf_fast_3p1");
     node = { ...node, ...presetValuesToApply(uf, spark) };
-    assert.equal(node.sla_sparsity, 0.95);
+    assert.equal(node.sla_sparsity, spark.values.sla_sparsity);
     assert.equal(matchPreset((n) => node[n])?.id, "pih3_opt_v1_clean");
     // Spark -> Standard -> Spark
     const std = byId("standard");
@@ -595,7 +598,8 @@ console.log("presets ok");
     assert.equal(hd.values.render_backend, "tela");
     assert.equal(hd.values.tela_spectral_trace, "balanced (1.4x)");
     assert.equal(hd.values.pih3_steps, 4);
-    assert.equal(hd.values.sla_sparsity, 0.95);
+    assert.equal(hd.values.sla_sparsity, 0.9);
+    assert.equal(hd.values.sparse_start_percent, 0.25);
     assert.equal(hd.values.sparse_method, "spark-attn");
     assert.equal(matchPreset((n) => hd.values[n])?.id, "pih3_opt_v1_clean_1080p");
     assert.equal(matchPreset((n) => byId("pih3_opt_v1_clean").values[n])?.id, "pih3_opt_v1_clean");

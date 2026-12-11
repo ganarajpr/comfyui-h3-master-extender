@@ -1262,6 +1262,7 @@
    "1.5 DWD 4-step clean audio + balanced look, faster (opt_v3_crisp)",
    "1.5 DWD 4-step clean audio + trunk only (opt_v1, no RGB fold)",
    "1.5 DWD 4-step clean audio + chainable (opt_v1_chain)",
+   "1.5 DWD 4-step clean audio + chainable NSFW / high-contrast (opt_v1_chain_fold)",
    "UltraFrame \u00b7 stock (Ref2VA, overlap stab)",
    "UltraFrame \u00b7 v3 clean chain + polish (recommended)",
    "UltraFrame \u00b7 v3 clean chain + RealismSlider (photoreal)",

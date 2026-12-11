@@ -255,8 +255,11 @@ def resolve_upstream_loras(prompt_graph, unique_id, notes=None):
             walk(inputs.get("model"))
             if kind == "LTX_lora_loader":
                 for item in _ltx_stack(inputs):
-                    if item.get("enabled", True) and _lora_is_set(item.get("lora")) and _strength(item.get("strength")) != 0.0:
-                        found.append((item["lora"], _strength(item.get("strength"))))
+                    # LTX_lora_loader writes {"on", "str"}; older writers used {"enabled", "strength"}: honour both, the new keys win
+                    active = bool(item["on"]) if "on" in item else bool(item.get("enabled", True))
+                    strength = _strength(item.get("str") if "str" in item else item.get("strength"))
+                    if active and _lora_is_set(item.get("lora")) and strength != 0.0:
+                        found.append((item["lora"], strength))
             elif _lora_is_set(inputs.get("lora_name")) and _strength(inputs.get("strength_model")) != 0.0:
                 found.append((inputs["lora_name"], _strength(inputs.get("strength_model"))))
                 if kind == "LoraLoader" and notes is not None and _strength(inputs.get("strength_clip"), 0.0) != 0.0:
@@ -450,6 +453,77 @@ def f1_audio_enabled(accel_mode, pih3_steps, env=None):
         return False
 
 
+def tela_chain_stab_enabled(accel_mode, env=None):
+    """Whether chained tela clips get the feedback-frame stabilizer (``prepare_tela_feedback_frame``): on by default for pi-H3,
+    ``TELA_CHAIN_STAB=on|off`` overrides (``on`` also enables it for the other modes)."""
+    env = os.environ if env is None else env
+    flag = str(env.get("TELA_CHAIN_STAB", "")).strip().lower()
+    if flag in _ENV_OFF:
+        return False
+    if flag in _ENV_ON:
+        return True
+    return accel_mode == PIH3_ACCEL_MODE
+
+
+def video_mlp_enabled(accel_mode, pih3_steps, recipe_opts=None, env=None):
+    """Whether tela is asked for ``--pih3-video-mlp on`` (the token-gated video MLP of the opt_v1 recipes). pi-H3 only.
+
+    ``TELA_VIDEO_MLP=on|off`` decides when set; else true when the recipe has a ``video_token_mlp`` block, or (no recipe known) at 4 steps.
+    The flag is still only SENT when the running tela reports the ``pih3_video_mlp`` capability (``filter_unsupported_flags``).
+    """
+    env = os.environ if env is None else env
+    if accel_mode != PIH3_ACCEL_MODE:
+        return False
+    flag = str(env.get("TELA_VIDEO_MLP", "")).strip().lower()
+    if flag in _ENV_OFF:
+        return False
+    if flag in _ENV_ON:
+        return True
+    if recipe_opts is not None:
+        return bool(isinstance(recipe_opts, dict) and recipe_opts.get("video_token_mlp"))
+    try:
+        return int(pih3_steps) == 4
+    except (TypeError, ValueError):
+        return False
+
+
+def extract_dwd_rgb_fold(recipe_opts):
+    """``(contrast, lift, sat)`` of a recipe's ``dwd_rgb_fold`` block, or None when it is absent or the identity."""
+    fold = recipe_opts.get("dwd_rgb_fold") if isinstance(recipe_opts, dict) else None
+    if not isinstance(fold, dict):
+        return None
+    values = (_num(fold.get("contrast"), 1.0), _num(fold.get("lift"), 0.0), _num(fold.get("sat"), 1.0))
+    return None if values == (1.0, 0.0, 1.0) else values
+
+
+# flag -> the capability a tela build must report (GET /status "capabilities") before the flag is sent. Older builds do not know the flags.
+GATED_FLAGS = {"--pih3-video-mlp": "pih3_video_mlp", "--dwd-rgb-fold": "dwd_rgb_fold"}
+
+
+def filter_unsupported_flags(flags, capabilities, env=None):
+    """``flags`` without the capability-gated ones the running tela does not report (flag and value both dropped).
+
+    ``--pih3-video-mlp`` needs ``capabilities["pih3_video_mlp"]`` (or ``TELA_VIDEO_MLP=on`` to force it), ``--dwd-rgb-fold`` needs
+    ``capabilities["dwd_rgb_fold"]``. Every other flag is kept, so a tela build that predates them keeps rendering exactly as before."""
+    env = os.environ if env is None else env
+    capabilities = capabilities if isinstance(capabilities, dict) else {}
+    forced = {"--pih3-video-mlp"} if str(env.get("TELA_VIDEO_MLP", "")).strip().lower() in _ENV_ON else set()
+    items = [str(f) for f in flags]
+    out, i = [], 0
+    while i < len(items):
+        token = items[i]
+        gate = GATED_FLAGS.get(token)
+        if gate is None:
+            out.append(token)
+            i += 1
+            continue
+        has_value = i + 1 < len(items) and not items[i + 1].startswith("--")
+        if capabilities.get(gate) is True or token in forced:
+            out.extend(items[i:i + 2] if has_value else [token])
+        i += 2 if has_value else 1
+    return out
+
+
 def effective_spectral_trace(tela_spectral_trace, accel_mode, *, pih3_steps=4, pdd_nfe=4):
     """The Spectral Tracing mode a run really uses: unknown / empty -> off, and off under 3 steps (no room for coarse + full steps)."""
     mode = tela_spectral_trace if tela_spectral_trace in TELA_SPECTRAL_MODES else TELA_SPECTRAL_OFF
@@ -486,16 +560,19 @@ def spectral_flags(tela_spectral_trace, accel_mode, *, pih3_steps=4, pdd_nfe=4):
     return ["--spectral-trace", "fixed", "--spectral-schedule", schedule]
 
 
-def backend_signature(used_tela, tela_attn, f1_audio=False, upstream_loras=(), spectral_trace=TELA_SPECTRAL_OFF):
+def backend_signature(used_tela, tela_attn, f1_audio=False, dwd_rgb_fold=None, upstream_loras=(), spectral_trace=TELA_SPECTRAL_OFF):
     """What a clip fingerprint records about the backend: None for ComfyUI (so old caches keep their fingerprints).
 
     ``f1_audio`` appends ``"f1"``: clips rendered with the F1 audio fix get a different chain from those without it.
+    ``dwd_rgb_fold`` (a non-identity ``(contrast, lift, sat)``) appends ``"fold:c,l,s"``.
     """
     if not used_tela:
         return None
     signature = ["tela", tela_attn if tela_attn in TELA_ATTN_MODES else DEFAULT_TELA_ATTN]
     if f1_audio:
         signature.append("f1")
+    if dwd_rgb_fold is not None:
+        signature.append("fold:" + ",".join(_fmt_float(v) for v in dwd_rgb_fold))
     if upstream_loras:
         # only when LoRAs are forwarded, so every no-LoRA cache keeps its fingerprint
         signature.append("loras:" + ",".join(f"{name}:{_fmt_float(strength)}" for name, strength in upstream_loras))
@@ -503,6 +580,133 @@ def backend_signature(used_tela, tela_attn, f1_audio=False, upstream_loras=(), s
         # only when enabled, so every spectral-off cache keeps its fingerprint
         signature.append(f"spectral:{spectral_trace}")
     return signature
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Long-chain feedback stabilizer (numpy + PIL only: no torch, no ComfyUI)
+# ---------------------------------------------------------------------------------------------------------------------
+
+CHAIN_LIGHTING_JUMP = 0.15       # |mean luma| change between clips at or above this = a deliberate lighting change (anchor follows it)
+
+
+def _png_ycbcr(rgb):
+    """BT.601 full-range (y, cb, cr) of an (H, W, 3) float array in [0, 1]; cb / cr centred on 0."""
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    return (0.2990 * r + 0.5870 * g + 0.1140 * b,
+            -0.168736 * r - 0.331264 * g + 0.5000 * b,
+            0.5000 * r - 0.418688 * g - 0.081312 * b)
+
+
+def _ycbcr_png_to_rgb(y, cb, cr):
+    import numpy as np
+    return np.stack((y + 1.4020 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.7720 * cb), axis=-1)
+
+
+def _ycbcr_stats(y, cb, cr):
+    import numpy as np
+    mask = y > 0.03
+    if int(mask.sum()) < 100:
+        mask = np.ones_like(mask)
+    cbv, crv = cb[mask], cr[mask]
+    return {"ym": float(y.mean()), "ys": float(y.std()), "cb_rms": float(np.sqrt((cbv * cbv).mean())),
+            "cr_rms": float(np.sqrt((crv * crv).mean())), "blk_frac": float((y < 5.0 / 255.0).mean()), "y_p95": float(np.percentile(y, 95))}
+
+
+def _load_png_rgb(path):
+    import numpy as np
+    from PIL import Image
+    with Image.open(path) as im:
+        return np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
+
+
+def compute_png_ycbcr_stats(png_path):
+    """``{"ym", "ys", "cb_rms", "cr_rms", "blk_frac", "y_p95"}`` of a PNG (BT.601 YCbCr, values in [0, 1]); None when it cannot be read."""
+    try:
+        return _ycbcr_stats(*_png_ycbcr(_load_png_rgb(png_path)))
+    except Exception as exc:            # missing numpy / PIL, unreadable file: the caller simply goes without
+        _LOG.debug("tela chain stab: no stats for %s (%s)", png_path, exc)
+        return None
+
+
+def _gauss_kernel_np(radius):
+    import numpy as np
+    sigma = max(float(radius), 1e-3)
+    half = max(1, int(np.ceil(3.0 * sigma)))
+    k = np.exp(-0.5 * (np.arange(-half, half + 1, dtype=np.float32) / sigma) ** 2)
+    return (k / k.sum()).astype(np.float32)
+
+
+def _blur_plane(plane, radius):
+    """Separable Gaussian blur of one (H, W) float plane (edge-replicated), keeping float precision."""
+    import numpy as np
+    k = _gauss_kernel_np(radius)
+    pad = len(k) // 2
+    out = np.pad(plane, ((0, 0), (pad, pad)), mode="edge")
+    out = sum(w * out[:, i:i + plane.shape[1]] for i, w in enumerate(k))
+    out = np.pad(out, ((pad, pad), (0, 0)), mode="edge")
+    return sum(w * out[i:i + plane.shape[0], :] for i, w in enumerate(k)).astype(np.float32)
+
+
+def maybe_update_png_anchor(anchor, clip_stats, lighting_jump=CHAIN_LIGHTING_JUMP):
+    """The anchor follows a deliberate lighting change but never re-anchors onto a shadow-crushed / highlight-collapsed clip."""
+    if anchor is None:
+        return clip_stats
+    if clip_stats is None:
+        return anchor
+    if abs(clip_stats["ym"] - anchor["ym"]) >= float(lighting_jump) \
+            and clip_stats["blk_frac"] <= anchor["blk_frac"] + 0.08 and clip_stats["y_p95"] >= 0.45:
+        return clip_stats
+    return anchor
+
+
+def prepare_tela_feedback_frame(src_png, out_png, *, anchor_stats=None, soften_radius=0.6, soften_alpha=0.25, chroma_radius=2.0,
+                                chroma_alpha=0.35, anchor_pull=0.25, max_luma_diff=0.15):
+    """The frame clip k+1 starts from, derived from clip k's lossless last frame (which is never modified): a sub-pixel softening,
+    a chroma-only blur (Y stays sharp) and a weak zero-anchored chroma + gamma / contrast pull toward `anchor_stats` (clip 1's stats,
+    `compute_png_ycbcr_stats`), skipped across a deliberate lighting change and never darkening an already shadow-crushed frame.
+    Returns `out_png` (a new file), or `src_png` unchanged when numpy / PIL are missing or anything fails."""
+    try:
+        import numpy as np
+        from PIL import Image, ImageFilter
+        src_png, out_png = Path(src_png), Path(out_png)
+        if src_png.resolve() == out_png.resolve():
+            return str(src_png)
+        x = _load_png_rgb(src_png)
+        if soften_alpha > 0.0 and soften_radius > 0.0:
+            blurred = np.asarray(Image.fromarray((x * 255.0 + 0.5).astype(np.uint8)).filter(ImageFilter.GaussianBlur(float(soften_radius))),
+                                 dtype=np.float32) / 255.0
+            x = (1.0 - float(soften_alpha)) * x + float(soften_alpha) * blurred
+        y, cb, cr = _png_ycbcr(x)
+        if chroma_alpha > 0.0 and chroma_radius > 0.0:
+            cb = (1.0 - float(chroma_alpha)) * cb + float(chroma_alpha) * _blur_plane(cb, chroma_radius)
+            cr = (1.0 - float(chroma_alpha)) * cr + float(chroma_alpha) * _blur_plane(cr, chroma_radius)
+        st = _ycbcr_stats(y, cb, cr)
+        pull = float(anchor_pull)
+        if anchor_stats is not None and pull > 0.0 and abs(st["ym"] - anchor_stats["ym"]) < float(max_luma_diff):
+            def clampf(v, lo, hi):
+                return max(lo, min(hi, float(v)))
+            gains = []
+            for k, plane in (("cb_rms", cb), ("cr_rms", cr)):
+                a, r = float(anchor_stats.get(k, 0.0)), st[k]
+                gains.append(1.0 if a < 0.008 or r < 0.008 else clampf((a / r) ** pull, 0.75, 1.28))
+            ym_t = clampf(st["ym"] + pull * (anchor_stats["ym"] - st["ym"]), 0.05, 0.95)
+            gamma = clampf(np.log(ym_t) / np.log(clampf(st["ym"], 0.05, 0.95)), 0.75, 1.28)
+            if st["blk_frac"] > anchor_stats.get("blk_frac", 0.0) + 0.06 and st["ym"] < anchor_stats["ym"]:
+                gamma = min(gamma, 1.0)                       # shadow-crush guard: never darken a frame that is already crushing
+            y1 = np.where(y > 0, np.clip(y, 1e-4, 1.0) ** gamma, y)
+            ys_t = st["ys"] + pull * (float(anchor_stats.get("ys", st["ys"])) - st["ys"])
+            contrast = clampf(ys_t / max(float(y1.std()), 1e-4), 0.75, 1.28)
+            taper = np.clip(y1 / 0.06, 0.0, 1.0) * np.clip((1.0 - y1) / 0.06, 0.0, 1.0)
+            y = np.clip(y1 + (y1 - float(y1.mean())) * (contrast - 1.0) * taper, 0.0, 1.0)
+            cb = cb + cb * (gains[0] - 1.0) * taper       # tapered like uf_overlap: no chroma shift in pure black / white
+            cr = cr + cr * (gains[1] - 1.0) * taper
+        out = np.clip(_ycbcr_png_to_rgb(y, cb, cr), 0.0, 1.0)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray((out * 255.0 + 0.5).astype(np.uint8)).save(out_png)
+        return str(out_png)
+    except Exception as exc:
+        _LOG.warning("tela chain stab: feedback frame not stabilized (%s); the raw last frame is used", exc)
+        return str(src_png)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -514,10 +718,13 @@ def _fmt_float(value):
 
 
 def mode_flags(accel_mode, *, pih3_steps=2, turbo_lora="none", turbo_lora_strength=1.0, turbo_sampler="euler", pdd_nfe=4,
-               checkpoint_name=FALLBACK_CHECKPOINT, resolve_lora=None, f1_audio=False):
+               checkpoint_name=FALLBACK_CHECKPOINT, resolve_lora=None, f1_audio=False, video_mlp=False, dwd_rgb_fold=None):
     """The sampling flags of one supported mode: adapter / LoRA, sampler, steps, shift, CFG.
 
     ``f1_audio`` (pi-H3 only) appends ``--pih3-f1-audio on``; the caller decides with ``f1_audio_enabled``.
+    ``video_mlp`` (pi-H3 only) appends ``--pih3-video-mlp on`` (``video_mlp_enabled``); ``dwd_rgb_fold`` = ``(contrast, lift, sat)``
+    (``extract_dwd_rgb_fold``) appends ``--dwd-rgb-fold contrast,lift,sat`` (comma-separated, as tela parses it). Both are dropped again by ``filter_unsupported_flags``
+    unless the running tela reports the capability.
     """
     if accel_mode == PIH3_ACCEL_MODE:
         steps = int(pih3_steps)
@@ -525,6 +732,10 @@ def mode_flags(accel_mode, *, pih3_steps=2, turbo_lora="none", turbo_lora_streng
                  "--shift", "12/3", "--cfg", "1.0", "--lora", "none"]
         if f1_audio:
             flags += ["--pih3-f1-audio", "on"]
+        if video_mlp:
+            flags += ["--pih3-video-mlp", "on"]
+        if dwd_rgb_fold:
+            flags += ["--dwd-rgb-fold", ",".join(_fmt_float(v) for v in dwd_rgb_fold)]
         return flags
     lora = resolve_lora(turbo_lora) if resolve_lora else str(turbo_lora)
     return ["--lora", f"{lora}:{_fmt_float(turbo_lora_strength)}:{lora_apply_mode(checkpoint_name)}",
@@ -550,11 +761,14 @@ def quant_flags(checkpoint_name, models_root, tela_attn, text_encoder=None):
             "--quant", f"attn={effective_attn(tela_attn)}"]
 
 
-def spark_flags(sla_enabled, sparse_method, sla_sparsity):
-    """Spark-Attn sparse attention: keep 1 - sparsity of the blocks (at least 1 %)."""
+def spark_flags(sla_enabled, sparse_method, sla_sparsity, sparse_start_percent=-1.0):
+    """Spark-Attn sparse attention: keep 1 - sparsity of the blocks (at least 1 %). ``sparse_start_percent`` > 0 keeps that
+    fraction of the schedule dense first (``--spark-warmup``); -1 (auto) / 0 = sparse from the first step."""
     if sla_enabled and sparse_method == "spark-attn":
         keep = max(0.01, min(1.0, 1.0 - _num(sla_sparsity, 0.9)))
-        return ["--spark", "on", "--spark-topk", _fmt_float(keep), "--spark-warmup", "0"]
+        start = _num(sparse_start_percent, -1.0)
+        warmup = _fmt_float(min(1.0, start)) if start > 0.0 else "0"
+        return ["--spark", "on", "--spark-topk", _fmt_float(keep), "--spark-warmup", warmup]
     return ["--spark", "off"]
 
 
@@ -1018,7 +1232,8 @@ def render_pending_rich(tela_bin, ffmpeg, *, jobs, settings, work_dir, models_ro
 def _render_cli(tela_bin, ffmpeg, jobs, frames, settings, work, models_root, first_frame_png, progress_hook, interrupted, popen, prepare):
     prepare()
     env = tela_env(models_root)
-    common = dict(checkpoint_name=settings["checkpoint"], width=settings["width"], height=settings["height"], flags=settings["flags"],
+    common = dict(checkpoint_name=settings["checkpoint"], width=settings["width"], height=settings["height"],
+                  flags=filter_unsupported_flags(settings["flags"], {}),      # no /status on the CLI: gated flags only when TELA_VIDEO_MLP=on
                   pictures=settings["pictures"], media_refs=settings.get("media_refs", ()), text_encoder=settings.get("text_encoder"))
     if len(jobs) == 1:
         job = jobs[0]
@@ -1201,6 +1416,7 @@ class TelaServeManager:
         self._client = None
         self._external = False
         self._unsupported = False
+        self.capabilities = {}            # GET /status "capabilities" of the live tela (empty on builds that predate it)
         self._rendering = False
         self.vram_resident = False
         self._idle_timer = None
@@ -1256,12 +1472,14 @@ class TelaServeManager:
 
     def _verify_patched(self, client):
         try:
-            status = client.get("/status", timeout=3.0)[0]
+            status, status_body = client.get("/status", timeout=3.0)
         except OSError as exc:
             raise ServeUnavailable(f"tela serve /status unreachable ({exc})")
         if status != 200:
             self._unsupported = True
             raise ServeUnavailable(f"this tela build has no /status endpoint (HTTP {status}); the patched tela is needed for serve mode")
+        caps = status_body.get("capabilities") if isinstance(status_body, dict) else None
+        self.capabilities = dict(caps) if isinstance(caps, dict) else {}
 
     def ensure(self, tela_bin, *, checkpoint, flags, text_encoder, models_root, progress_hook=None, interrupted=None):
         """The client of a live server, starting one when needed. Raises ServeUnavailable when there is none."""
@@ -1288,10 +1506,13 @@ class TelaServeManager:
                 port = pick_port(int(self._environ().get("TELA_SERVE_PORT", DEFAULT_SERVE_PORT)))
             except (OSError, ValueError) as exc:
                 raise ServeUnavailable(f"no port for tela serve ({exc})")
-            cmd = build_serve_cmd(tela_bin, port, checkpoint, flags, text_encoder)
+            # capabilities are unknown until /status answers: the gated flags are not on the startup line (older builds could refuse to
+            # boot), they ride on each render request's options once the capability is confirmed
+            startup_flags = _strip_flags(filter_unsupported_flags(flags, {}), _SERVE_STARTUP_DROPPED_FLAGS)
+            cmd = build_serve_cmd(tela_bin, port, checkpoint, startup_flags, text_encoder)
             if progress_hook:
                 progress_hook("load", "starting tela server...", 0.05)
-            _LOG.info("tela serve: starting on 127.0.0.1:%d, checkpoint %s, flags %s", port, checkpoint, _loggable_flags(flags))
+            _LOG.info("tela serve: starting on 127.0.0.1:%d, checkpoint %s, flags %s", port, checkpoint, _loggable_flags(startup_flags))
             try:
                 proc = self._popen(cmd, env=tela_env(models_root, base=self._environ()), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1)
@@ -1374,6 +1595,8 @@ class TelaServeManager:
     def render_jobs(self, tela_bin, *, jobs, frames, settings, work, models_root, first_frame_png, progress_hook, interrupted, prepare):
         """One POST /render per clip; clip k+1 starts from the lossless last frame of clip k. Returns the rich result per clip."""
         results, restarts = [], 0
+        chain_stab = bool(settings.get("chain_stab")) and (len(jobs) > 1 or bool(first_frame_png))
+        anchor = compute_png_ycbcr_stats(first_frame_png) if chain_stab and first_frame_png else None
         with self._lock:
             self._cancel_idle()
         prepare()
@@ -1386,10 +1609,17 @@ class TelaServeManager:
             self._rendering = True
             self.vram_resident = True
             try:
+                run_settings = {**settings, "flags": filter_unsupported_flags(settings["flags"], self.capabilities)}
                 while len(results) < len(jobs):
                     idx = len(results)
                     previous = results[-1]["last_frame_png"] if results else first_frame_png
-                    results.append(self._render_one(client, jobs, frames, idx, settings, work, previous, progress_hook, interrupted))
+                    if chain_stab and previous:
+                        fb_name = f"clip_{idx - 1:03d}_fb.png" if results else "first_frame_fb.png"
+                        previous = prepare_tela_feedback_frame(previous, work / fb_name, anchor_stats=anchor)
+                    results.append(self._render_one(client, jobs, frames, idx, run_settings, work, previous, progress_hook, interrupted))
+                    if chain_stab and idx < len(jobs) - 1 and results[-1].get("last_frame_png"):
+                        anchor = maybe_update_png_anchor(anchor, compute_png_ycbcr_stats(results[-1]["last_frame_png"])) if anchor is not None \
+                            else compute_png_ycbcr_stats(results[-1]["last_frame_png"])
                 return results
             except _ServeConnectionError as exc:
                 self._rendering = False

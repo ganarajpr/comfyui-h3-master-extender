@@ -541,6 +541,91 @@ def continuity_block(clips: list, index: int, continuity: str) -> str:
     return "\n".join(_raw_ask_lines(clips, index))
 
 
+REWRITE_WARN_CHARS = 7500
+REWRITE_MAX_CHARS = 9000      # H3_REWRITE_MAX_CHARS overrides it; 0 disables the clamp
+_SECTION_NAMES = ("subject_definitions", "summary", "detailed_description", "retention_analysis", "overall_soundscape", "non_diegetic_music")
+_SECTION_HEAD = re.compile(r"^[ \t]*[*_#>\-]*[ \t]*(" + "|".join(_SECTION_NAMES) + r")[*_ \t]*:[*_ \t]*", re.IGNORECASE | re.MULTILINE)
+
+
+def rewrite_max_chars() -> int:
+    """The prompt-length clamp: ``H3_REWRITE_MAX_CHARS`` (0 = off) or ``REWRITE_MAX_CHARS``."""
+    raw = os.environ.get("H3_REWRITE_MAX_CHARS", "").strip()
+    if raw:
+        try:
+            return max(0, int(float(raw)))
+        except ValueError:
+            _LOG.warning("H3_REWRITE_MAX_CHARS=%r is not a number; using %d", raw, REWRITE_MAX_CHARS)
+    return REWRITE_MAX_CHARS
+
+
+def _collapse_repeats(text: str) -> str:
+    """Drop a line, then a whole paragraph, that merely repeats the one right before it (an LLM repetition loop)."""
+    lines, prev = [], None
+    for line in text.split("\n"):
+        key = line.strip()
+        if key and key == prev:
+            continue
+        lines.append(line)
+        if key:
+            prev = key
+    paragraphs, prev = [], None
+    for block in re.split(r"\n[ \t]*\n", "\n".join(lines)):
+        head = block.split("\n", 1)
+        if len(head) == 2 and _SECTION_HEAD.fullmatch(head[0]):
+            head = head[1]             # a block that opens with its section label still repeats the paragraphs that follow it
+        else:
+            head = block
+        key = " ".join(head.split())
+        if key and key == prev:
+            continue
+        paragraphs.append(block)
+        if key:
+            prev = key
+    return "\n\n".join(paragraphs)
+
+
+def _cut_at_boundary(text: str, limit: int) -> str:
+    """`text` cut to at most `limit` chars at the last line / sentence end (a hard cut only when there is none in the back half)."""
+    if len(text) <= limit:
+        return text
+    head = text[:max(0, limit)]
+    cuts = [head.rfind("\n")] + [m.end() for m in re.finditer(r"[.!?][\"')\]]*(?=\s)", head)]
+    best = max(cuts) if cuts else -1
+    return (head[:best] if best >= limit // 2 else head).rstrip()
+
+
+def guard_rewritten_prompt(text, max_chars=None, warn_chars=REWRITE_WARN_CHARS, clip_index=None):
+    """Runaway-length guard for a rewritten clip prompt. Warns above `warn_chars`; above `max_chars` (default ``rewrite_max_chars()``,
+    0 = never clamp) first collapses consecutive duplicate lines / paragraphs, then trims ONLY the inside of the detailed_description
+    section at a line / sentence boundary (the other five sections stay verbatim); with no recognisable sections the whole text is cut at a
+    boundary. Text within the limit is returned untouched."""
+    if not isinstance(text, str):
+        return text
+    max_chars = rewrite_max_chars() if max_chars is None else int(max_chars)
+    label = f"Clip {int(clip_index) + 1}" if clip_index is not None else "Rewriter"
+    if len(text) > warn_chars:
+        _LOG.warning("%s: rewritten prompt is %d chars (warn above %d, clamp above %s)", label, len(text), warn_chars, max_chars or "never")
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    original = len(text)
+    text = _collapse_repeats(text).strip()
+    if len(text) > max_chars:
+        heads = list(_SECTION_HEAD.finditer(text))
+        mine = next((i for i, m in enumerate(heads) if m.group(1).lower() == "detailed_description"), None)
+        if mine is None:
+            text = _cut_at_boundary(text, max_chars)
+        else:
+            body_start = heads[mine].end()
+            body_end = heads[mine + 1].start() if mine + 1 < len(heads) else len(text)
+            body = text[body_start:body_end]
+            room = len(body) - (len(text) - max_chars)
+            trimmed = _cut_at_boundary(body, room)
+            gap = body[len(body.rstrip()):] or "\n\n"
+            text = text[:body_start] + trimmed + (gap + text[body_end:] if body_end < len(text) else "")
+    _LOG.warning("%s: rewritten prompt clamped from %d to %d chars (limit %d)", label, original, len(text), max_chars)
+    return text
+
+
 def colon_labels(text: str, names) -> str:
     """Give bare section-label lines the official ``label:`` form.
 
@@ -1203,7 +1288,7 @@ def rewrite_clips(clips: list, refs: dict, settings: dict, *, aspect_text: str, 
             if not text:
                 notes.append(f"Clip {index + 1}: rewriter returned nothing, prompt left as typed")
                 return
-            text = colon_labels(text, names)
+            text = guard_rewritten_prompt(colon_labels(text, names), clip_index=index)
             sections = fields.split_fields(text, names)
             missing = fields.missing(sections, names)
             if missing:

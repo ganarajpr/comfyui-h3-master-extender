@@ -46,7 +46,7 @@ const PIH3_OPT_V1_CLEAN = {
     id: "pih3_opt_v1_clean",
     group: "primary",
     label: "pi-H3 4s \u00b7 720p Chainable (tela) \u00b7 ~35 s",
-    hint: "pi-H3 1.5 DWD 4-step single-pass at 1280x720 on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49) with opt_v1_chain (step-4 anti-carving video_token_mlp 40-49 0.5, chain-safe clean audio, closed-loop DWD chain_overlap_stab + softened feedback refs) and chain_memory picture + context. Best overall quality for fights, multi-ref scenes and multi-clip chains: crisp DWD detail and clean skin across clips. Spark-Attn sparse attention (ComfyUI-Spark-H3). ~105-115 s per 15 s 720p clip on ComfyUI; ~35 s with the tela backend (render_backend tela, strict: no silent ComfyUI fallback, a run tela cannot render stops with the reason; warm persistent tela serve, F1 audio fix on, Spectral Tracing balanced 1.4x: 2 coarse + 2 full steps; ~50 s with it off).",
+    hint: "pi-H3 1.5 DWD 4-step single-pass at 1280x720 on the hyb25 hybrid base (FL2VA trunk + Ref2VA adaln_proj blocks 25-49) with opt_v1_chain (step-4 anti-carving video_token_mlp 40-49 0.5, chain-safe clean audio, smooth YCbCr chain_overlap_stab with a weak clip-1 anchor + softened feedback refs, zero-lift dwd_rgb_fold 0.96 / 0 / 0.96) and chain_memory picture + context. Best overall quality for fights, multi-ref scenes and multi-clip chains: crisp DWD detail and clean skin across clips. Spark-Attn 90% sparse with a dense first step (sparse_start_percent 0.25; ComfyUI-Spark-H3). ~105-115 s per 15 s 720p clip on ComfyUI; ~35 s with the tela backend (render_backend tela, strict: no silent ComfyUI fallback, a run tela cannot render stops with the reason; warm persistent tela serve, F1 audio fix on, Spectral Tracing balanced 1.4x: 2 coarse + 2 full steps; ~50 s with it off).",
     values: {
         ref_image_size: "max", ref_codec_prune: true, diversity_lora: "none", handover_pass1_steps: 0,
         accel_mode: "pi-H3 (FL2VA adapter)",
@@ -63,6 +63,8 @@ const PIH3_OPT_V1_CLEAN = {
         pass2_resolution: "off (pass 1 only)",
         pass2_engine: "LoRA refine",
         ...SPARK_SPARSE,
+        // Spark w1: 90 % sparse with a dense first step (long chains keep shadows / highlights; opt_v1_chain also carries the zero-lift dwd_rgb_fold)
+        sla_sparsity: 0.9, sparse_start_percent: 0.25,
     },
 };
 
@@ -71,7 +73,7 @@ const PIH3_OPT_V1_CLEAN_1080P = {
     ...PIH3_OPT_V1_CLEAN,
     id: "pih3_opt_v1_clean_1080p",
     label: "pi-H3 4s \u00b7 1080p Chainable (tela) \u00b7 ~80 s",
-    hint: "pi-H3 1.5 DWD 4-step native 1080p single pass (1920x1088, no pass 2) on the same recipe as the 720p Chainable preset: hyb25 base, opt_v1_chain, chain_memory picture + context. Runs on the tela backend (render_backend tela, strict: no silent ComfyUI fallback) with Spark-Attn 95% (247k-token ceiling; ComfyUI-Spark-H3 on the ComfyUI path) and Spectral Tracing balanced 1.4x. 15 s chainable clips, ~80 s warm / ~85 s cold per clip on an RTX 5090.",
+    hint: "pi-H3 1.5 DWD 4-step native 1080p single pass (1920x1088, no pass 2) on the same recipe as the 720p Chainable preset: hyb25 base, opt_v1_chain, chain_memory picture + context. Runs on the tela backend (render_backend tela, strict: no silent ComfyUI fallback) with Spark-Attn 90% (dense first step 0.25; 247k-token ceiling; ComfyUI-Spark-H3 on the ComfyUI path) and Spectral Tracing balanced 1.4x. 15 s chainable clips, ~80 s warm / ~85 s cold per clip on an RTX 5090.",
     values: { ...PIH3_OPT_V1_CLEAN.values, pass1_resolution: "1920x1088 (16:9)" },
 };
 
@@ -320,6 +322,9 @@ export const SLA_ON_RESET = { sla_enabled: true };
 // spark-attn presets set sla_sparsity 0.95; a target that does not set it gets the node default (0.9, what sla / vsa run at) back.
 export const SPARK_EXIT_RESETS = { sla_sparsity: 0.9 };
 
+// A preset with a dense warm-up (sparse_start_percent > 0, e.g. the opt_v1_clean presets) must not leave it on for a target that does not set it.
+export const SPARSE_START_RESET = { sparse_start_percent: -1 };
+
 // What leaving a pi-H3 refine preset that is NOT UltraFrame (pih3_fast_4p1) for a non-refine preset puts back (UltraFrame has UF_EXIT_RESETS).
 export const REFINE_EXIT_RESETS = { pih3_refine_steps: 2, pih3_refine_tail: 1 };
 
@@ -348,7 +353,10 @@ export function presetValuesToApply(previous, target, current) {
     const leavingP1Audio = previous && previous.values.pass2_audio === "pass 1" && target.values.pass2_audio === undefined;
     const leavingRefine = !leavingUf && previous && previous.values.pass2_engine === REFINE && target.values.pass2_engine !== REFINE;
     const leavingP1Steps = previous && previous.values.pass1_steps > 0 && !("pass1_steps" in target.values);
-    return { ...(leavingTela ? TELA_ONLY_EXIT_RESET : {}), ...(leavingSpectral ? SPECTRAL_EXIT_RESET : {}), ...(leavingSpark ? SPARK_EXIT_RESETS : {}), ...(leavingDense ? SLA_ON_RESET : {}), ...(leavingP1Steps ? PASS1_STEPS_RESET : {}), ...(leavingRefine ? REFINE_EXIT_RESETS : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
+    // a dense warm-up (sparse_start_percent > 0, set by the opt_v1_clean presets) must not stay on for a target that does not set it
+    const leavingSparseStart = !("sparse_start_percent" in target.values)
+        && ((previous && previous.values.sparse_start_percent > 0) || (typeof current === "function" && Number(current("sparse_start_percent")) > 0));
+    return { ...(leavingTela ? TELA_ONLY_EXIT_RESET : {}), ...(leavingSparseStart ? SPARSE_START_RESET : {}), ...(leavingSpectral ? SPECTRAL_EXIT_RESET : {}), ...(leavingSpark ? SPARK_EXIT_RESETS : {}), ...(leavingDense ? SLA_ON_RESET : {}), ...(leavingP1Steps ? PASS1_STEPS_RESET : {}), ...(leavingRefine ? REFINE_EXIT_RESETS : {}), ...(leavingP1Audio ? PASS2_AUDIO_RESET : {}), ...(leavingSol ? SOL_ATTN_RESETS : {}), ...(leavingUf ? UF_EXIT_RESETS : {}), ...target.values };
 }
 
 const same = (a, b) => (typeof b === "number" ? Number(a) === b : typeof b === "boolean" ? a === b : String(a) === String(b));

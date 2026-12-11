@@ -364,7 +364,7 @@ class BodyGrade(unittest.TestCase):
 
     def test_stats_shape_validation_and_black_exclusion(self):
         st = ufo.compute_body_grade_stats(_natural_clip())
-        self.assertEqual(set(st), {"ym", "ys", "cbm", "cbs", "crm", "crs", "cb_rms", "cr_rms"})
+        self.assertEqual(set(st), {"ym", "ys", "cbm", "cbs", "crm", "crs", "cb_rms", "cr_rms", "blk_frac", "y_p95", "b_p99"})
         self.assertTrue(all(isinstance(v, float) for v in st.values()))
         self.assertIsNone(ufo.compute_body_grade_stats(None))
         self.assertIsNone(ufo.compute_body_grade_stats(torch.zeros(0, 4, 4, 3)))
@@ -1221,6 +1221,7 @@ class ChainStabModes(unittest.TestCase):
             stabilize_dwd_overlap_frames=lambda *a, **k: (calls.append(("stabilize", a[2], a[3], a[5])), self.refs.append(a[1]),
                                                           self.forced.append(k.get("force_overlap_sensor")), info)[3],
             tail_floor_lap_v=lambda frames: (calls.append(("floor",)), 7.0)[1],
+            maybe_update_anchor=lambda anchor, clip, **k: clip if anchor is None else anchor,
             compute_body_grade_stats=lambda frames: (self.stats_made.append({"clip": len(self.stats_made)}), self.stats_made[-1])[1],
             match_body_grade_inplace=lambda pixels, ref, **k: (self.grade_calls.append((ref, k)),
                                                                {"applied": True, "gamma": 1.0, "c_gain": 1.0, "cb_gain": 1.0, "cr_gain": 1.0})[1])
@@ -1320,7 +1321,9 @@ class ChainStabModes(unittest.TestCase):
         block = SRC[SRC.index("def _collect_dwd_pixels"):SRC.index("    def _pih3_clean_context(self, previous_draft")]
         self.assertNotIn("match_body_grade_inplace", block)
         self.assertNotIn("_uf_prev_body_grade", SRC)
-        self.assertNotIn("compute_body_grade_stats", block)
+        # the only body statistics the engine keeps are clip 1's weak long-chain anchor (never a pairwise "previous body" grade)
+        self.assertIn("_uf_anchor_stats", block)
+        self.assertNotIn("_uf_prev_body", block)
         self.assertIn("force_overlap_sensor=ctx_truncated", SRC[i:])
 
     def test_old_sinks_without_the_new_keywords_keep_working(self):
@@ -1354,7 +1357,7 @@ class ChainStabModes(unittest.TestCase):
         self.assertEqual(self.registered, [None, 12])
 
     def test_default_is_lut_only_no_floor_no_blur_and_xfade_4(self):
-        self.assertEqual(NS["UF_DEFAULT_CHAIN_STAB"], {"lut_hf": True, "hf_radius": 2.0, "hf_max": 0.0, "xfade_frames": 4})
+        self.assertEqual(NS["UF_DEFAULT_CHAIN_STAB"], {"lut_hf": True, "hf_radius": 2.0, "hf_max": 0.0, "xfade_frames": 4, "anchor_pull": 0.20})
         eng, pix = self.build(dict(NS["UF_DEFAULT_CHAIN_STAB"]))
         for clip_index in (0, 1):
             eng._collect({"video": "v"}, clip_index)
@@ -1366,7 +1369,7 @@ class ChainStabModes(unittest.TestCase):
         self.assertEqual(self.registered, [None, 4])
 
     def test_defaults_and_wiring(self):
-        self.assertEqual(NS["UF_DEFAULT_CHAIN_STAB"], {"lut_hf": True, "hf_radius": 2.0, "hf_max": 0.0, "xfade_frames": 4})
+        self.assertEqual(NS["UF_DEFAULT_CHAIN_STAB"], {"lut_hf": True, "hf_radius": 2.0, "hf_max": 0.0, "xfade_frames": 4, "anchor_pull": 0.20})
         self.assertIn("self.chain_overlap_stab = dict(UF_DEFAULT_CHAIN_STAB)", SRC)
         self.assertIn('(getattr(self, "chain_overlap_stab", None) or {}).get("lut_hf")', SRC)     # render_clip tail capture only for lut_hf
         # an explicit false still turns the whole thing off, and the default is only for UltraFrame
@@ -1910,6 +1913,243 @@ class TwoPassGate(unittest.TestCase):
         self.assertIn("self._pih3_clean_context_for_size(previous_latent, (h1, w1), clip_index", body)
         # early stop samples with return_denoised so the 3D upscaler gets the clean x0 estimate
         self.assertIn("return_denoised=early_stop", body)
+
+
+class LongChainAnchor(unittest.TestCase):
+    """Long-chain degradation fixes: explicit smooth_ycbcr mode, clip-1 anchor, shadow-crush guard, chroma-only feedback softening."""
+    OVERLAP = 22
+    BRIGHT = ((0.35, 0.40, 0.55), (0.75, 0.70, 0.85))
+
+    def pair(self, boost=(1.2, 1.1), seed=3):
+        a = _scene(60, *self.BRIGHT, seed=seed)
+        return a, _generator_boost(a[:60].clone(), *boost)
+
+    # -- mode ----------------------------------------------------------------------------------------------------------------
+    def test_mode_none_keeps_the_hf_max_dispatch(self):
+        a, pix = self.pair()
+        smooth = ufo.stabilize_dwd_overlap_frames(pix.clone(), a[-24:], self.OVERLAP, hf_max=0.0)
+        legacy = ufo.stabilize_dwd_overlap_frames(pix.clone(), a[-24:], self.OVERLAP, hf_max=0.35)
+        self.assertEqual(smooth["mode"], "smooth_ycbcr")
+        self.assertNotIn("mode", legacy)
+        self.assertIn("lut", legacy)
+
+    def test_explicit_mode_overrides_hf_max(self):
+        a, pix = self.pair()
+        forced = ufo.stabilize_dwd_overlap_frames(pix.clone(), a[-24:], self.OVERLAP, hf_max=0.35, hf_radius=0.7, mode="smooth_ycbcr")
+        self.assertEqual(forced["mode"], "smooth_ycbcr")
+        self.assertNotIn("lut", forced)
+        legacy = ufo.stabilize_dwd_overlap_frames(pix.clone(), a[-24:], self.OVERLAP, hf_max=0.0, mode="legacy_lut")
+        self.assertIn("lut", legacy)
+        with self.assertRaises(ValueError):
+            ufo.stabilize_dwd_overlap_frames(pix.clone(), a[-24:], self.OVERLAP, mode="nope")
+
+    def test_smooth_mode_with_explicit_hf_max_caps_the_blur_at_smooth_hf_max(self):
+        a = _frames(seed=1)
+        pix = _drift(_frames(seed=1), sharpen=3.0)
+        seen = []
+        real = ufo.fit_hf_attenuation
+        ufo.fit_hf_attenuation = lambda probe, target, hf_radius=0.0, hf_max=0.0: (seen.append(hf_max), real(probe, target, hf_radius, hf_max))[1]
+        try:
+            ufo.stabilize_dwd_overlap_frames(pix.clone(), a[-24:], self.OVERLAP, hf_max=0.10, mode="smooth_ycbcr")
+            ufo.stabilize_dwd_overlap_frames(pix.clone(), a[-24:], self.OVERLAP, hf_max=0.90, mode="smooth_ycbcr")
+            ufo.stabilize_dwd_overlap_frames(pix.clone(), a[-24:], self.OVERLAP, hf_max=0.0, mode="smooth_ycbcr")
+        finally:
+            ufo.fit_hf_attenuation = real
+        self.assertEqual(seen, [0.10, ufo.SMOOTH_HF_MAX, ufo.SMOOTH_HF_MAX])
+
+    def test_forced_overlap_sensor_still_works_in_smooth_mode(self):
+        a, pix = self.pair()
+        info = ufo.stabilize_dwd_overlap_frames(pix.clone(), a[-24:], self.OVERLAP, mode="smooth_ycbcr", force_overlap_sensor=True)
+        self.assertEqual(info["mode"], "overlap_sensor_ycbcr")
+        self.assertTrue(info["lut_skipped"])
+
+    # -- stats / anchor --------------------------------------------------------------------------------------------------------
+    def test_stats_have_the_collapse_indicators(self):
+        dark = torch.full((4, 32, 32, 3), 0.01)
+        st = ufo.compute_body_grade_stats(dark)
+        self.assertEqual(st["blk_frac"], 1.0)
+        bright = ufo.compute_body_grade_stats(_scene(4, *self.BRIGHT, seed=1))
+        self.assertEqual(bright["blk_frac"], 0.0)
+        self.assertGreater(bright["y_p95"], 0.5)
+        self.assertGreater(bright["b_p99"], bright["y_p95"] * 0.8)
+
+    def test_blend_anchor_stats(self):
+        ref = {"ym": 0.50, "ys": 0.20, "cbm": 0.0, "cbs": 0.10, "crm": 0.0, "crs": 0.10, "cb_rms": 0.10, "cr_rms": 0.10,
+               "blk_frac": 0.0, "y_p95": 0.8, "b_p99": 0.9}
+        anchor = {**ref, "ym": 0.55, "ys": 0.30, "cb_rms": 0.20, "cr_rms": 0.05, "blk_frac": 0.01, "y_p95": 0.85}
+        self.assertEqual(ufo.blend_anchor_stats(ref, None), ref)
+        self.assertEqual(ufo.blend_anchor_stats(ref, anchor, pull=0.0), ref)
+        far = {**anchor, "ym": 0.80}
+        self.assertEqual(ufo.blend_anchor_stats(ref, far), ref, "an intentional lighting change is never pulled")
+        self.assertEqual(ufo.blend_anchor_stats(ref, {**anchor, "ym": 0.62}, max_luma_diff=0.12), ref, "at / over the limit")
+        out = ufo.blend_anchor_stats(ref, anchor, pull=0.2)
+        self.assertIsNot(out, ref)
+        self.assertAlmostEqual(out["ym"], 0.8 * 0.50 + 0.2 * 0.55)
+        self.assertAlmostEqual(out["ys"], 0.20 ** 0.8 * 0.30 ** 0.2)                        # log space
+        self.assertAlmostEqual(out["cb_rms"], 0.10 ** 0.8 * 0.20 ** 0.2)
+        self.assertAlmostEqual(out["cr_rms"], 0.10 ** 0.8 * 0.05 ** 0.2)
+        self.assertAlmostEqual(out["blk_frac"], 0.2 * 0.01)
+        self.assertEqual(ref["ym"], 0.50, "the input is never mutated")
+
+    def test_collapsed_reference_gets_a_stronger_pull(self):
+        anchor = {"ym": 0.50, "ys": 0.25, "cbm": 0.0, "cbs": 0.1, "crm": 0.0, "crs": 0.1, "cb_rms": 0.1, "cr_rms": 0.1, "blk_frac": 0.0, "y_p95": 0.85, "b_p99": 0.9}
+        healthy = {**anchor, "ym": 0.46, "ys": 0.20}
+        crushed = {**healthy, "blk_frac": 0.20}                                              # shadow crush
+        washed = {**healthy, "y_p95": 0.60}                                                  # highlight collapse
+        base = ufo.blend_anchor_stats(healthy, anchor, pull=0.2)["ys"]
+        for bad in (crushed, washed):
+            out = ufo.blend_anchor_stats(bad, anchor, pull=0.2)
+            self.assertAlmostEqual(out["ys"], 0.20 ** 0.6 * 0.25 ** 0.4, msg="pull doubled to 0.4")
+            self.assertGreater(abs(out["ys"] - 0.20), abs(base - 0.20))
+        self.assertAlmostEqual(ufo.blend_anchor_stats(crushed, anchor, pull=0.4)["ym"], 0.55 * 0.46 + 0.45 * 0.50, msg="capped at 0.45")
+
+    def test_maybe_update_anchor(self):
+        anchor = {"ym": 0.30, "blk_frac": 0.02, "y_p95": 0.6}
+        self.assertEqual(ufo.maybe_update_anchor(None, anchor), anchor)
+        self.assertEqual(ufo.maybe_update_anchor(anchor, None), anchor)
+        same = {"ym": 0.34, "blk_frac": 0.02, "y_p95": 0.62}
+        self.assertIs(ufo.maybe_update_anchor(anchor, same), anchor, "no lighting jump: the anchor stays on clip 1")
+        bright = {"ym": 0.65, "blk_frac": 0.01, "y_p95": 0.9}
+        self.assertIs(ufo.maybe_update_anchor(anchor, bright), bright, "a deliberate lighting change re-anchors")
+        crushed = {"ym": 0.65, "blk_frac": 0.30, "y_p95": 0.9}
+        self.assertIs(ufo.maybe_update_anchor(anchor, crushed), anchor, "never onto a shadow-crushed clip")
+        collapsed = {"ym": 0.10, "blk_frac": 0.02, "y_p95": 0.30}
+        self.assertIs(ufo.maybe_update_anchor(anchor, collapsed), anchor, "never onto a highlight-collapsed clip")
+
+    # -- stabilizer with an anchor ---------------------------------------------------------------------------------------------
+    def test_anchor_pull_moves_a_drifted_join_toward_clip_one(self):
+        a = _scene(60, *self.BRIGHT, seed=3)
+        drifted_prev = _generator_boost(a.clone(), 0.80, 0.85)               # the previous clip already lost chroma + contrast
+        anchor = ufo.compute_body_grade_stats(a)
+        nxt = drifted_prev.clone()
+        plain = nxt.clone()
+        ufo.stabilize_dwd_overlap_frames(plain, drifted_prev[-24:], self.OVERLAP, mode="smooth_ycbcr")
+        pulled = nxt.clone()
+        info = ufo.stabilize_dwd_overlap_frames(pulled, drifted_prev[-24:], self.OVERLAP, mode="smooth_ycbcr", anchor_stats=anchor, anchor_pull=0.3)
+        self.assertTrue(info["anchor_blended"])
+        target = anchor["cb_rms"]
+        d_plain = abs(ufo.compute_body_grade_stats(plain[self.OVERLAP:])["cb_rms"] - target)
+        d_pulled = abs(ufo.compute_body_grade_stats(pulled[self.OVERLAP:])["cb_rms"] - target)
+        self.assertLess(d_pulled, d_plain)
+
+    def test_anchor_is_ignored_across_a_lighting_change_and_when_pull_is_zero(self):
+        a = _scene(60, *self.BRIGHT, seed=3)
+        dark_anchor = ufo.compute_body_grade_stats(_scene(60, (0.05, 0.05, 0.08), (0.15, 0.12, 0.2), seed=4))
+        base = _generator_boost(a.clone(), 1.1, 1.05)
+        ref_pix = base.clone()
+        ufo.stabilize_dwd_overlap_frames(ref_pix, a[-24:], self.OVERLAP, mode="smooth_ycbcr")
+        for kw in ({"anchor_stats": dark_anchor, "anchor_pull": 0.3}, {"anchor_stats": ufo.compute_body_grade_stats(a), "anchor_pull": 0.0}):
+            got = base.clone()
+            info = ufo.stabilize_dwd_overlap_frames(got, a[-24:], self.OVERLAP, mode="smooth_ycbcr", **kw)
+            self.assertTrue(torch.allclose(got, ref_pix, atol=1e-6), kw["anchor_pull"])
+            self.assertFalse(info.get("anchor_blended", False))
+
+    def test_shadow_crush_guard_never_darkens_further(self):
+        anchor = {"ym": 0.50, "ys": 0.25, "cbm": 0.0, "cbs": 0.1, "crm": 0.0, "crs": 0.1, "cb_rms": 0.1, "cr_rms": 0.1, "blk_frac": 0.0, "y_p95": 0.9, "b_p99": 0.9}
+        crushed = {**anchor, "ym": 0.40, "blk_frac": 0.2}
+        self.assertEqual(ufo._crush_max_gamma(crushed, anchor), 1.0)
+        self.assertIsNone(ufo._crush_max_gamma({**crushed, "blk_frac": 0.03}, anchor))
+        self.assertIsNone(ufo._crush_max_gamma({**crushed, "ym": 0.60}, anchor), "a brighter-than-anchor clip is not crushed")
+        self.assertIsNone(ufo._crush_max_gamma(crushed, None))
+        frames = _scene(6, (0.3, 0.3, 0.3), (0.6, 0.6, 0.6), seed=1)
+        src = ufo.compute_body_grade_stats(frames)
+        want_dark = {**src, "ym": src["ym"] * 0.6}                                           # asks for a darker picture: gamma > 1
+        free, capped = frames.clone(), frames.clone()
+        p_free = ufo._apply_ycbcr_grade_inplace(free, src, want_dark, frames, chroma_str=0.0, luma_str=1.0)
+        p_cap = ufo._apply_ycbcr_grade_inplace(capped, src, want_dark, frames, chroma_str=0.0, luma_str=1.0, max_gamma=1.0)
+        self.assertGreater(p_free["gamma"], 1.0)
+        self.assertEqual(p_cap["gamma"], 1.0)
+        self.assertGreaterEqual(float(capped.mean()), float(free.mean()))
+
+    def test_cut_join_with_anchor_runs_a_bounded_second_pass_only_on_drift(self):
+        scene_a = _scene(60, *self.BRIGHT, seed=3)
+        anchor = ufo.compute_body_grade_stats(scene_a)
+        # a hard cut to a DIFFERENT bright scene whose contrast / chroma collapsed compared to the anchor
+        body = _generator_boost(_scene(60 - self.OVERLAP, *self.BRIGHT, seed=9), 0.6, 0.6)
+        ovl = _generator_boost(scene_a[:self.OVERLAP].clone(), 1.0, 1.0)
+        cut = torch.cat([ovl, body])
+        tail = scene_a[-(self.OVERLAP + 2):].clone()
+        info = ufo.stabilize_dwd_overlap_frames(cut.clone(), tail, self.OVERLAP, mode="smooth_ycbcr", anchor_stats=anchor, anchor_pull=0.3,
+                                                force_overlap_sensor=True)
+        self.assertEqual(info["mode"], "overlap_sensor_ycbcr")
+        self.assertTrue(info.get("anchor_pulled"), info)
+        no_anchor = ufo.stabilize_dwd_overlap_frames(cut.clone(), tail, self.OVERLAP, mode="smooth_ycbcr", force_overlap_sensor=True)
+        self.assertNotIn("anchor_pulled", no_anchor)
+        # an anchor from another lighting regime leaves the cut alone
+        dark = ufo.compute_body_grade_stats(_scene(60, (0.03, 0.03, 0.05), (0.10, 0.1, 0.12), seed=1))
+        far = ufo.stabilize_dwd_overlap_frames(cut.clone(), tail, self.OVERLAP, mode="smooth_ycbcr", anchor_stats=dark, anchor_pull=0.3,
+                                               force_overlap_sensor=True)
+        self.assertNotIn("anchor_pulled", far)
+
+    # -- chroma-only feedback softening ----------------------------------------------------------------------------------------
+    def test_soften_feedback_ref_without_chroma_args_is_unchanged(self):
+        img = _frames(t=3, seed=1, tex_amp=0.5)
+        self.assertTrue(torch.equal(ufo.soften_feedback_ref(img, 0.6, 0.25), ufo.soften_feedback_ref(img, 0.6, 0.25, chroma_radius=0.0, chroma_alpha=0.0)))
+        self.assertTrue(torch.equal(ufo.soften_feedback_ref(img, 0.6, 0.25), ufo.soften_feedback_ref(img, 0.6, 0.25, chroma_radius=2.0, chroma_alpha=0.0)))
+        self.assertTrue(torch.equal(ufo.soften_feedback_ref(img, 0.6, 0.25), ufo.soften_feedback_ref(img, 0.6, 0.25, chroma_radius=0.0, chroma_alpha=0.35)))
+
+    def test_chroma_only_blur_leaves_luma_sharp_and_dissolves_chroma_blotches(self):
+        g = torch.Generator().manual_seed(0)
+        y0 = torch.rand(2, 40, 48, 1, generator=g) * 0.4 + 0.3
+        blotch = (torch.rand(2, 40, 48, 1, generator=g) - 0.5) * 0.2                 # high-frequency chroma noise
+        img = (y0.expand(2, 40, 48, 3) + torch.cat([blotch, -blotch, torch.zeros_like(blotch)], dim=-1)).clamp(0, 1)
+        before = img.clone()
+        out = ufo.soften_feedback_ref(img, radius=0.6, alpha=0.0, chroma_radius=2.0, chroma_alpha=0.5)   # chroma step alone
+        self.assertTrue(torch.equal(img, before), "the input is never mutated")
+        self.assertEqual((out.shape, out.dtype, out.device), (img.shape, img.dtype, img.device))
+        self.assertTrue(bool(((out >= 0) & (out <= 1)).all()))
+        y_in, cb_in, cr_in = ufo._rgb_to_ycbcr(img)
+        y_out, cb_out, cr_out = ufo._rgb_to_ycbcr(out)
+        self.assertLess(float((y_out - y_in).abs().max()), 0.02, "luma stays sharp (only the clamp rounds it)")
+        self.assertLess(float(cb_out.std()), 0.8 * float(cb_in.std()))
+        self.assertLess(float(cr_out.std()), 0.8 * float(cr_in.std()))
+        both = ufo.soften_feedback_ref(img, radius=0.6, alpha=0.25, chroma_radius=2.0, chroma_alpha=0.35)
+        self.assertLess(ufo.lap_variance(both), ufo.lap_variance(img))
+        three = ufo.soften_feedback_ref(img[0], radius=0.6, alpha=0.25, chroma_radius=2.0, chroma_alpha=0.35)
+        self.assertEqual(three.shape, img[0].shape)
+
+
+    # -- engine wiring ---------------------------------------------------------------------------------------------------------
+    def engine(self, cfg):
+        tree = ast.parse(SRC)
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MasterEngine")
+        fns = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_stabilize_dwd_pixels"]
+        self.kw, self.updates = [], []
+        fake = types.SimpleNamespace(
+            compute_body_grade_stats=lambda frames: {"ym": 0.5, "n": int(frames.shape[0])},
+            stabilize_dwd_overlap_frames=lambda *a, **k: (self.kw.append(k), {"applied": True, "mode": "smooth_ycbcr"})[1],
+            maybe_update_anchor=lambda anchor, clip: (self.updates.append((anchor, clip)), clip)[1],
+            tail_floor_lap_v=lambda f: 1.0)
+        ns = {"_LOG": logging.getLogger("t"), "uf_overlap": fake}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=fns, type_ignores=[])), "pdd_pure_engine.py", "exec"), ns)
+        eng = types.SimpleNamespace(chain_overlap_stab=cfg, _uf_overlap=22, _uf_prev_tail=torch.zeros(24, 8, 8, 3), _uf_floor_lap_v=None,
+                                    _uf_ctx_tail=None, _uf_ctx_truncated=False, _uf_anchor_stats=None)
+        eng.stab = types.MethodType(ns["_stabilize_dwd_pixels"], eng)
+        return eng
+
+    def test_engine_records_the_anchor_on_clip_one_and_forwards_mode_and_pull(self):
+        cfg = {"lut_hf": True, "hf_radius": 0.7, "hf_max": 0.0, "xfade_frames": 4, "mode": "smooth_ycbcr", "anchor_pull": 0.2}
+        eng = self.engine(cfg)
+        self.assertIsNone(eng.stab(torch.rand(40, 8, 8, 3), 0))
+        self.assertEqual(eng._uf_anchor_stats, {"ym": 0.5, "n": 40}, "recorded from clip 1's pixels even without a blur floor")
+        eng.stab(torch.rand(40, 8, 8, 3), 1)
+        self.assertEqual(self.kw[0]["mode"], "smooth_ycbcr")
+        self.assertEqual(self.kw[0]["anchor_pull"], 0.2)
+        self.assertEqual(self.kw[0]["anchor_stats"], {"ym": 0.5, "n": 40})
+        self.assertEqual(self.updates[0][0], {"ym": 0.5, "n": 40})
+        self.assertEqual(self.updates[0][1]["n"], 40 - 22, "the updated anchor is computed from the stabilized body pixels[overlap:]")
+
+    def test_engine_defaults_leave_old_configs_unchanged(self):
+        eng = self.engine({"lut_hf": True, "hf_radius": 0.85, "hf_max": 0.35, "xfade_frames": 4})
+        eng.stab(torch.rand(40, 8, 8, 3), 0)
+        eng.stab(torch.rand(40, 8, 8, 3), 1)
+        self.assertIsNone(self.kw[0]["mode"])
+        self.assertEqual(self.kw[0]["anchor_pull"], 0.0)
+
+    def test_engine_source_wiring(self):
+        self.assertIn("self._uf_anchor_stats = None", SRC)
+        self.assertIn("uf_overlap.soften_feedback_ref(memory_frame, radius=0.6, alpha=0.25, chroma_radius=2.0, chroma_alpha=0.35)", SRC)
+        self.assertIn("uf_overlap.soften_feedback_ref(last_frame_guide, radius=0.6, alpha=0.25, chroma_radius=2.0, chroma_alpha=0.35)", SRC)
 
 
 if __name__ == "__main__":

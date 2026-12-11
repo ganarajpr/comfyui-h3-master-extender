@@ -1189,13 +1189,13 @@ class MasterNodeWithTela(unittest.TestCase):
         argv = self.calls()[0]["argv"]
         self.assertEqual(argv[argv.index("--pih3-f1-audio") + 1], "on")
         self.assertEqual((argv[argv.index("--crf") + 1], argv[argv.index("--pix-fmt") + 1]), ("16", "yuv420p"))
-        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "f1"])
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "f1", "fold:0.96,0.0,0.96"])
         self.assertEqual(self.cache_manifest(handle)["segments"][0]["frames"], 124)
 
     def test_two_step_pih3_has_no_f1_flag_and_the_old_signature(self):
         handle, *_ = self.run_extend(self.clips(1), pih3_steps=2)
         self.assertNotIn("--pih3-f1-audio", self.calls()[0]["argv"])
-        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8"])
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "fold:0.96,0.0,0.96"])
 
     def test_serve_is_used_when_enabled_and_the_cli_when_it_cannot_start(self):
         with mock.patch.dict(os.environ, {"TELA_SERVE": "1", "TELA_SERVE_URL": "http://127.0.0.1:1"}), \
@@ -1229,7 +1229,7 @@ class MasterNodeWithTela(unittest.TestCase):
         manifest = self.cache_manifest(handle)
         self.assertEqual([s["source"] for s in manifest["segments"]], ["tela"] * 3)
         self.assertEqual([s["frames"] for s in manifest["segments"]], [124, 124, 124])
-        self.assertEqual(manifest["render_backend"], ["tela", "fp8"])
+        self.assertEqual(manifest["render_backend"], ["tela", "fp8", "fold:0.96,0.0,0.96"])
         self.assertEqual(len([f for f in manifest["clip_fingerprints"] if f]), 3)
         self.assertFalse(handle["stop"])
         self.assertEqual(handle["run_mode"], "full_batch")
@@ -1311,10 +1311,11 @@ class MasterNodeWithTela(unittest.TestCase):
 
     def test_changing_spectral_tracing_re_renders(self):
         clips = self.clips(2)
-        self.run_extend(clips, tela_spectral_trace="off")
-        self.run_extend(clips, tela_spectral_trace="balanced (1.4x)")
+        # spectral tracing is off under 3 steps (effective_spectral_trace), so this needs a 4-step run
+        self.run_extend(clips, tela_spectral_trace="off", pih3_steps=4)
+        self.run_extend(clips, tela_spectral_trace="balanced (1.4x)", pih3_steps=4)
         self.assertEqual(len(self.calls()), 2, "tela_spectral_trace is part of the cache key")
-        self.run_extend(clips, tela_spectral_trace="balanced (1.4x)")
+        self.run_extend(clips, tela_spectral_trace="balanced (1.4x)", pih3_steps=4)
         self.assertEqual(len(self.calls()), 2)
         argv = self.calls()[-1]["argv"]
         self.assertEqual(argv[argv.index("--spectral-schedule") + 1], "0.65@0,1.0@2")
@@ -1382,7 +1383,7 @@ class MasterNodeWithTela(unittest.TestCase):
         loras = [argv[i + 1] for i, v in enumerate(argv) if v == "--lora"]
         self.assertEqual(loras, ["none", "/models/loras/h3/style.safetensors:0.8:branch", "/models/loras/a.safetensors:0.5:branch"])
         self.assertLess(argv.index("--lora"), argv.index("--quant"), "LoRAs go right after the mode flags, before quant / spark")
-        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "loras:h3\\style.safetensors:0.8,a.safetensors:0.5"])
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "fold:0.96,0.0,0.96", "loras:h3\\style.safetensors:0.8,a.safetensors:0.5"])
         self.assertTrue(any("forwarding 2 upstream LoRA(s)" in line and "style.safetensors" in line for line in logs.output))
 
     def test_the_serve_request_carries_the_upstream_loras_in_order(self):
@@ -1441,9 +1442,9 @@ class MasterNodeWithTela(unittest.TestCase):
 
     def test_workflow_without_the_new_inputs_defaults_to_tela_fp4(self):
         handle, *_ = self.run_extend(self.clips(1), render_backend=None, tela_attn=None)
-        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4"])
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4", "fold:0.96,0.0,0.96"])
         handle, *_ = self.run_extend(self.clips(1), render_backend="", tela_attn="")
-        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4"])
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4", "fold:0.96,0.0,0.96"])
         self.assertEqual(self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(render_backend="", tela_attn=""), True)
         self.assertIn("render_backend", self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(render_backend="gpu"))
         self.assertIn("tela_attn", self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(tela_attn="fp16"))
@@ -1454,9 +1455,9 @@ class MasterNodeWithTela(unittest.TestCase):
             self.assertIs(validate(tela_spectral_trace=ok), True, repr(ok))
         self.assertIn("tela_spectral_trace", validate(tela_spectral_trace="turbo"))
         handle, *_ = self.run_extend(self.clips(1), tela_spectral_trace=None)
-        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4"])
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "fold:0.96,0.0,0.96"])
         handle, *_ = self.run_extend(self.clips(1), tela_spectral_trace="")
-        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4"])
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "fold:0.96,0.0,0.96"])
 
     def test_spectral_trace_input_order(self):
         keys = list(self.master.MiniMaxH3MasterExtender.INPUT_TYPES()["optional"])

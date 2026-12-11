@@ -1106,7 +1106,12 @@ class MiniMaxH3MasterExtender:
                 _write_json_atomic(mp, state)
         manifest = _load_manifest_from_paths(data_path, manifest_path)
         # A chain belongs to one backend (and one tela attention): clips are not mixed across a switch, as the fingerprints already say.
+        try:
+            _fold_opts = json.loads(effective_pih3_adapter_json) if str(effective_pih3_adapter_json or "").strip() else None
+        except ValueError:
+            _fold_opts = None
         chain_backend = tela_engine.backend_signature(use_tela, tela_attn, f1_audio=use_tela and tela_engine.f1_audio_enabled(accel_mode, pih3_steps),
+                                                      dwd_rgb_fold=tela_engine.extract_dwd_rgb_fold(_fold_opts) if use_tela else None,
                                                       upstream_loras=tela_engine.resolve_upstream_loras(prompt, unique_id) if use_tela else (),
                                                       spectral_trace=eff_spectral)
         if (manifest.get("render_backend") or None) != chain_backend:
@@ -1144,7 +1149,8 @@ class MiniMaxH3MasterExtender:
                 size=(w1, h1), data_path=data_path, manifest_path=manifest_path, chain_key=chain_key, export_profile=export_profile,
                 accel_mode=accel_mode, pih3_steps=pih3_steps, turbo_lora=turbo_lora, turbo_lora_strength=turbo_lora_strength, turbo_sampler=turbo_sampler,
                 pdd_nfe=pdd_nfe, sla_enabled=sla_enabled, sparse_method=sparse_method, sla_sparsity=sla_sparsity, tela_attn=tela_attn,
-                tela_spectral_trace=tela_spectral_trace, rewrite_notes=rewrite_notes, semantic_bridge=kwargs.get("semantic_bridge", "none"))
+                tela_spectral_trace=tela_spectral_trace, rewrite_notes=rewrite_notes, semantic_bridge=kwargs.get("semantic_bridge", "none"),
+                sparse_start_percent=sparse_start_percent, recipe_json=effective_pih3_adapter_json)
 
         disk_join = MiniMaxH3MotionContextDiskJoin()
 
@@ -1608,6 +1614,12 @@ class MiniMaxH3MasterExtender:
             engine.keep_dwd_full_u8 = bool(cm_context and str(run_mode) != "clip_by_clip" and i < len(clips) - 1)
             engine.chain_memory_pick = chain_memory_on and i < len(clips) - 1
             motion_context_disk.EARLY_MEMORY_PICK = None
+            # chain_memory picture + 22 frames of motion context already carry the previous clip: also feeding identity_continuity's last frame
+            # would put TWO degraded generation k-1 pictures in the reference slots, so the redundant last_frame_guide is dropped.
+            _lfg_on = bool(identity_continuity and i > 0)
+            if _lfg_on and cm_picture and memory_frame_tensor is not None:
+                _LOG.info("Clip %d: chain_memory picture active — suppressing redundant identity_continuity last_frame_guide to avoid double feedback", i + 1)
+                _lfg_on = False
             # Render clip through Master Engine
             sampled_latent, _ = engine.render_clip(
                 clip_index=i,
@@ -1622,7 +1634,7 @@ class MiniMaxH3MasterExtender:
                 previous_draft=ctx_draft,
                 context_length=str(context_length),
                 audio_context_length=int(audio_context_length),
-                last_frame_guide=last_frame_tensor if (identity_continuity and i > 0) else None,
+                last_frame_guide=last_frame_tensor if _lfg_on else None,
                 memory_frame=memory_frame_tensor if (cm_picture and i > 0) else None,
                 progress_cb=progress_hook,
                 ref_videos=ref_videos,
@@ -1741,7 +1753,7 @@ class MiniMaxH3MasterExtender:
     def _extend_tela(self, *, owner, unique_id, prompt, extra_pnginfo, clips, run_mode, refs, refs_json, ref_videos, ref_video_audios,
                      ref_audios, size, data_path, manifest_path, chain_key, export_profile, accel_mode, pih3_steps, turbo_lora,
                      turbo_lora_strength, turbo_sampler, pdd_nfe, sla_enabled, sparse_method, sla_sparsity, tela_attn, rewrite_notes, semantic_bridge="none",
-                     tela_spectral_trace=tela_engine.DEFAULT_TELA_SPECTRAL):
+                     sparse_start_percent=-1.0, recipe_json="", tela_spectral_trace=tela_engine.DEFAULT_TELA_SPECTRAL):
         """Render the pending clips with the tela CLI and store each as a decoded chain segment (no ComfyUI model is loaded).
 
         The clip loop mirrors the ComfyUI path: a clip rendered from the same inputs is reused, the first miss and everything after it
@@ -1750,10 +1762,19 @@ class MiniMaxH3MasterExtender:
         """
         w, h = size
         f1_audio = tela_engine.f1_audio_enabled(accel_mode, pih3_steps)
+        # The recipe (dropdown or socket; a wired socket never reaches tela, see can_use_tela) says whether the token-gated video MLP and the
+        # RGB fold are wanted; they are only SENT when the running tela reports the capability, so an older tela.exe renders as before.
+        try:
+            recipe_opts = json.loads(recipe_json) if str(recipe_json or "").strip() else None
+        except ValueError:
+            recipe_opts = None
+        chain_stab = tela_engine.tela_chain_stab_enabled(accel_mode)
+        dwd_fold = tela_engine.extract_dwd_rgb_fold(recipe_opts)
         clip_loras_notes = []
         upstream_loras = tela_engine.resolve_upstream_loras(prompt, unique_id, notes=clip_loras_notes)
         eff_spectral = tela_engine.effective_spectral_trace(tela_spectral_trace, accel_mode, pih3_steps=pih3_steps, pdd_nfe=pdd_nfe)
-        backend = tela_engine.backend_signature(True, tela_attn, f1_audio=f1_audio, upstream_loras=upstream_loras, spectral_trace=eff_spectral)
+        backend = tela_engine.backend_signature(True, tela_attn, f1_audio=f1_audio, dwd_rgb_fold=dwd_fold, upstream_loras=upstream_loras,
+                                                spectral_trace=eff_spectral)
         tela_bin = tela_engine.find_tela_bin()
         ffmpeg = motion_context_disk._find_ffmpeg()
         models_root = tela_engine.resolve_comfyui_models_root()
@@ -1858,10 +1879,12 @@ class MiniMaxH3MasterExtender:
                 media = tela_engine.resolve_media_refs(refs_json, ref_videos, ref_video_audios, ref_audios, work / "refs", ffmpeg)
                 flags = (tela_engine.mode_flags(accel_mode, pih3_steps=pih3_steps, turbo_lora=turbo_lora, turbo_lora_strength=turbo_lora_strength,
                                                 turbo_sampler=turbo_sampler, pdd_nfe=pdd_nfe, checkpoint_name=checkpoint, resolve_lora=_resolve_lora_path,
-                                                f1_audio=f1_audio)
+                                                f1_audio=f1_audio,
+                                                video_mlp=tela_engine.video_mlp_enabled(accel_mode, pih3_steps, recipe_opts),
+                                                dwd_rgb_fold=dwd_fold)
                          + tela_engine.upstream_lora_flags(upstream_loras, checkpoint_name=checkpoint, resolve_lora=_resolve_lora_path)
                          + tela_engine.quant_flags(checkpoint, models_root, tela_attn, text_encoder)
-                         + tela_engine.spark_flags(sla_enabled, sparse_method, sla_sparsity)
+                         + tela_engine.spark_flags(sla_enabled, sparse_method, sla_sparsity, sparse_start_percent)
                          + tela_engine.spectral_flags(tela_spectral_trace, accel_mode, pih3_steps=pih3_steps, pdd_nfe=pdd_nfe))
                 first_frame_png = None
                 if pending_start > 0:
@@ -1881,7 +1904,7 @@ class MiniMaxH3MasterExtender:
                 results = tela_engine.render_pending_rich(
                     tela_bin, ffmpeg, serve=tela_engine.get_serve_manager() if tela_engine.serve_enabled() else None, jobs=jobs, work_dir=work / "render", models_root=models_root, first_frame_png=first_frame_png,
                     settings={"checkpoint": checkpoint, "width": w, "height": h, "flags": flags, "pictures": list(ref_paths.values()),
-                              "media_refs": media, "text_encoder": text_encoder},
+                              "media_refs": media, "text_encoder": text_encoder, "chain_stab": chain_stab},
                     progress_hook=progress_hook)
                 for job, result in zip(jobs, results):
                     i = job["index"]
