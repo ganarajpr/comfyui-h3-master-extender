@@ -41,6 +41,12 @@ BACKEND_COMFYUI = "comfyui"
 RENDER_BACKENDS = [BACKEND_AUTO, BACKEND_TELA, BACKEND_COMFYUI]
 TELA_ATTN_MODES = ["fp4", "fp8", "int8"]
 DEFAULT_TELA_ATTN = "fp4"
+TELA_SPECTRAL_OFF = "off"
+TELA_SPECTRAL_BALANCED = "balanced (1.4x)"
+TELA_SPECTRAL_FAST = "fast (1.75x)"
+TELA_SPECTRAL_ONLINE = "online (auto)"
+TELA_SPECTRAL_MODES = [TELA_SPECTRAL_OFF, TELA_SPECTRAL_BALANCED, TELA_SPECTRAL_FAST, TELA_SPECTRAL_ONLINE]
+DEFAULT_TELA_SPECTRAL = TELA_SPECTRAL_OFF
 
 # Accel-mode / pi-H3 names, repeated here so this module needs no engine import (tests assert they match pdd_pure_engine).
 PIH3_ACCEL_MODE = "pi-H3 (FL2VA adapter)"
@@ -206,39 +212,81 @@ def _lora_is_set(name):
     return isinstance(name, str) and name.strip() not in ("", "none", "None")
 
 
-def has_upstream_active_loras(prompt_graph, unique_id):
-    """``(True, description)`` when LoRAs are stacked upstream of the ``model`` input and would change the render, else ``(False, "")``.
+def _strength(value, default=1.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
-    Looks for an LTX_lora_loader with an enabled, non-zero entry in ``stack_data`` and for LoraLoader / LoraLoaderModelOnly with a
-    LoRA and a non-zero strength. tela is given only the run's own LoRA, so these would be silently dropped.
+
+def _ltx_stack(inputs):
+    stack = inputs.get("stack_data")
+    if isinstance(stack, str):
+        try:
+            stack = json.loads(stack)
+        except ValueError:
+            stack = []
+    return [item for item in stack if isinstance(item, dict)] if isinstance(stack, list) else []
+
+
+def resolve_upstream_loras(prompt_graph, unique_id, notes=None):
+    """The active LoRAs stacked upstream of the Master Extender's ``model`` input, as ``[(lora_name, strength), ...]`` in application order.
+
+    Application order = nearest the UNETLoader first, then each downstream loader toward the Master Extender, and top to bottom
+    inside one LTX_lora_loader ``stack_data``. Kept: LTX_lora_loader entries that are enabled (default on), name a LoRA and have a
+    non-zero strength; LoraLoader / LoraLoaderModelOnly with a LoRA and a non-zero ``strength_model``. A switch with a boolean
+    ``switch`` follows only its active branch. ``notes`` (a list) collects one line per LoraLoader whose ``strength_clip`` is
+    non-zero: tela applies a LoRA to the DiT only.
     """
-    for node in _upstream_nodes(prompt_graph, unique_id, "model"):
+    graph = prompt_graph if isinstance(prompt_graph, dict) else {}
+    start = (graph.get(str(unique_id)) or {}).get("inputs", {}).get("model")
+    seen, found = set(), []
+
+    def walk(link):
+        if not _is_link(link) or str(link[0]) in seen:
+            return
+        seen.add(str(link[0]))
+        node = graph.get(str(link[0]))
+        if not isinstance(node, dict):
+            return
         inputs = node.get("inputs") or {}
         kind = node.get("class_type")
-        if kind == "LTX_lora_loader":
-            stack = inputs.get("stack_data")
-            if isinstance(stack, str):
-                try:
-                    stack = json.loads(stack)
-                except ValueError:
-                    stack = []
-            for item in stack if isinstance(stack, list) else []:
-                if not isinstance(item, dict) or not item.get("enabled", True) or not _lora_is_set(item.get("lora")):
-                    continue
-                try:
-                    strength = float(item.get("strength", 1.0))
-                except (TypeError, ValueError):
-                    strength = 1.0
-                if strength != 0.0:
-                    return True, f"LTX_lora_loader: {item['lora']}"
-        elif kind in ("LoraLoader", "LoraLoaderModelOnly") and _lora_is_set(inputs.get("lora_name")):
-            try:
-                strength = float(inputs.get("strength_model", 1.0))
-            except (TypeError, ValueError):
-                strength = 1.0
-            if strength != 0.0:
-                return True, f"{kind}: {inputs['lora_name']}"
-    return False, ""
+        if kind in ("LTX_lora_loader", "LoraLoader", "LoraLoaderModelOnly"):
+            walk(inputs.get("model"))
+            if kind == "LTX_lora_loader":
+                for item in _ltx_stack(inputs):
+                    if item.get("enabled", True) and _lora_is_set(item.get("lora")) and _strength(item.get("strength")) != 0.0:
+                        found.append((item["lora"], _strength(item.get("strength"))))
+            elif _lora_is_set(inputs.get("lora_name")) and _strength(inputs.get("strength_model")) != 0.0:
+                found.append((inputs["lora_name"], _strength(inputs.get("strength_model"))))
+                if kind == "LoraLoader" and notes is not None and _strength(inputs.get("strength_clip"), 0.0) != 0.0:
+                    notes.append(f"LoraLoader {inputs['lora_name']}: strength_clip {_strength(inputs.get('strength_clip'), 0.0)} is ignored, "
+                                 "tela applies LoRAs to the diffusion model only")
+            return
+        if isinstance(inputs.get("switch"), bool):
+            order = ["on_true" if inputs["switch"] else "on_false"]       # a known switch: the active branch only
+        else:
+            order = [k for k in ("model", "on_true", "on_false", "input", "inputs") if k in inputs]
+            order += [k for k in inputs if k not in order and k != "clip"]
+        for key in order:
+            walk(inputs.get(key))
+
+    walk(start)
+    return found
+
+
+def unsupported_upstream_loras(prompt_graph, unique_id):
+    """``(True, description)`` when an active upstream LoRA is not a ``.safetensors`` file (tela cannot load a .pt / .ckpt), else ``(False, "")``."""
+    bad = [name for name, _ in resolve_upstream_loras(prompt_graph, unique_id) if not str(name).lower().endswith(".safetensors")]
+    return (True, ", ".join(bad)) if bad else (False, "")
+
+
+def has_upstream_active_loras(prompt_graph, unique_id):
+    """``(True, description)`` when any active LoRA is stacked upstream of the ``model`` input, else ``(False, "")`` (see resolve_upstream_loras)."""
+    loras = resolve_upstream_loras(prompt_graph, unique_id)
+    if not loras:
+        return False, ""
+    return True, ", ".join(name for name, _ in loras)
 
 
 def text_quant(models_root, text_encoder_name=None):
@@ -324,8 +372,15 @@ def can_use_tela(accel_mode, pass2_enabled, pass2_engine, pih3_version, pass1_st
     if int(audio_refine_steps or 0) > 0:
         return False, "audio refine is not supported by tela"
     # semantic_bridge is accepted for compatibility but never blocks: new nodes default to the BUNNY adapter, tela just does not apply it.
-    if upstream_loras:
-        return False, "upstream LoRA stack is not forwarded to tela (" + str(upstream_loras) + ")"
+    if isinstance(upstream_loras, str):
+        if upstream_loras:
+            return False, "upstream LoRA stack is not forwarded to tela (" + upstream_loras + ")"
+    else:
+        # a list of (name, strength): .safetensors LoRAs are forwarded with --lora; anything else tela cannot load
+        for entry in upstream_loras or ():
+            name = entry[0] if isinstance(entry, (list, tuple)) else entry
+            if not str(name).lower().endswith(".safetensors"):
+                return False, f"upstream LoRA '{name}' is not a .safetensors file, which tela cannot load (upstream LoRA stack is not forwarded)"
     if _num(pass1_cfg, 1.0) > 1.0 + 1e-6:
         return False, "pass1_cfg above 1 (CFG runs) is not supported by tela"
     for number, clip in enumerate(clips or [], 1):
@@ -395,7 +450,43 @@ def f1_audio_enabled(accel_mode, pih3_steps, env=None):
         return False
 
 
-def backend_signature(used_tela, tela_attn, f1_audio=False):
+def effective_spectral_trace(tela_spectral_trace, accel_mode, *, pih3_steps=4, pdd_nfe=4):
+    """The Spectral Tracing mode a run really uses: unknown / empty -> off, and off under 3 steps (no room for coarse + full steps)."""
+    mode = tela_spectral_trace if tela_spectral_trace in TELA_SPECTRAL_MODES else TELA_SPECTRAL_OFF
+    try:
+        steps = int(pih3_steps) if accel_mode == PIH3_ACCEL_MODE else int(float(pdd_nfe))
+    except (TypeError, ValueError):
+        return TELA_SPECTRAL_OFF
+    return TELA_SPECTRAL_OFF if steps < 3 else mode
+
+
+def spectral_flags(tela_spectral_trace, accel_mode, *, pih3_steps=4, pdd_nfe=4):
+    """tela's ``--spectral-*`` flags. ``off`` is passed explicitly so a persistent ``tela serve`` never keeps a previous run's setting."""
+    mode = effective_spectral_trace(tela_spectral_trace, accel_mode, pih3_steps=pih3_steps, pdd_nfe=pdd_nfe)
+    if mode == TELA_SPECTRAL_OFF:
+        return ["--spectral-trace", "off"]
+    if mode == TELA_SPECTRAL_ONLINE:
+        # the calibration file is auto-discovered in tela's model roots (--spectral-calib is denied over HTTP)
+        return ["--spectral-trace", "on", "--spectral-delta", "0.01"]
+    steps = int(pih3_steps) if accel_mode == PIH3_ACCEL_MODE else int(float(pdd_nfe))
+    if mode == TELA_SPECTRAL_BALANCED:
+        if steps == 3:
+            schedule = "0.65@0,1.0@1"
+        elif steps == 4:
+            schedule = "0.65@0,1.0@2"
+        else:
+            schedule = f"0.65@0,0.82@{steps // 3},1.0@{steps // 2}"
+    else:
+        if steps == 3:
+            schedule = "0.65@0,1.0@2"
+        elif steps == 4:
+            schedule = "0.65@0,1.0@3"
+        else:
+            schedule = f"0.65@0,1.0@{max(1, (steps * 3) // 4)}"
+    return ["--spectral-trace", "fixed", "--spectral-schedule", schedule]
+
+
+def backend_signature(used_tela, tela_attn, f1_audio=False, upstream_loras=(), spectral_trace=TELA_SPECTRAL_OFF):
     """What a clip fingerprint records about the backend: None for ComfyUI (so old caches keep their fingerprints).
 
     ``f1_audio`` appends ``"f1"``: clips rendered with the F1 audio fix get a different chain from those without it.
@@ -405,6 +496,12 @@ def backend_signature(used_tela, tela_attn, f1_audio=False):
     signature = ["tela", tela_attn if tela_attn in TELA_ATTN_MODES else DEFAULT_TELA_ATTN]
     if f1_audio:
         signature.append("f1")
+    if upstream_loras:
+        # only when LoRAs are forwarded, so every no-LoRA cache keeps its fingerprint
+        signature.append("loras:" + ",".join(f"{name}:{_fmt_float(strength)}" for name, strength in upstream_loras))
+    if spectral_trace and spectral_trace != TELA_SPECTRAL_OFF:
+        # only when enabled, so every spectral-off cache keeps its fingerprint
+        signature.append(f"spectral:{spectral_trace}")
     return signature
 
 
@@ -432,6 +529,19 @@ def mode_flags(accel_mode, *, pih3_steps=2, turbo_lora="none", turbo_lora_streng
     lora = resolve_lora(turbo_lora) if resolve_lora else str(turbo_lora)
     return ["--lora", f"{lora}:{_fmt_float(turbo_lora_strength)}:{lora_apply_mode(checkpoint_name)}",
             "--sampler", SAMPLER_MAP[turbo_sampler], "--steps", str(int(float(pdd_nfe))), "--cfg", "1.0"]
+
+
+def upstream_lora_flags(upstream_loras, *, checkpoint_name=FALLBACK_CHECKPOINT, resolve_lora=None):
+    """``--lora path:strength:mode`` for each upstream ``(name, strength)``, in order.
+
+    Append right after ``mode_flags``: pi-H3's ``--lora none`` clears first, a Turbo / AnyFlow LoRA stays and the upstream ones stack after it.
+    """
+    mode = lora_apply_mode(checkpoint_name)
+    flags = []
+    for name, strength in upstream_loras or ():
+        path = resolve_lora(name) if resolve_lora else str(name)
+        flags += ["--lora", f"{path}:{_fmt_float(strength)}:{mode}"]
+    return flags
 
 
 def quant_flags(checkpoint_name, models_root, tela_attn, text_encoder=None):
@@ -1415,7 +1525,7 @@ def install_free_memory_hook():
 
 def _loggable_flags(flags):
     """The flags with the long adapter / LoRA paths shortened to file names (no prompt is ever in them)."""
-    return " ".join(Path(f).name if (":" in f or f.endswith(".safetensors")) and ("/" in f or "\\" in f) else f for f in flags)
+    return " ".join(re.split(r"[\\/]", f)[-1] if (":" in f or f.endswith(".safetensors")) and ("/" in f or "\\" in f) else f for f in flags)
 
 
 def new_work_dir(root):

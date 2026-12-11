@@ -390,11 +390,16 @@ console.log("legacy HyperFlow layout migration ok");
     for (const v of RENDER_BACKENDS) assert.equal(renderBackendValue(v, RENDER_BACKENDS), v);
     for (const v of TELA_ATTN_MODES) assert.equal(telaAttnValue(v, TELA_ATTN_MODES), v);
     assert.equal(renderBackendValue("tela", ["comfyui"]), "auto (tela)", "a value the node does not offer falls back");
+    const { telaSpectralTraceValue, TELA_SPECTRAL_MODES } = await import("../web/widget_migration.js");
+    assert.deepEqual(TELA_SPECTRAL_MODES, ["off", "balanced (1.4x)", "fast (1.75x)", "online (auto)"]);
+    for (const v of ["", undefined, null, 7, true, "nonsense", {}, "balanced"]) assert.equal(telaSpectralTraceValue(v), "off", `tela_spectral_trace ${JSON.stringify(v)}`);
+    for (const v of TELA_SPECTRAL_MODES) assert.equal(telaSpectralTraceValue(v, TELA_SPECTRAL_MODES), v);
+    assert.equal(telaSpectralTraceValue("fast (1.75x)", ["off"]), "off", "a value the node does not offer falls back");
     // no saved example workflow loses a widget value to the new inputs: they are not in any saved node, so they are filled from the defaults
     for (const file of workflows) {
         const node = JSON.parse(fs.readFileSync(new URL(`../example_workflows/${file}`, import.meta.url), "utf8")).nodes.find(n => n.type === "MiniMaxH3MasterExtender");
         const names = node.inputs.filter(i => i.widget).map(i => i.name);
-        assert(!names.includes("render_backend") && !names.includes("tela_attn"), `${file}: predates the tela inputs`);
+        assert(!names.includes("render_backend") && !names.includes("tela_attn") && !names.includes("tela_spectral_trace"), `${file}: predates the tela inputs`);
         assert.equal(names.length + 1, node.widgets_values.length, `${file}: saved widget values line up with the saved inputs`);
     }
 }

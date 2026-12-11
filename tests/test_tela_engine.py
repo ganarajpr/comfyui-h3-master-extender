@@ -164,6 +164,58 @@ class Discovery(unittest.TestCase):
         self.assertFalse(te.has_upstream_active_loras(graph({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["0", 0], "lora_name": "x", "strength_model": 0}}), "9")[0])
         self.assertFalse(te.has_upstream_active_loras(graph({"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["0", 0], "lora_name": "none", "strength_model": 1}}), "9")[0])
 
+    def test_resolve_upstream_loras(self):
+        def g(*nodes):
+            """a chain UNET(0) -> nodes[0] (id 1) -> nodes[1] (id 2) ... -> Master Extender (id 9)"""
+            graph = {"0": {"class_type": "UNETLoader", "inputs": {"unet_name": "u"}}}
+            previous = "0"
+            for n, node in enumerate(nodes, 1):
+                graph[str(n)] = {"class_type": node[0], "inputs": {"model": [previous, 0], **node[1]}}
+                previous = str(n)
+            graph["9"] = {"class_type": "MiniMaxH3MasterExtender", "inputs": {"model": [previous, 0]}}
+            return graph
+        ltx = lambda stack, as_str=True: ("LTX_lora_loader", {"stack_data": json.dumps(stack) if as_str else stack})
+        loader = lambda name, m=1.0, c=0.0: ("LoraLoader", {"lora_name": name, "strength_model": m, "strength_clip": c})
+        only = lambda name, m=1.0: ("LoraLoaderModelOnly", {"lora_name": name, "strength_model": m})
+        resolve = te.resolve_upstream_loras
+        self.assertEqual(resolve(g(), "9"), [])
+        self.assertEqual(resolve({}, "9"), [])
+        # LTX_lora_loader: stack order, enabled / zero strength / none dropped, strength defaults 1.0, list or JSON string
+        stack = [{"lora": "a.safetensors", "strength": 0.8}, {"lora": "off.safetensors", "enabled": False}, {"lora": "none"},
+                 {"lora": "zero.safetensors", "strength": 0}, {"lora": "b.safetensors"}, {"lora": "c.safetensors", "strength": -0.5, "enabled": True}]
+        want = [("a.safetensors", 0.8), ("b.safetensors", 1.0), ("c.safetensors", -0.5)]
+        self.assertEqual(resolve(g(ltx(stack)), "9"), want)
+        self.assertEqual(resolve(g(ltx(stack, as_str=False)), "9"), want)
+        self.assertEqual(resolve(g(("LTX_lora_loader", {"stack_data": "not json"})), "9"), [])
+        # LoraLoader / LoraLoaderModelOnly
+        self.assertEqual(resolve(g(loader("x.safetensors", 0.7)), "9"), [("x.safetensors", 0.7)])
+        self.assertEqual(resolve(g(only("y.safetensors")), "9"), [("y.safetensors", 1.0)])
+        self.assertEqual(resolve(g(only("y.safetensors", 0), loader("none")), "9"), [])
+        # chained loaders: nearest the UNET first, the loader next to the Master Extender last
+        self.assertEqual(resolve(g(only("first.safetensors", 0.5), ltx([{"lora": "s1.safetensors", "strength": 0.1}, {"lora": "s2.safetensors", "strength": 0.2}]),
+                                   loader("last.safetensors", 0.9)), "9"),
+                         [("first.safetensors", 0.5), ("s1.safetensors", 0.1), ("s2.safetensors", 0.2), ("last.safetensors", 0.9)])
+        # strength_clip is reported, not forwarded
+        notes = []
+        self.assertEqual(resolve(g(loader("x.safetensors", 1.0, 0.6), only("z.safetensors")), "9", notes=notes), [("x.safetensors", 1.0), ("z.safetensors", 1.0)])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("strength_clip", notes[0])
+        self.assertIn("x.safetensors", notes[0])
+        # switches: a boolean switch follows its active branch only
+        graph = g(only("base.safetensors"))
+        graph["7"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "true.safetensors", "strength_model": 1}}
+        graph["8"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "false.safetensors", "strength_model": 1}}
+        graph["6"] = {"class_type": "ComfySwitchNode", "inputs": {"switch": True, "on_true": ["7", 0], "on_false": ["8", 0]}}
+        graph["9"]["inputs"]["model"] = ["6", 0]
+        self.assertEqual(resolve(graph, "9"), [("base.safetensors", 1.0), ("true.safetensors", 1.0)])
+        graph["6"]["inputs"]["switch"] = False
+        self.assertEqual(resolve(graph, "9"), [("base.safetensors", 1.0), ("false.safetensors", 1.0)])
+        # the legacy helpers delegate
+        self.assertEqual(te.has_upstream_active_loras(g(only("a.safetensors"), only("b.safetensors")), "9"), (True, "a.safetensors, b.safetensors"))
+        self.assertEqual(te.unsupported_upstream_loras(g(only("a.safetensors"), only("b.safetensors")), "9"), (False, ""))
+        self.assertEqual(te.unsupported_upstream_loras(g(only("a.safetensors"), only("old.PT")), "9"), (True, "old.PT"))
+        self.assertEqual(te.unsupported_upstream_loras(g(only("old.ckpt", 0)), "9"), (False, ""), "an inactive LoRA never blocks")
+
     def test_quant_detection(self):
         self.assertEqual(te.checkpoint_dit_quant("a-nvfp4.safetensors"), "nvfp4")
         self.assertEqual(te.checkpoint_dit_quant("h3\\a-int4.safetensors"), "w4a8")
@@ -218,6 +270,17 @@ class Compatibility(unittest.TestCase):
         verdict, reason = ok(upstream_loras="LoraLoader: x.safetensors")
         self.assertFalse(verdict)
         self.assertIn("upstream LoRA stack is not forwarded to tela", reason)
+
+    def test_upstream_safetensors_loras_are_accepted_and_other_formats_refused(self):
+        for loras in ([], [("a.safetensors", 0.8)], [("h3\\a.safetensors", 0.8), ("B.SAFETENSORS", 0.5)], (("a.safetensors", 1.0),), ""):
+            for kw in (dict(), dict(pih3_steps=4), dict(accel_mode="Turbo LoRA", turbo_lora="h3\\pika.safetensors"),
+                       dict(accel_mode=te.ANYFLOW2_ACCEL_MODE, turbo_lora="h3\\anyflow.safetensors")):
+                self.assertTrue(ok(upstream_loras=loras, **kw)[0], f"{loras} {kw}")
+        verdict, reason = ok(upstream_loras=[("a.safetensors", 1.0), ("old.pt", 1.0)])
+        self.assertFalse(verdict)
+        self.assertIn("old.pt", reason)
+        self.assertIn(".safetensors", reason)
+        self.assertFalse(ok(upstream_loras=[("x.ckpt", 1.0)])[0])
 
     def test_pass2_variants_are_all_refused(self):
         for engine in ("LoRA refine", "pi-H3 refine (DWD, no VAE decode)", "upscale only (no Pass 2)"):
@@ -360,6 +423,58 @@ class CommandLine(unittest.TestCase):
     def test_env(self):
         env = te.tela_env("/models", {"PATH": "p"})
         self.assertEqual((env["COMFYUI_MODELS"], env["TELA_OVERWRITE"], env["PATH"]), ("/models", "1", "p"))
+
+
+class UpstreamLoraFlags(unittest.TestCase):
+    LORAS = [("h3\\style.safetensors", 0.8), ("detail.safetensors", 0.5)]
+
+    def test_modes_by_checkpoint(self):
+        resolve = lambda name: "C:\\loras\\" + name
+        for checkpoint, mode in (("hyb25-int8.safetensors", "fold"), ("hyb25-bf16.safetensors", "fold"),
+                                 ("hyb25-nvfp4.safetensors", "branch"), ("hyb25-int4.safetensors", "branch")):
+            flags = te.upstream_lora_flags(self.LORAS, checkpoint_name=checkpoint, resolve_lora=resolve)
+            self.assertEqual(flags, ["--lora", f"C:\\loras\\h3\\style.safetensors:0.8:{mode}", "--lora", f"C:\\loras\\detail.safetensors:0.5:{mode}"], checkpoint)
+        self.assertEqual(te.upstream_lora_flags([], checkpoint_name="x-int8.safetensors"), [])
+        self.assertEqual(te.upstream_lora_flags([("a.safetensors", 1)]), ["--lora", f"a.safetensors:1.0:{te.lora_apply_mode(te.FALLBACK_CHECKPOINT)}"])
+
+    def test_pih3_clears_first_then_stacks_the_user_loras(self):
+        mode = te.mode_flags(te.PIH3_ACCEL_MODE, pih3_steps=4, checkpoint_name="c-int8.safetensors")
+        flags = mode + te.upstream_lora_flags(self.LORAS, checkpoint_name="c-int8.safetensors")
+        loras = [flags[i + 1] for i, f in enumerate(flags) if f == "--lora"]
+        self.assertEqual(loras, ["none", "h3\\style.safetensors:0.8:fold", "detail.safetensors:0.5:fold"])
+        self.assertLess(flags.index("--dwd-adapter"), flags.index("--lora"))
+
+    def test_turbo_lora_stays_first_and_the_user_loras_stack_after_it(self):
+        mode = te.mode_flags("Turbo LoRA", turbo_lora="h3\\pika.safetensors", turbo_lora_strength=1.0, checkpoint_name="c-nvfp4.safetensors")
+        flags = mode + te.upstream_lora_flags(self.LORAS, checkpoint_name="c-nvfp4.safetensors")
+        loras = [flags[i + 1] for i, f in enumerate(flags) if f == "--lora"]
+        self.assertEqual(loras, ["h3\\pika.safetensors:1.0:branch", "h3\\style.safetensors:0.8:branch", "detail.safetensors:0.5:branch"])
+
+    def test_serve_options_keep_every_lora_in_order(self):
+        flags = te.mode_flags(te.PIH3_ACCEL_MODE, pih3_steps=2, checkpoint_name="c-int8.safetensors") + \
+            te.upstream_lora_flags([("/l/p1.safetensors", 0.8), ("/l/p2.safetensors", 0.5)], checkpoint_name="c-int8.safetensors") + \
+            te.quant_flags("c-int8.safetensors", None, "fp8")
+        options = te.flags_to_serve_options(flags, checkpoint_name="c-int8.safetensors")
+        self.assertEqual([o for o in options if o.startswith("lora=")], ["lora=none", "lora=/l/p1.safetensors:0.8:fold", "lora=/l/p2.safetensors:0.5:fold"])
+        self.assertEqual([o for o in options if o.startswith("quant=")], ["quant=dit=int8", "quant=text=auto", "quant=attn=fp8"])
+
+    def test_loggable_flags_show_lora_file_names_only(self):
+        flags = ["--lora", "none", "--lora", "C:\\ComfyUI\\models\\loras\\h3\\style.safetensors:0.8:fold", "--lora", "/m/loras/detail.safetensors:0.5:branch"]
+        logged = te._loggable_flags(flags)
+        self.assertIn("style.safetensors:0.8:fold", logged)
+        self.assertIn("detail.safetensors:0.5:branch", logged)
+        self.assertNotIn("models", logged)
+        self.assertNotIn("/m/", logged)
+
+    def test_signature_only_changes_when_loras_are_forwarded(self):
+        base = te.backend_signature(True, "fp8")
+        self.assertEqual(te.backend_signature(True, "fp8", upstream_loras=[]), base)
+        self.assertEqual(base, ["tela", "fp8"])
+        one = te.backend_signature(True, "fp8", upstream_loras=[("a.safetensors", 0.8)])
+        self.assertEqual(one, ["tela", "fp8", "loras:a.safetensors:0.8"])
+        self.assertNotEqual(one, te.backend_signature(True, "fp8", upstream_loras=[("a.safetensors", 0.7)]))
+        self.assertNotEqual(one, te.backend_signature(True, "fp8", upstream_loras=[("a.safetensors", 0.8), ("b.safetensors", 1.0)]))
+        self.assertIsNone(te.backend_signature(False, "fp8", upstream_loras=[("a.safetensors", 0.8)]))
 
 
 class RunProcess(unittest.TestCase):
@@ -552,7 +667,7 @@ class Fingerprints(unittest.TestCase):
 
     def test_master_node_wires_the_new_inputs(self):
         source = (ROOT / "master_node.py").read_text(encoding="utf-8")
-        order = [source.index(f'"{name}": (') for name in ("ref_codec_prune", "render_backend", "tela_attn", "time_gate_json")]
+        order = [source.index(f'"{name}": (') for name in ("ref_codec_prune", "render_backend", "tela_attn", "tela_spectral_trace", "time_gate_json")]
         self.assertEqual(order, sorted(order), "new inputs sit after ref_codec_prune, before the time_gate_json socket")
         self.assertIn('"default": tela_engine.BACKEND_AUTO', source)
         self.assertIn("backend=backend", source)
@@ -1194,6 +1309,16 @@ class MasterNodeWithTela(unittest.TestCase):
         self.run_extend(clips, tela_attn="int8")
         self.assertEqual(len(self.calls()), 2)
 
+    def test_changing_spectral_tracing_re_renders(self):
+        clips = self.clips(2)
+        self.run_extend(clips, tela_spectral_trace="off")
+        self.run_extend(clips, tela_spectral_trace="balanced (1.4x)")
+        self.assertEqual(len(self.calls()), 2, "tela_spectral_trace is part of the cache key")
+        self.run_extend(clips, tela_spectral_trace="balanced (1.4x)")
+        self.assertEqual(len(self.calls()), 2)
+        argv = self.calls()[-1]["argv"]
+        self.assertEqual(argv[argv.index("--spectral-schedule") + 1], "0.65@0,1.0@2")
+
     def test_turbo_lora_uses_fold_or_branch_and_the_resolved_lora(self):
         self.graph["2"]["inputs"]["unet_name"] = "plain-int8.safetensors"
         self.run_extend(self.clips(1), accel_mode="Turbo LoRA", turbo_lora="h3\\minimax_h3_DMAD_4step.safetensors", turbo_lora_strength=1.0,
@@ -1245,9 +1370,54 @@ class MasterNodeWithTela(unittest.TestCase):
         self.assertEqual(argv[argv.index("--text-encoder") + 1], "qwen-heretic-nvfp4.safetensors")
         self.assertIn("text=nvfp4a8", argv)
 
-    def test_active_upstream_lora_sends_auto_to_comfyui_and_explicit_tela_errors(self):
-        self.graph["3"]["inputs"].update({"lora_name": "style.safetensors", "strength_model": 1.0})
-        with self.assertRaisesRegex(ValueError, "upstream LoRA stack is not forwarded"):
+    def test_safetensors_upstream_loras_are_forwarded_to_tela(self):
+        self.graph["3"]["inputs"].update({"lora_name": "h3\\style.safetensors", "strength_model": 0.8})
+        self.graph["4"] = {"class_type": "LTX_lora_loader", "inputs": {"model": ["3", 0], "stack_data": json.dumps(
+            [{"lora": "a.safetensors", "strength": 0.5}, {"lora": "off.safetensors", "enabled": False}])}}
+        self.graph["5"]["inputs"]["model"] = ["4", 0]
+        with mock.patch.object(self.master, "_resolve_lora_path", side_effect=lambda n: "/models/loras/" + n.replace("\\", "/")), \
+                self.assertLogs(self.master._LOG, "INFO") as logs:
+            handle, *_ = self.run_extend(self.clips(1))
+        argv = self.calls()[0]["argv"]
+        loras = [argv[i + 1] for i, v in enumerate(argv) if v == "--lora"]
+        self.assertEqual(loras, ["none", "/models/loras/h3/style.safetensors:0.8:branch", "/models/loras/a.safetensors:0.5:branch"])
+        self.assertLess(argv.index("--lora"), argv.index("--quant"), "LoRAs go right after the mode flags, before quant / spark")
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp8", "loras:h3\\style.safetensors:0.8,a.safetensors:0.5"])
+        self.assertTrue(any("forwarding 2 upstream LoRA(s)" in line and "style.safetensors" in line for line in logs.output))
+
+    def test_the_serve_request_carries_the_upstream_loras_in_order(self):
+        self.graph["3"]["inputs"].update({"lora_name": "p1.safetensors", "strength_model": 0.8})
+        self.graph["4"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["3", 0], "lora_name": "p2.safetensors", "strength_model": 0.5}}
+        self.graph["5"]["inputs"]["model"] = ["4", 0]
+        seen = []
+        real = self.master.tela_engine.render_pending_rich
+        def spy(*args, **kwargs):
+            seen.append(kwargs["settings"])
+            return real(*args, **kwargs)
+        with mock.patch.object(self.master, "_resolve_lora_path", side_effect=lambda n: "/l/" + n), \
+                mock.patch.object(self.master.tela_engine, "render_pending_rich", side_effect=spy):
+            self.run_extend(self.clips(1))
+        options = self.master.tela_engine.flags_to_serve_options(seen[0]["flags"], checkpoint_name=seen[0]["checkpoint"])
+        self.assertEqual([o for o in options if o.startswith("lora=")], ["lora=none", "lora=/l/p1.safetensors:0.8:branch", "lora=/l/p2.safetensors:0.5:branch"])
+
+    def test_changing_the_upstream_loras_changes_the_clip_fingerprints_and_none_keeps_them(self):
+        def fingerprints(graph_lora):
+            self.graph["3"]["inputs"].pop("lora_name", None)
+            if graph_lora:
+                self.graph["3"]["inputs"].update({"lora_name": graph_lora[0], "strength_model": graph_lora[1]})
+            handle, *_ = self.run_extend(self.clips(2), cache_clips=False)
+            return self.cache_manifest(handle)["clip_fingerprints"]
+        plain = fingerprints(None)
+        a = fingerprints(("a.safetensors", 0.8))
+        self.assertNotEqual(plain, a, "adding a LoRA re-renders")
+        self.assertNotEqual(a, fingerprints(("a.safetensors", 0.7)), "a strength change re-renders")
+        self.assertNotEqual(a, fingerprints(("b.safetensors", 0.8)), "another LoRA re-renders")
+        self.assertEqual(plain, fingerprints(None), "removing it gives the original fingerprints back")
+        self.assertEqual(plain, fingerprints(("none", 1.0)), "an unset / zero-strength loader changes nothing")
+
+    def test_unsupported_upstream_lora_format_sends_auto_to_comfyui_and_explicit_tela_errors(self):
+        self.graph["3"]["inputs"].update({"lora_name": "style.pt", "strength_model": 1.0})
+        with self.assertRaisesRegex(ValueError, "not a .safetensors file"):
             self.run_extend(self.clips(1), render_backend="tela")
         self.master.MasterEngine = mock.Mock(side_effect=RuntimeError("engine reached"))
         self.master.pih3_pack_module = lambda: object()
@@ -1278,10 +1448,78 @@ class MasterNodeWithTela(unittest.TestCase):
         self.assertIn("render_backend", self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(render_backend="gpu"))
         self.assertIn("tela_attn", self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS(tela_attn="fp16"))
 
+    def test_spectral_trace_validation_and_default(self):
+        validate = self.master.MiniMaxH3MasterExtender.VALIDATE_INPUTS
+        for ok in (None, "", *te.TELA_SPECTRAL_MODES):
+            self.assertIs(validate(tela_spectral_trace=ok), True, repr(ok))
+        self.assertIn("tela_spectral_trace", validate(tela_spectral_trace="turbo"))
+        handle, *_ = self.run_extend(self.clips(1), tela_spectral_trace=None)
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4"])
+        handle, *_ = self.run_extend(self.clips(1), tela_spectral_trace="")
+        self.assertEqual(self.cache_manifest(handle)["render_backend"], ["tela", "fp4"])
+
+    def test_spectral_trace_input_order(self):
+        keys = list(self.master.MiniMaxH3MasterExtender.INPUT_TYPES()["optional"])
+        i = keys.index("ref_codec_prune")
+        self.assertEqual(keys[i + 1:i + 5], ["render_backend", "tela_attn", "tela_spectral_trace", "time_gate_json"])
+
 
 # ---------------------------------------------------------------------------------------------------------------------
 # --pih3-f1-audio, serve options, and the persistent tela serve (against a local mock server)
 # ---------------------------------------------------------------------------------------------------------------------
+
+class SpectralTracing(unittest.TestCase):
+    P = te.PIH3_ACCEL_MODE
+
+    def test_effective_mode(self):
+        for mode in te.TELA_SPECTRAL_MODES:
+            self.assertEqual(te.effective_spectral_trace(mode, self.P, pih3_steps=4), mode)
+            self.assertEqual(te.effective_spectral_trace(mode, self.P, pih3_steps=3), mode)
+            self.assertEqual(te.effective_spectral_trace(mode, self.P, pih3_steps=2), te.TELA_SPECTRAL_OFF, "2-step forces off")
+            self.assertEqual(te.effective_spectral_trace(mode, te.TURBO_ACCEL_MODE, pdd_nfe=2), te.TELA_SPECTRAL_OFF)
+            self.assertEqual(te.effective_spectral_trace(mode, te.TURBO_ACCEL_MODE, pdd_nfe=6.0), mode)
+        for bad in (None, "", "bogus", 3):
+            self.assertEqual(te.effective_spectral_trace(bad, self.P, pih3_steps=4), "off")
+        self.assertEqual(te.DEFAULT_TELA_SPECTRAL, "off")
+
+    def test_flags(self):
+        f = lambda mode, **kw: te.spectral_flags(mode, kw.pop("accel", self.P), **kw)
+        sched = lambda flags: flags[flags.index("--spectral-schedule") + 1]
+        self.assertEqual(f("off"), ["--spectral-trace", "off"])
+        self.assertEqual(f("balanced (1.4x)", pih3_steps=2), ["--spectral-trace", "off"])
+        self.assertEqual(f("fast (1.75x)", pih3_steps=2), ["--spectral-trace", "off"])
+        self.assertEqual(f("balanced (1.4x)", pih3_steps=4), ["--spectral-trace", "fixed", "--spectral-schedule", "0.65@0,1.0@2"])
+        self.assertEqual(f("fast (1.75x)", pih3_steps=4), ["--spectral-trace", "fixed", "--spectral-schedule", "0.65@0,1.0@3"])
+        self.assertEqual(sched(f("balanced (1.4x)", pih3_steps=3)), "0.65@0,1.0@1")
+        self.assertEqual(sched(f("fast (1.75x)", pih3_steps=3)), "0.65@0,1.0@2")
+        self.assertEqual(sched(f("balanced (1.4x)", accel=te.TURBO_ACCEL_MODE, pdd_nfe=12)), "0.65@0,0.82@4,1.0@6")
+        self.assertEqual(sched(f("fast (1.75x)", accel=te.TURBO_ACCEL_MODE, pdd_nfe=12)), "0.65@0,1.0@9")
+        online = f("online (auto)", pih3_steps=4)
+        self.assertEqual(online, ["--spectral-trace", "on", "--spectral-delta", "0.01"])
+        self.assertNotIn("--spectral-calib", online)
+
+    def test_serve_options_round_trip(self):
+        for mode in te.TELA_SPECTRAL_MODES:
+            opts = te.flags_to_serve_options(te.spectral_flags(mode, self.P, pih3_steps=4))
+            if mode == "off":
+                self.assertEqual(opts, ["spectral-trace=off"])
+            elif mode == "online (auto)":
+                self.assertEqual(opts, ["spectral-trace=on", "spectral-delta=0.01"])
+            else:
+                self.assertEqual(opts[0], "spectral-trace=fixed")
+                self.assertTrue(opts[1].startswith("spectral-schedule=0.65@0,1.0@"))
+
+    def test_signature(self):
+        base = te.backend_signature(True, "fp4")
+        self.assertEqual(te.backend_signature(True, "fp4", spectral_trace="off"), base)
+        self.assertEqual(te.backend_signature(True, "fp4", spectral_trace=None), base)
+        self.assertEqual(te.backend_signature(True, "fp4", spectral_trace=""), base)
+        self.assertEqual(base, ["tela", "fp4"])
+        sigs = [repr(te.backend_signature(True, "fp4", spectral_trace=m)) for m in te.TELA_SPECTRAL_MODES]
+        self.assertEqual(len(set(sigs)), 4)
+        self.assertEqual(te.backend_signature(True, "fp4", f1_audio=True, spectral_trace="balanced (1.4x)"), ["tela", "fp4", "f1", "spectral:balanced (1.4x)"])
+        self.assertIsNone(te.backend_signature(False, "fp4", spectral_trace="balanced (1.4x)"))
+
 
 class F1Audio(unittest.TestCase):
     def test_enabled_for_pih3_four_step_by_default(self):

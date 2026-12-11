@@ -1289,6 +1289,14 @@
    "int8"
   ]
  },
+ "tela_spectral_trace": {
+  "options": [
+   "off",
+   "balanced (1.4x)",
+   "fast (1.75x)",
+   "online (auto)"
+  ]
+ },
  "time_gate_json": {
   "type": "STRING"
  },
