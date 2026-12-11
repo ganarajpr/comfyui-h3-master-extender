@@ -1044,7 +1044,7 @@ class DwdRegistry(unittest.TestCase):
         def frames_from_video_t(t):          # the H3 VAE grid: latent steps follow the cycle 1, 4, 4, 4, 4
             return sum((1, 4, 4, 4, 4)[i % 5] for i in range(int(t)))
         self.ns = {"torch": torch, "collections": collections, "hashlib": hashlib, "threading": threading, "log": logging.getLogger("t"),
-                   "_frames_from_video_t": frames_from_video_t, "_DWD_FRAMES": collections.OrderedDict(), "_DWD_LOCK": threading.Lock()}
+                   "_frames_from_video_t": frames_from_video_t, "_DWD_FRAMES": collections.OrderedDict(), "_X0_CONTEXT": collections.OrderedDict(), "_DWD_LOCK": threading.Lock()}
         exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), "motion_context_disk.py", "exec"), self.ns)
         self.n = self.ns
         self.fv = frames_from_video_t
