@@ -476,8 +476,9 @@ class MiniMaxH3MasterExtender:
                      "256x128 (audio screen)", "128x64 (audio screen)", "64x32 (audio screen)", "32x32 (audio screen)",
                      "1056x608 (16:9)", "608x1056 (9:16)", "864x480 (16:9)", "480x864 (9:16)",
                      "736x416 (16:9)", "416x736 (9:16)", "672x384 (16:9)", "384x672 (9:16)", "640x384 (16:9)", "384x640 (9:16)",
-                     "1280x720 (16:9)", "720x1280 (9:16)"],
-                    {"default": "608x352 (16:9)", "tooltip": "Stage 1 (Pass 1) draft generation resolution. 1280x720 / 720x1280: a SINGLE pass (pass2_resolution off), e.g. the pure pi-H3 720p preset, OR a same-size refine (pass2_resolution 1280x720): pass 2 then refines pass 1's latent directly, no upscaler. Rendered at 1280x736 like pass 2."},
+                     "1280x720 (16:9)", "720x1280 (9:16)",
+                     "1920x1088 (16:9)", "1088x1920 (9:16)"],
+                    {"default": "608x352 (16:9)", "tooltip": "Stage 1 (Pass 1) draft generation resolution. 1280x720 / 720x1280: a SINGLE pass (pass2_resolution off), e.g. the pure pi-H3 720p preset, OR a same-size refine (pass2_resolution 1280x720): pass 2 then refines pass 1's latent directly, no upscaler. Rendered at 1280x736 like pass 2. 1920x1088 / 1088x1920: native 1080p single pass (pass2_resolution off) on tela with Spark-Attn and Spectral Tracing."},
                 ),
                 "pass2_resolution": (
                     ["1056x608 (16:9)", "608x1056 (9:16)",

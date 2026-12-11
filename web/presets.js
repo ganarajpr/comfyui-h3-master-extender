@@ -66,6 +66,15 @@ const PIH3_OPT_V1_CLEAN = {
     },
 };
 
+// Native 1080p twin of the 720p Chainable preset: same recipe and tela settings, only pass 1 is 1920x1088 (no pass 2).
+const PIH3_OPT_V1_CLEAN_1080P = {
+    ...PIH3_OPT_V1_CLEAN,
+    id: "pih3_opt_v1_clean_1080p",
+    label: "pi-H3 4s \u00b7 1080p Chainable (tela) \u00b7 ~80 s",
+    hint: "pi-H3 1.5 DWD 4-step native 1080p single pass (1920x1088, no pass 2) on the same recipe as the 720p Chainable preset: hyb25 base, opt_v1_chain, chain_memory picture + context. Runs on the tela backend (render_backend tela, strict: no silent ComfyUI fallback) with Spark-Attn 95% (247k-token ceiling; ComfyUI-Spark-H3 on the ComfyUI path) and Spectral Tracing balanced 1.4x. 15 s chainable clips, ~80 s warm / ~85 s cold per clip on an RTX 5090.",
+    values: { ...PIH3_OPT_V1_CLEAN.values, pass1_resolution: "1920x1088 (16:9)" },
+};
+
 const PIH3_FAST_4P1 = {
     id: "pih3_fast_4p1",
     group: "primary",
@@ -113,6 +122,7 @@ const PIH3_STEPPE_FAST = {
 export const MASTER_PRESETS = [
     // pi-H3 presets first, grouped by step count: every label starts "pi-H3 4s" or "pi-H3 2s" (founder 2026-12-09).
     PIH3_OPT_V1_CLEAN,
+    PIH3_OPT_V1_CLEAN_1080P,
     PIH3_FAST_4P1,
     PIH3_STEPPE_FAST,
     twoStep(PIH3_OPT_V1_CLEAN, "pih3_opt_v1_clean_2step", "pi-H3 2s \u00b7 720p Chainable (tela) \u00b7 ~30 s", "pi-H3 1.5 DWD 2-step single-pass at 1280x720: the 720p Chainable preset with the 2-step adapter (pih3_steps 2) and every other setting the same (hyb25 base in the diffusion model node, opt_v1_chain recipe, chain_memory picture + context, Spark-Attn sparse attention via ComfyUI-Spark-H3). ~71 s per 15 s 720p clip on ComfyUI (measured once on the box, 2026-12-09); ~30 s with the tela backend (render_backend tela, strict: no silent ComfyUI fallback, a run tela cannot render stops with the reason; warm persistent tela serve).", { pih3_steps: 2, tela_spectral_trace: "off" }),

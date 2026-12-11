@@ -1471,6 +1471,20 @@ class MasterNodeWithTela(unittest.TestCase):
 class SpectralTracing(unittest.TestCase):
     P = te.PIH3_ACCEL_MODE
 
+    def test_native_1080p_pass1_resolution(self):
+        source = (ROOT / "master_node.py").read_text(encoding="utf-8")
+        block = source[source.index('"pass1_resolution": ('):source.index('"pass2_resolution": (')]
+        options = re.search(r"\[(.*?)\],\s*\{", block, re.S).group(1)
+        self.assertEqual(re.findall(r'"([^"]+)"', options)[-2:], ["1920x1088 (16:9)", "1088x1920 (9:16)"], "appended at the end, no index moves")
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "master_object_info_inputs.json").read_text(encoding="utf-8"))
+        self.assertEqual(fixture["pass1_resolution"]["options"][-2:], ["1920x1088 (16:9)", "1088x1920 (9:16)"])
+        pdd = (ROOT / "pdd_pure_engine.py").read_text(encoding="utf-8")
+        ns = {}
+        exec(pdd[pdd.index("def parse_resolution"):pdd.index("\n\n\n", pdd.index("def parse_resolution"))], ns)
+        self.assertEqual(ns["parse_resolution"]("1920x1088 (16:9)", 1, 1), (1920, 1088))
+        self.assertEqual(ns["parse_resolution"]("1088x1920 (9:16)", 1, 1), (1088, 1920))
+        self.assertIn('id: "pih3_opt_v1_clean_1080p"', (ROOT / "web" / "presets.js").read_text(encoding="utf-8"))
+
     def test_effective_mode(self):
         for mode in te.TELA_SPECTRAL_MODES:
             self.assertEqual(te.effective_spectral_trace(mode, self.P, pih3_steps=4), mode)
