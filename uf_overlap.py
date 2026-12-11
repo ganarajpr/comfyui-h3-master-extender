@@ -11,7 +11,9 @@ matched back to the previous clip's registered tail over the overlap window:
 Boundary crossfade helpers (`cosine_crossfade`, `boundary_offset_decay`) keep the frame count unchanged.
 Frames are float tensors (T, H, W, 3) in [0, 1].
 """
+import contextlib
 import math
+import threading
 
 import numpy as np
 import torch
@@ -34,8 +36,25 @@ CLEAN_FIT_FRAMES = 16      # fit window length past the overlap (and the referen
 CLEAN_MIN_BODY = 8         # a clip needs this many frames past the overlap to fit on its generated body
 
 
+_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def cpu_only():
+    """Everything in this module run by THIS thread inside the block stays on the CPU (no CUDA context is created). Re-entrant; other
+    threads, and so the ComfyUI Ref2VA path, are unaffected."""
+    depth = getattr(_LOCAL, "cpu_depth", 0)
+    _LOCAL.cpu_depth = depth + 1
+    try:
+        yield
+    finally:
+        _LOCAL.cpu_depth = depth
+
+
 def _device():
-    """CUDA when present (the 8-frame chunk passes run there), else CPU (unit tests, no GPU)."""
+    """CUDA when present (the 8-frame chunk passes run there), else CPU (unit tests, no GPU, or inside ``cpu_only()``)."""
+    if getattr(_LOCAL, "cpu_depth", 0) > 0:
+        return torch.device("cpu")
     return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 
 

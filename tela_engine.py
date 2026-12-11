@@ -497,7 +497,126 @@ def extract_dwd_rgb_fold(recipe_opts):
 
 
 # flag -> the capability a tela build must report (GET /status "capabilities") before the flag is sent. Older builds do not know the flags.
-GATED_FLAGS = {"--pih3-video-mlp": "pih3_video_mlp", "--dwd-rgb-fold": "dwd_rgb_fold"}
+VALID_MOTION_CONTEXT_FRAMES = (5, 22, 39, 56)     # the H3 block-5 grid: 5 + 17 * k
+DEFAULT_MOTION_CONTEXT_FRAMES = 22
+MOTION_CONTEXT_CAPABILITY = "motion_context"        # GET /status "capabilities" of a tela that can read context-video / context-audio
+
+
+def normalize_motion_context_frames(context_length):
+    """The motion-context frame count on the H3 block-5 grid (5, 22, 39, 56); 0 when unset, unparsable or below 5.
+
+    ``"22"`` -> 22, ``"auto"`` / None / 0 / 3 -> 0, ``20`` snaps to the nearest grid point (22), anything above 56 to 56."""
+    try:
+        n = int(float(str(context_length).strip()))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if n < 5:
+        return 0
+    if (n - 5) % 17 != 0:
+        n = 5 + 17 * int(round((n - 5) / 17.0))
+    return min(n, VALID_MOTION_CONTEXT_FRAMES[-1])
+
+
+def _motion_context_env(env):
+    env = os.environ if env is None else env
+    return str(env.get("TELA_MOTION_CONTEXT", "")).strip().lower()
+
+
+def motion_context_wanted(context_length, env=None):
+    """Frames of motion context the settings ask for: 0 when ``TELA_MOTION_CONTEXT`` is off or ``context_length`` is below 5."""
+    if _motion_context_env(env) in _ENV_OFF:
+        return 0
+    return normalize_motion_context_frames(context_length)
+
+
+def motion_context_enabled(context_length, capabilities, env=None):
+    """Frames of motion context to use against the running tela: 0 unless it reports ``capabilities["motion_context"]``
+    (``TELA_MOTION_CONTEXT=on`` forces it without the capability, ``=off`` disables it)."""
+    wanted = motion_context_wanted(context_length, env)
+    if wanted <= 0:
+        return 0
+    if _motion_context_env(env) in _ENV_ON:
+        return wanted
+    if isinstance(capabilities, dict) and capabilities.get(MOTION_CONTEXT_CAPABILITY) is True:
+        return wanted
+    return 0
+
+
+GATED_FLAGS = {"--pih3-video-mlp": "pih3_video_mlp", "--dwd-rgb-fold": "dwd_rgb_fold", "--pih3-split-b46-lora": "pih3_split_b46"}
+X0_CONTEXT_CAPABILITY = "x0_context"                # GET /status "capabilities" of a tela that reads context_x0 / writes save_x0_tail
+
+# Kijai's pi-H3 LoRAs for split_b46_lora (relative to the ComfyUI loras folder), same table as pdd_pure_engine.PIH3_SPLIT_B46_DEFAULT_LORAS.
+# tela only renders "1.5 DWD" today; the "1.0 DWD" rows keep the table identical to the ComfyUI side.
+SPLIT_B46_DEFAULT_LORAS = {
+    "1.5 DWD": {4: "pi-H3\\minimax_pi_h3_1_5_4step_fl2va_pruned_rank_64_fp16.safetensors",
+                2: "pi-H3\\minimax_pi_h3_1_5_2step_fl2va_pruned_rank_64_fp16.safetensors"},
+    "1.0 DWD": {4: "pi-H3\\minimax_pi_h3_4step_fl2va_pruned_rank_64_fp16.safetensors",
+                2: "pi-H3\\minimax_pi_h3_2step_fl2va_pruned_rank_64_fp16.safetensors"},
+}
+
+
+def _default_resolve_loras_path(rel):
+    try:
+        import folder_paths
+        return folder_paths.get_full_path("loras", rel)
+    except Exception:
+        return None
+
+
+def split_b46_lora_path(accel_mode, pih3_version, pih3_steps, recipe_opts=None, env=None, resolve=None):
+    """Absolute path of the Kijai LoRA for ``--pih3-split-b46-lora``, or None (pi-H3 only).
+
+    Active when the recipe has a truthy ``split_b46_lora`` (``true`` = the default LoRA of the version / step count, a string = that
+    LoRA file under the loras folder); ``TELA_SPLIT_B46=on|off`` overrides the recipe. None, with a warning, when the version has no
+    matching LoRA (UltraFrame, unknown) or the file is not installed: tela then renders plain DWD. The flag is still only SENT when
+    the running tela reports ``pih3_split_b46`` (``filter_unsupported_flags``). ``resolve(rel) -> abs path | None`` defaults to ComfyUI's folder_paths."""
+    env = os.environ if env is None else env
+    if accel_mode != PIH3_ACCEL_MODE:
+        return None
+    flag = str(env.get("TELA_SPLIT_B46", "")).strip().lower()
+    if flag in _ENV_OFF:
+        return None
+    value = recipe_opts.get("split_b46_lora") if isinstance(recipe_opts, dict) else None
+    if flag in _ENV_ON and not value:
+        value = True
+    if value is None or value is False or value == "":
+        return None
+    resolve = resolve or _default_resolve_loras_path
+    if isinstance(value, str):
+        rel = value
+    else:
+        try:
+            rel = SPLIT_B46_DEFAULT_LORAS.get(str(pih3_version), {}).get(int(pih3_steps))
+        except (TypeError, ValueError):
+            rel = None
+        if rel is None:
+            _LOG.warning("tela: split_b46_lora skipped: no matching Kijai LoRA for pi-H3 %r at %r steps", pih3_version, pih3_steps)
+            return None
+    if os.path.isabs(rel) and os.path.isfile(rel):
+        return rel
+    full = resolve(rel)
+    if not full:
+        _LOG.warning("tela: split_b46_lora skipped: LoRA %r is not in the ComfyUI loras folder (install it to enable the split)", rel)
+        return None
+    return str(full)
+
+
+def x0_context_enabled(accel_mode, recipe_opts, capabilities, env=None):
+    """Whether clips chain through the model's own step-(N-1) x0 latent (``save_x0_tail`` / ``context_x0``) instead of re-encoding pixels.
+
+    True for pi-H3 when the recipe says ``context_source: "x0_prev"`` AND the running tela reports ``capabilities["x0_context"]``.
+    ``TELA_X0_CONTEXT=off`` always disables it; ``on`` waives the recipe requirement (the capability is still required)."""
+    env = os.environ if env is None else env
+    if accel_mode != PIH3_ACCEL_MODE:
+        return False
+    flag = str(env.get("TELA_X0_CONTEXT", "")).strip().lower()
+    if flag in _ENV_OFF:
+        return False
+    if not (isinstance(capabilities, dict) and capabilities.get(X0_CONTEXT_CAPABILITY) is True):
+        return False
+    if flag in _ENV_ON:
+        return True
+    return isinstance(recipe_opts, dict) and recipe_opts.get("context_source") == "x0_prev"
 
 
 def filter_unsupported_flags(flags, capabilities, env=None):
@@ -560,11 +679,14 @@ def spectral_flags(tela_spectral_trace, accel_mode, *, pih3_steps=4, pdd_nfe=4):
     return ["--spectral-trace", "fixed", "--spectral-schedule", schedule]
 
 
-def backend_signature(used_tela, tela_attn, f1_audio=False, dwd_rgb_fold=None, upstream_loras=(), spectral_trace=TELA_SPECTRAL_OFF):
+def backend_signature(used_tela, tela_attn, f1_audio=False, dwd_rgb_fold=None, upstream_loras=(), spectral_trace=TELA_SPECTRAL_OFF,
+                      motion_context=0, audio_context=0, split_b46=False, x0_context=False):
     """What a clip fingerprint records about the backend: None for ComfyUI (so old caches keep their fingerprints).
 
     ``f1_audio`` appends ``"f1"``: clips rendered with the F1 audio fix get a different chain from those without it.
     ``dwd_rgb_fold`` (a non-identity ``(contrast, lift, sat)``) appends ``"fold:c,l,s"``.
+    ``motion_context`` (frames, > 0) appends ``"mctx:N"`` and a differing ``audio_context`` appends ``"actx:N"``; both default to 0
+    so every cache rendered with 1-frame first_frame chaining keeps its fingerprint.
     """
     if not used_tela:
         return None
@@ -579,6 +701,14 @@ def backend_signature(used_tela, tela_attn, f1_audio=False, dwd_rgb_fold=None, u
     if spectral_trace and spectral_trace != TELA_SPECTRAL_OFF:
         # only when enabled, so every spectral-off cache keeps its fingerprint
         signature.append(f"spectral:{spectral_trace}")
+    if int(motion_context or 0) > 0:
+        signature.append(f"mctx:{int(motion_context)}")
+        if int(audio_context or 0) > 0 and int(audio_context) != int(motion_context):
+            signature.append(f"actx:{int(audio_context)}")
+    if split_b46:
+        signature.append("sb46")         # only when the split LoRA is in effect, so every other cache keeps its fingerprint
+    if x0_context:
+        signature.append("x0ctx")
     return signature
 
 
@@ -718,13 +848,14 @@ def _fmt_float(value):
 
 
 def mode_flags(accel_mode, *, pih3_steps=2, turbo_lora="none", turbo_lora_strength=1.0, turbo_sampler="euler", pdd_nfe=4,
-               checkpoint_name=FALLBACK_CHECKPOINT, resolve_lora=None, f1_audio=False, video_mlp=False, dwd_rgb_fold=None):
+               checkpoint_name=FALLBACK_CHECKPOINT, resolve_lora=None, f1_audio=False, video_mlp=False, dwd_rgb_fold=None, split_b46_lora=None):
     """The sampling flags of one supported mode: adapter / LoRA, sampler, steps, shift, CFG.
 
     ``f1_audio`` (pi-H3 only) appends ``--pih3-f1-audio on``; the caller decides with ``f1_audio_enabled``.
     ``video_mlp`` (pi-H3 only) appends ``--pih3-video-mlp on`` (``video_mlp_enabled``); ``dwd_rgb_fold`` = ``(contrast, lift, sat)``
     (``extract_dwd_rgb_fold``) appends ``--dwd-rgb-fold contrast,lift,sat`` (comma-separated, as tela parses it). Both are dropped again by ``filter_unsupported_flags``
     unless the running tela reports the capability.
+    ``split_b46_lora`` (abs path, ``split_b46_lora_path``) appends ``--pih3-split-b46-lora <path>`` (gated by ``pih3_split_b46``).
     """
     if accel_mode == PIH3_ACCEL_MODE:
         steps = int(pih3_steps)
@@ -736,6 +867,8 @@ def mode_flags(accel_mode, *, pih3_steps=2, turbo_lora="none", turbo_lora_streng
             flags += ["--pih3-video-mlp", "on"]
         if dwd_rgb_fold:
             flags += ["--dwd-rgb-fold", ",".join(_fmt_float(v) for v in dwd_rgb_fold)]
+        if split_b46_lora:
+            flags += ["--pih3-split-b46-lora", str(split_b46_lora)]     # gated: dropped unless tela reports pih3_split_b46
         return flags
     lora = resolve_lora(turbo_lora) if resolve_lora else str(turbo_lora)
     return ["--lora", f"{lora}:{_fmt_float(turbo_lora_strength)}:{lora_apply_mode(checkpoint_name)}",
@@ -986,6 +1119,240 @@ def extract_last_frame_png(ffmpeg, mp4_path, png_path, frames):
     return str(png_path)
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Motion context: tail extraction, overlap trimming and stabilization (tela >= motion_context)
+# ---------------------------------------------------------------------------------------------------------------------
+
+_DEFAULT_PCM_RATE = 32000
+_PCM_FADE_S = 0.010
+
+
+def _load_uf_overlap():
+    """The ``uf_overlap`` module (needs torch), or None when it cannot be imported."""
+    try:
+        if __package__:
+            from . import uf_overlap
+        else:
+            import uf_overlap
+        return uf_overlap
+    except Exception as exc:
+        _LOG.warning("tela motion context: uf_overlap unavailable (%s)", exc)
+        return None
+
+
+def _uf_cpu_context(uf):
+    """uf_overlap's thread-local CPU-only context (no CUDA context in this process while tela serve owns the GPU); a no-op on a
+    uf_overlap without it."""
+    import contextlib
+    return uf.cpu_only() if hasattr(uf, "cpu_only") else contextlib.nullcontext()
+
+
+def _read_pcm_stereo(path):
+    """Raw interleaved stereo float32 PCM file -> (N, 2) float32 array, or None when unreadable / empty."""
+    import numpy as np
+    try:
+        data = np.fromfile(str(path), dtype="<f4")
+    except OSError:
+        return None
+    data = data[: (data.size // 2) * 2]
+    return data.reshape(-1, 2) if data.size else None
+
+
+def extract_tail_context(ffmpeg, mp4_path, total_frames, tail_frames, out_mp4, *, audio_pcm_f32=None, audio_rate=0, out_pcm=None, fps=FPS,
+                         audio_tail_frames=None):
+    """The last ``tail_frames`` frames of ``mp4_path`` (``total_frames`` long) as ``out_mp4`` (libx264 CRF 12, yuv420p) and, when
+    ``audio_pcm_f32`` exists, the matching last ``round(tail_frames / fps * rate)`` stereo samples as raw float32 ``out_pcm``
+    (cut in numpy: lossless). The PCM tail covers ``audio_tail_frames`` (default ``tail_frames``) aligned UP to H3's 40 Hz audio latent
+    grid: ``round(frames * 5 / 3)`` latents of ``rate // 40`` samples (22 frames -> 37 * 800 = 29600 samples). Without a PCM file the clip's own audio tail is kept when ``audio_rate`` is known, else the video is silent.
+    Returns ``(str(out_mp4), str(out_pcm) or None)``."""
+    total, tail = int(total_frames), int(tail_frames)
+    if tail <= 0 or total < tail:
+        raise ValueError(f"cannot take a {tail}-frame tail from a {total}-frame clip")
+    Path(out_mp4).parent.mkdir(parents=True, exist_ok=True)
+    pcm_path = None
+    sr = int(audio_rate) if audio_rate else _DEFAULT_PCM_RATE
+    data = _read_pcm_stereo(audio_pcm_f32) if audio_pcm_f32 and Path(audio_pcm_f32).is_file() and out_pcm else None
+    if data is not None:
+        a_frames = int(audio_tail_frames) if audio_tail_frames else tail
+        n = max(int(round(a_frames * (5.0 / 3.0))) * (sr // 40), int(round(a_frames / float(fps) * sr)))
+        data[-n:].astype("<f4").tofile(str(out_pcm))
+        pcm_path = str(out_pcm)
+    cmd = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-i", str(mp4_path), "-map", "0:v:0",
+           "-vf", f"trim=start_frame={total - tail},setpts=N/({int(fps)}*TB)", "-r", str(int(fps)),
+           "-c:v", "libx264", "-crf", "12", "-preset", "fast", "-pix_fmt", "yuv420p"]
+    if pcm_path is None and audio_rate:
+        s0 = int(round((total - tail) / float(fps) * sr))
+        cmd += ["-map", "0:a:0?", "-af", f"atrim=start_sample={s0},asetpts=PTS-STARTPTS", "-c:a", "alac"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-movflags", "+faststart", str(out_mp4)]
+    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        raise RuntimeError("could not extract the motion-context tail: " + proc.stderr.decode("utf-8", "replace")[-300:])
+    got = probe_media(ffmpeg, out_mp4)["frames"]
+    if got != tail:
+        raise RuntimeError(f"motion-context tail cut to {got} frames, expected {tail}")
+    return str(out_mp4), pcm_path
+
+
+def _trim_pcm(raw_pcm, out_pcm, overlap_frames, sample_rate, fps):
+    """Drop the first ``overlap_frames`` of audio from a raw stereo float32 file, with a 10 ms linear fade-in at the cut."""
+    import numpy as np
+    data = _read_pcm_stereo(raw_pcm) if raw_pcm and Path(raw_pcm).is_file() else None
+    if data is None:
+        return None
+    sr = int(sample_rate) if sample_rate else _DEFAULT_PCM_RATE
+    cut = int(round(int(overlap_frames) / float(fps) * sr))
+    body = np.array(data[cut:], dtype=np.float32)
+    fade = min(int(round(_PCM_FADE_S * sr)), body.shape[0])
+    if fade > 0:
+        body[:fade] *= np.linspace(0.0, 1.0, fade, endpoint=False, dtype=np.float32)[:, None]
+    Path(out_pcm).parent.mkdir(parents=True, exist_ok=True)
+    body.astype("<f4").tofile(str(out_pcm))
+    return str(out_pcm)
+
+
+def _read_rgb_frames(ffmpeg, mp4_path, width, height, *, select=None):
+    """Decode an MP4 (optionally through a ``select`` filter) into a float32 ``[T, H, W, 3]`` torch tensor in [0, 1]."""
+    import numpy as np
+    import torch
+    cmd = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(mp4_path), "-map", "0:v:0"]
+    if select:
+        cmd += ["-vf", select, "-fps_mode", "passthrough"]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        raise RuntimeError("cannot decode frames: " + proc.stderr.decode("utf-8", "replace")[-300:])
+    per = int(width) * int(height) * 3
+    count = len(proc.stdout) // per
+    if count <= 0:
+        raise RuntimeError("no frames decoded")
+    arr = np.frombuffer(proc.stdout, dtype=np.uint8, count=count * per).reshape(count, int(height), int(width), 3)
+    return torch.from_numpy(arr.copy()).float().div_(255.0)
+
+
+def _write_rgb_mp4(ffmpeg, body, out_mp4, fps):
+    """Encode a float ``[T, H, W, 3]`` tensor (the stabilized body) as a video-only libx264 yuv420p MP4 (CLIP_VIDEO_CRF / PRESET)."""
+    import torch
+    t, h, w = int(body.shape[0]), int(body.shape[1]), int(body.shape[2])
+    cmd = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
+           "-i", "-", "-an", "-c:v", "libx264", "-crf", str(CLIP_VIDEO_CRF), "-preset", CLIP_VIDEO_PRESET, "-pix_fmt", "yuv420p",
+           "-movflags", "+faststart", str(out_mp4)]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for start in range(0, t, 16):
+            chunk = (body[start:start + 16].clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8).contiguous().numpy()
+            proc.stdin.write(chunk.tobytes())
+        proc.stdin.close()
+        err = proc.stderr.read()
+        code = proc.wait()
+    except BaseException:
+        proc.kill()
+        raise
+    finally:
+        proc.stderr.close()
+    if code != 0:
+        raise RuntimeError("could not encode the stabilized clip: " + err.decode("utf-8", "replace")[-300:])
+
+
+def _trim_video_ffmpeg(ffmpeg, raw_mp4, out_mp4, overlap_frames, fps=FPS):
+    """Video-only copy of ``raw_mp4`` without its first ``overlap_frames`` frames, frame-exact (re-encoded once)."""
+    cmd = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-i", str(raw_mp4), "-map", "0:v:0",
+           "-vf", f"trim=start_frame={int(overlap_frames)},setpts=N/({int(fps)}*TB)", "-r", str(int(fps)), "-an",
+           "-c:v", "libx264", "-crf", str(CLIP_VIDEO_CRF), "-preset", CLIP_VIDEO_PRESET, "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_mp4)]
+    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        raise RuntimeError("could not trim the motion-context overlap: " + proc.stderr.decode("utf-8", "replace")[-300:])
+
+
+def compute_mp4_body_stats(ffmpeg, mp4_path, *, max_frames=24, total_frames=None, width=0, height=0):
+    """``uf_overlap.compute_body_grade_stats`` of up to ``max_frames`` evenly spaced frames of an MP4: clip 0's stats become the
+    anchor of clips 1..N. None when torch / uf_overlap is unavailable or the clip cannot be read (never raises)."""
+    try:
+        uf = _load_uf_overlap()
+        if uf is None:
+            return None
+        info = None
+        if not (total_frames and width and height):
+            info = probe_media(ffmpeg, mp4_path)
+            total_frames, width, height = info["frames"], info["width"], info["height"]
+        stride = max(1, int(total_frames) // max(1, int(max_frames)))
+        frames = _read_rgb_frames(ffmpeg, mp4_path, width, height, select=f"select=not(mod(n\\,{stride}))" if stride > 1 else None)
+        with _uf_cpu_context(uf):
+            return uf.compute_body_grade_stats(frames)
+    except Exception as exc:
+        _LOG.warning("tela motion context: clip stats unavailable (%s)", exc)
+        return None
+
+
+def update_uf_anchor(anchor_stats, clip_stats):
+    """``uf_overlap.maybe_update_anchor`` guarded: the anchor follows a deliberate lighting change, never a crushed clip."""
+    if clip_stats is None:
+        return anchor_stats
+    if anchor_stats is None:
+        return clip_stats
+    uf = _load_uf_overlap()
+    return uf.maybe_update_anchor(anchor_stats, clip_stats) if uf is not None else anchor_stats
+
+
+def _stabilize_and_write(ffmpeg, raw_mp4, prev_tail_mp4, overlap, out_mp4, out_last_png, media_info, anchor_stats, fps):
+    """The torch path: grade-match the clip to the previous tail, ease the seam, drop the overlap, write the body. Raises on any failure."""
+    uf = _load_uf_overlap()
+    if uf is None:
+        raise RuntimeError("uf_overlap unavailable")
+    w, h = int(media_info["width"]), int(media_info["height"])
+    prev_tail = _read_rgb_frames(ffmpeg, prev_tail_mp4, w, h)
+    pixels = _read_rgb_frames(ffmpeg, raw_mp4, w, h)
+    if int(pixels.shape[0]) <= overlap:
+        raise RuntimeError(f"decoded {int(pixels.shape[0])} frames, overlap is {overlap}")
+    with _uf_cpu_context(uf):
+        info = uf.stabilize_dwd_overlap_frames(pixels, prev_tail, overlap, mode="smooth_ycbcr", anchor_stats=anchor_stats,
+                                               anchor_pull=0.25 if anchor_stats else 0.0)
+        body = pixels[overlap:]
+        if not info.get("lut_skipped"):
+            uf.boundary_offset_decay(prev_tail, body, hold_frames=4)
+            uf.seam_hf_ease_inplace(prev_tail, body)
+    _write_rgb_mp4(ffmpeg, body, out_mp4, fps)
+    save_frame_png(body[-1], out_last_png)
+    with _uf_cpu_context(uf):
+        stats = uf.compute_body_grade_stats(body)
+    return dict(info), stats
+
+
+def finalize_motion_context_clip(ffmpeg, raw_mp4, raw_pcm, *, prev_tail_mp4, overlap_frames, out_mp4, out_pcm, out_last_png, media_info,
+                                 chain_stab=False, anchor_stats=None, raw_last_png=None, fps=FPS):
+    """Turn a clip rendered with motion context into exactly the frames it adds to the chain.
+
+    tela renders the whole clip; its first ``overlap_frames`` reproduce the previous clip's tail. They are dropped here from the video
+    (frame-exact) and from the PCM (sample-exact, with a 10 ms fade-in at the cut), so the cache stores final frames with
+    ``trim_frames=0``. With ``chain_stab`` (and a ``prev_tail_mp4``) the clip is first grade-matched to that tail with ``uf_overlap``
+    (``anchor_stats`` = clip 0's, weak pull) and its seam eased; if torch / uf_overlap is missing or fails it falls back to the plain
+    ffmpeg trim. Returns ``{"mp4", "last_frame_png", "audio_pcm_f32", "media_info", "stab_info", "clip_stats"}``."""
+    overlap = int(overlap_frames)
+    raw_frames = int(media_info["frames"])
+    body_frames = raw_frames - overlap
+    if overlap < 0 or body_frames <= 0:
+        raise ValueError(f"cannot trim {overlap} frames off a {raw_frames}-frame clip")
+    Path(out_mp4).parent.mkdir(parents=True, exist_ok=True)
+    pcm_out = _trim_pcm(raw_pcm, out_pcm, overlap, media_info.get("sample_rate"), fps)
+    stab_info, clip_stats, done = {"applied": False, "reason": "chain_stab off"}, None, False
+    if chain_stab and prev_tail_mp4 and Path(prev_tail_mp4).is_file():
+        try:
+            stab_info, clip_stats = _stabilize_and_write(ffmpeg, raw_mp4, prev_tail_mp4, overlap, out_mp4, out_last_png, media_info, anchor_stats, fps)
+            done = True
+        except Exception as exc:
+            _LOG.warning("tela motion context: overlap stabilization failed (%s); the clip is only trimmed", exc)
+            stab_info, clip_stats = {"applied": False, "reason": f"fallback: {type(exc).__name__}"}, None
+    if not done:
+        _trim_video_ffmpeg(ffmpeg, raw_mp4, out_mp4, overlap, fps)
+        if raw_last_png and Path(raw_last_png).is_file():
+            shutil.copyfile(str(raw_last_png), str(out_last_png))
+        else:
+            extract_last_frame_png(ffmpeg, out_mp4, out_last_png, body_frames)
+    return {"mp4": str(out_mp4), "last_frame_png": str(out_last_png), "audio_pcm_f32": pcm_out,
+            "media_info": {**media_info, "frames": body_frames}, "stab_info": stab_info, "clip_stats": clip_stats}
+
+
 def split_batch_mp4(ffmpeg, batch_mp4, frame_counts, out_dir, fps=FPS):
     """Cut one multi-shot render into one MP4 per clip, frame- and sample-exact, with matching audio slices.
 
@@ -1192,7 +1559,7 @@ def render_pending(tela_bin, ffmpeg, **kwargs):
 
 
 def render_pending_rich(tela_bin, ffmpeg, *, jobs, settings, work_dir, models_root, first_frame_png=None, progress_hook=None,
-                        interrupted=None, popen=subprocess.Popen, prepare=prepare_gpu, serve=None):
+                        interrupted=None, popen=subprocess.Popen, prepare=prepare_gpu, serve=None, context_video_mp4=None, context_audio_pcm=None):
     """Render pending clips with tela and return one result dict per clip.
 
     ``jobs``: ordered list of ``{"prompt", "duration", "seed", "refs"}`` (``refs`` = that clip's picture paths).
@@ -1201,6 +1568,9 @@ def render_pending_rich(tela_bin, ffmpeg, *, jobs, settings, work_dir, models_ro
     ``tela serve`` writes the lossless sidecars).
     ``serve``: a ``TelaServeManager``: the clips are rendered by the persistent server (one request per clip, each continuing
     from the lossless last frame of the one before). When the server cannot start or dies twice, the rest renders with the CLI.
+    ``context_video_mp4`` / ``context_audio_pcm``: the cached clip before ``jobs[0]`` (resume); with a tela that reports
+    ``motion_context`` the first clip continues from its last frames instead of ``first_frame_png``. Each result also carries
+    ``used_motion_context`` (frames, 0 = 1-frame first-frame chaining); a motion-context clip is already trimmed of its overlap.
     CLI: one job runs ``tela render -o clip.mp4``; several run ONE warm process with ``--shots @storyboard.json`` and the batch
     file is cut into exact per-clip files with ``split_batch_mp4``.
     """
@@ -1214,7 +1584,8 @@ def render_pending_rich(tela_bin, ffmpeg, *, jobs, settings, work_dir, models_ro
     if serve is not None:
         try:
             done = serve.render_jobs(tela_bin, jobs=jobs, frames=frames, settings=settings, work=work, models_root=models_root,
-                                     first_frame_png=first_frame_png, progress_hook=progress_hook, interrupted=interrupted, prepare=prepare)
+                                     first_frame_png=first_frame_png, progress_hook=progress_hook, interrupted=interrupted, prepare=prepare,
+                                     context_video_mp4=context_video_mp4, context_audio_pcm=context_audio_pcm, ffmpeg=ffmpeg)
             return done
         except ServeUnavailable as exc:
             done = list(exc.done)
@@ -1257,7 +1628,7 @@ def _render_cli(tela_bin, ffmpeg, jobs, frames, settings, work, models_root, fir
 
 
 def _cli_result(path):
-    return {"mp4": str(path), "last_frame_png": None, "audio_pcm_f32": None, "media_info": None}
+    return {"mp4": str(path), "last_frame_png": None, "audio_pcm_f32": None, "media_info": None, "used_motion_context": 0}
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1309,19 +1680,29 @@ def pick_port(preferred=DEFAULT_SERVE_PORT):
     raise OSError("no free loopback port for tela serve")
 
 
-def flags_to_serve_options(flags, checkpoint_name=None, text_encoder=None, first_frame=None):
+def flags_to_serve_options(flags, checkpoint_name=None, text_encoder=None, first_frame=None, context_video=None, context_audio=None,
+                          save_x0_tail=None, context_x0=None):
     """CLI-style ``--key value`` flags as the ``key=value`` strings of a render request's ``options``.
 
     Repeated flags stay repeated (``--quant dit=int8 --quant text=auto`` -> ``quant=dit=int8``, ``quant=text=auto``); a flag with no
     value becomes the bare key. ``cfg`` is dropped (it is a top-level field). Checkpoint, text encoder and first frame come first.
+    ``context_video`` (``"<mp4>:<frames>"``) sends ``context-video`` + ``context-audio`` (``"auto"`` when None) and supersedes ``first_frame``:
+    tela rejects both together. ``save_x0_tail`` / ``context_x0`` (paths) send ``save-x0-tail=`` / ``context-x0=`` (x0-latent chaining).
     """
     options = []
     if checkpoint_name:
         options.append(f"checkpoint={checkpoint_name}")
     if text_encoder:
         options.append(f"text-encoder={text_encoder}")
-    if first_frame:
+    if context_video:
+        options.append(f"context-video={context_video}")
+        options.append(f"context-audio={context_audio if context_audio is not None else 'auto'}")
+    elif first_frame:
         options.append(f"first-frame={first_frame}")
+    if save_x0_tail:
+        options.append(f"save-x0-tail={save_x0_tail}")
+    if context_x0:
+        options.append(f"context-x0={context_x0}")
     items = [str(f) for f in flags]
     i = 0
     while i < len(items):
@@ -1446,7 +1827,7 @@ class TelaServeManager:
                     if not line.strip():
                         continue
                     self.output_tail.append(line[:_TAIL_LINE_CHARS])
-                    if "[tela:perf]" in line or "f1_audio" in line:
+                    if "[tela:perf]" in line or "f1_audio" in line or "context frames=" in line:
                         _LOG.info("%s", line.strip()[:400])
             except (OSError, ValueError):
                 pass
@@ -1592,11 +1973,18 @@ class TelaServeManager:
 
     # -- rendering -----------------------------------------------------------------------------------------------
 
-    def render_jobs(self, tela_bin, *, jobs, frames, settings, work, models_root, first_frame_png, progress_hook, interrupted, prepare):
-        """One POST /render per clip; clip k+1 starts from the lossless last frame of clip k. Returns the rich result per clip."""
-        results, restarts = [], 0
-        chain_stab = bool(settings.get("chain_stab")) and (len(jobs) > 1 or bool(first_frame_png))
+    def render_jobs(self, tela_bin, *, jobs, frames, settings, work, models_root, first_frame_png, progress_hook, interrupted, prepare,
+                    context_video_mp4=None, context_audio_pcm=None, ffmpeg=None):
+        """One POST /render per clip; returns the rich result per clip.
+
+        Clip k+1 continues from the last ``context_length`` frames + audio of clip k (``context-video`` / ``context-audio``) when the
+        running tela reports ``motion_context``; tela then re-renders those frames, so the clip is stabilized against the tail and
+        trimmed of them (video and PCM) before it is returned. Otherwise it starts from the lossless last frame of clip k (``first-frame``)."""
+        results, restarts, warned = [], 0, False
+        chain_stab = bool(settings.get("chain_stab")) and (len(jobs) > 1 or bool(first_frame_png) or bool(context_video_mp4))
         anchor = compute_png_ycbcr_stats(first_frame_png) if chain_stab and first_frame_png else None
+        uf_anchor, uf_anchor_set = None, False
+        ffmpeg = ffmpeg or "ffmpeg"
         with self._lock:
             self._cancel_idle()
         prepare()
@@ -1610,13 +1998,53 @@ class TelaServeManager:
             self.vram_resident = True
             try:
                 run_settings = {**settings, "flags": filter_unsupported_flags(settings["flags"], self.capabilities)}
+                ctx_frames = motion_context_enabled(settings.get("context_length", 0), self.capabilities, env=self._environ())
+                audio_ctx = max(0, int(settings.get("audio_context_length") or 0))
+                x0_on = bool(ctx_frames) and x0_context_enabled(settings.get("accel_mode"), settings.get("recipe_opts"), self.capabilities,
+                                                                env=self._environ())
+                if not ctx_frames and not warned and motion_context_wanted(settings.get("context_length", 0), env=self._environ()) > 0 \
+                        and (len(jobs) > 1 or context_video_mp4):
+                    warned = True
+                    _LOG.info("tela serve does not report the motion_context capability: chaining with the 1-frame first-frame instead of "
+                              "the %d-frame motion context (set TELA_MOTION_CONTEXT=on to force it)", motion_context_wanted(settings.get("context_length", 0), env=self._environ()))
                 while len(results) < len(jobs):
                     idx = len(results)
+                    ctx = self._motion_context_inputs(ffmpeg, results, context_video_mp4, context_audio_pcm, ctx_frames, frames[idx], work, idx, audio_ctx)
+                    # x0 chaining: every clip but the last saves its x0 tail; a clip with motion context also reads the previous one's when it
+                    # exists. The pixel context (context-video / context-audio) is still sent: it carries the audio context and the tail the
+                    # overlap stabilizer matches against; tela skips the video decode + VAE encode itself when context_x0 is present.
+                    x0_save = str(work / f"clip_{idx:03d}.x0_tail.safetensors") if x0_on and idx < len(jobs) - 1 else None
+                    x0_prev = work / f"clip_{idx - 1:03d}.x0_tail.safetensors" if x0_on and idx > 0 else None
+                    x0_ctx = str(x0_prev) if ctx and x0_prev is not None and x0_prev.is_file() else None
+                    if ctx:
+                        if chain_stab and not uf_anchor_set:
+                            uf_anchor, uf_anchor_set = compute_mp4_body_stats(ffmpeg, ctx["tail_mp4"]), True
+                        raw = self._render_one(client, jobs, frames, idx, run_settings, work, None, progress_hook, interrupted,
+                                               context_video=ctx["video_opt"], context_audio=ctx["audio_opt"], save_x0_tail=x0_save, context_x0=x0_ctx)
+                        fin = finalize_motion_context_clip(
+                            ffmpeg, raw["mp4"], raw["audio_pcm_f32"], prev_tail_mp4=ctx["tail_mp4"], overlap_frames=ctx_frames,
+                            out_mp4=work / f"clip_{idx:03d}_final.mp4", out_pcm=work / f"clip_{idx:03d}_final.f32",
+                            out_last_png=work / f"clip_{idx:03d}_final_last.png", media_info=raw["media_info"], chain_stab=chain_stab,
+                            anchor_stats=uf_anchor, raw_last_png=raw["last_frame_png"])
+                        if chain_stab:
+                            uf_anchor = update_uf_anchor(uf_anchor, fin["clip_stats"])
+                        results.append({"mp4": fin["mp4"], "last_frame_png": fin["last_frame_png"], "audio_pcm_f32": fin["audio_pcm_f32"],
+                                        "media_info": fin["media_info"], "used_motion_context": ctx_frames})
+                        stab = fin["stab_info"]
+                        detail = ", ".join(f"{k}={stab[k]:.4g}" if isinstance(stab.get(k), float) else f"{k}={stab[k]}"
+                                           for k in ("mode", "ovl_mad", "seam_mad", "reason") if stab.get(k) is not None)
+                        _LOG.info("tela: clip %d/%d continued from %d context frames (trimmed to %d frames, stabilized: %s%s)", idx + 1, len(jobs),
+                                  ctx_frames, fin["media_info"]["frames"], bool(stab.get("applied")), f"; {detail}" if detail else "")
+                        continue
                     previous = results[-1]["last_frame_png"] if results else first_frame_png
                     if chain_stab and previous:
                         fb_name = f"clip_{idx - 1:03d}_fb.png" if results else "first_frame_fb.png"
                         previous = prepare_tela_feedback_frame(previous, work / fb_name, anchor_stats=anchor)
-                    results.append(self._render_one(client, jobs, frames, idx, run_settings, work, previous, progress_hook, interrupted))
+                    results.append(self._render_one(client, jobs, frames, idx, run_settings, work, previous, progress_hook, interrupted,
+                                                    save_x0_tail=x0_save))
+                    if chain_stab and ctx_frames and not uf_anchor_set and results[-1].get("media_info"):
+                        mi = results[-1]["media_info"]
+                        uf_anchor, uf_anchor_set = compute_mp4_body_stats(ffmpeg, results[-1]["mp4"], total_frames=mi["frames"], width=mi["width"], height=mi["height"]), True
                     if chain_stab and idx < len(jobs) - 1 and results[-1].get("last_frame_png"):
                         anchor = maybe_update_png_anchor(anchor, compute_png_ycbcr_stats(results[-1]["last_frame_png"])) if anchor is not None \
                             else compute_png_ycbcr_stats(results[-1]["last_frame_png"])
@@ -1633,12 +2061,51 @@ class TelaServeManager:
                 self._rendering = False
                 self._schedule_idle()
 
-    def _render_one(self, client, jobs, frames, idx, settings, work, first_frame, progress_hook, interrupted):
+    @staticmethod
+    def _motion_context_inputs(ffmpeg, results, context_video_mp4, context_audio_pcm, ctx_frames, clip_frames, work, idx, audio_ctx):
+        """``{"tail_mp4", "video_opt", "audio_opt"}`` for clip ``idx``, or None when it chains through ``first-frame`` instead
+        (motion context off, nothing before it, or a clip too short to hold the context)."""
+        if ctx_frames <= 0 or int(clip_frames) <= ctx_frames:
+            return None
+        if results:
+            prev = results[-1]
+            total = int((prev.get("media_info") or {}).get("frames") or 0)
+            if total < ctx_frames:
+                return None
+            src_mp4, src_pcm = prev["mp4"], prev.get("audio_pcm_f32")
+            rate = int((prev.get("media_info") or {}).get("sample_rate") or 0)
+        elif context_video_mp4 and Path(context_video_mp4).is_file():
+            src_mp4, src_pcm, rate = str(context_video_mp4), context_audio_pcm, 0
+            try:
+                total = int(probe_media(ffmpeg, src_mp4)["frames"])
+            except Exception as exc:
+                _LOG.warning("tela motion context: cannot read the cached clip before clip %d (%s); using first-frame", idx + 1, exc)
+                return None
+            if total < ctx_frames:
+                return None
+        else:
+            return None
+        tail_mp4, tail_pcm = work / f"clip_{idx:03d}_ctx.mp4", work / f"clip_{idx:03d}_ctx.f32"
+        try:
+            tail_mp4, tail_pcm = extract_tail_context(ffmpeg, src_mp4, total, ctx_frames, tail_mp4, audio_pcm_f32=src_pcm, audio_rate=rate,
+                                                      out_pcm=tail_pcm,
+                                                      audio_tail_frames=max(ctx_frames, audio_ctx) if audio_ctx > 0 else ctx_frames)
+        except Exception as exc:
+            _LOG.warning("tela motion context: cannot cut the context tail before clip %d (%s); using first-frame", idx + 1, exc)
+            return None
+        if tail_pcm:
+            audio_opt = f"{tail_pcm}:{audio_ctx}" if audio_ctx > 0 else str(tail_pcm)
+        else:
+            audio_opt = f"auto:{audio_ctx}" if audio_ctx > 0 else "auto"
+        return {"tail_mp4": tail_mp4, "video_opt": f"{tail_mp4}:{ctx_frames}", "audio_opt": audio_opt}
+
+    def _render_one(self, client, jobs, frames, idx, settings, work, first_frame, progress_hook, interrupted, context_video=None, context_audio=None,
+                    save_x0_tail=None, context_x0=None):
         job, total = jobs[idx], len(jobs)
         out = work / f"clip_{idx:03d}.mp4"
         last_png = work / f"clip_{idx:03d}_last.png"
         pcm = work / f"clip_{idx:03d}.f32"
-        for stale in (out, last_png, pcm):
+        for stale in (out, last_png, pcm, *([Path(save_x0_tail)] if save_x0_tail else [])):
             stale.unlink(missing_ok=True)
         refs = job["refs"] if job.get("refs") is not None else settings["pictures"]
         payload = {
@@ -1647,7 +2114,8 @@ class TelaServeManager:
             "cfg": 1.0, "crf": CLIP_VIDEO_CRF, "pix_fmt": "yuv420p", "out": str(out), "last_frame_out": str(last_png),
             "audio_pcm_out": str(pcm),
             "options": flags_to_serve_options(settings["flags"], checkpoint_name=settings["checkpoint"], text_encoder=settings.get("text_encoder"),
-                                              first_frame=first_frame),
+                                              first_frame=first_frame, context_video=context_video, context_audio=context_audio,
+                                              save_x0_tail=save_x0_tail, context_x0=context_x0),
         }
         outcome = {}
 
@@ -1698,6 +2166,7 @@ class TelaServeManager:
             "media_info": {"frames": int(body.get("frames") or frames[idx]), "width": int(body.get("width") or settings["width"]),
                            "height": int(body.get("height") or settings["height"]), "fps": float(FPS),
                            "sample_rate": int(body.get("audio_rate") or 0), "channels": 2 if samples > 0 else 0, "has_audio": samples > 0},
+            "used_motion_context": 0,
         }
 
 
@@ -1728,6 +2197,15 @@ def get_serve_manager():
         if _MANAGER is None:
             _MANAGER = TelaServeManager()
         return _MANAGER
+
+
+def live_serve_capabilities():
+    """``GET /status`` capabilities of the resident tela serve, or None when none is running (nothing is started)."""
+    manager = _MANAGER
+    try:
+        return dict(manager.capabilities) if manager is not None and manager.alive() else None
+    except Exception:
+        return None
 
 
 def free_serve_vram():

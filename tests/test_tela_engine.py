@@ -1635,11 +1635,23 @@ class ServeOptions(unittest.TestCase):
         self.assertIsNone(te.serve_progress({"stage": "idle"}, 0, 1))
 
 
+def write_media(mp4, pcm, frames, width, height, rate=32000, fps=24):
+    """A real video-only H.264 MP4 of ``frames`` frames and a raw interleaved stereo float32 PCM of the same duration; returns the sample count."""
+    subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate={fps}",
+                    "-frames:v", str(int(frames)), "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", str(mp4)], check=True)
+    n = int(round(frames / float(fps) * rate))
+    wave = np.stack([np.linspace(-0.5, 0.5, n, dtype=np.float32), np.linspace(0.5, -0.5, n, dtype=np.float32)], axis=1)
+    wave.astype("<f4").tofile(str(pcm))
+    return n
+
+
 class MockServe:
     """A real ThreadingHTTPServer speaking the tela serve protocol; records every request."""
 
-    def __init__(self, status_code=200, render_delay=0.0, drop_renders=0):
+    def __init__(self, status_code=200, render_delay=0.0, drop_renders=0, capabilities=None, real_media=False):
         self.requests = []
+        self.capabilities = capabilities
+        self.real_media = real_media
         self.status_code = status_code
         self.render_delay = render_delay
         self.drop_renders = drop_renders
@@ -1673,8 +1685,11 @@ class MockServe:
                     if mock_self.status_code != 200:
                         return self.reply(mock_self.status_code, {"error": "not found"})
                     n = mock_self.status_calls
-                    return self.reply(200, {"ok": True, "busy": mock_self.render_active, "stage": "denoise", "step": min(4, n), "steps": 4,
-                                            "block": 0, "blocks": 0, "pct": 10 * n})
+                    body = {"ok": True, "busy": mock_self.render_active, "stage": "denoise", "step": min(4, n), "steps": 4,
+                            "block": 0, "blocks": 0, "pct": 10 * n}
+                    if mock_self.capabilities is not None:
+                        body["capabilities"] = mock_self.capabilities
+                    return self.reply(200, body)
                 self.reply(404, {"ok": False})
 
             def do_POST(self):
@@ -1696,12 +1711,20 @@ class MockServe:
                             return self.reply(499, {"ok": False, "error": "cancelled"})
                     finally:
                         mock_self.render_active = False
-                    Path(payload["out"]).write_bytes(b"mp4")
-                    Path(payload["last_frame_out"]).write_bytes(b"png")
-                    Path(payload["audio_pcm_out"]).write_bytes(b"\0" * 32)
+                    for opt in payload.get("options", ()):
+                        if opt.startswith("save-x0-tail="):
+                            Path(opt.split("=", 1)[1]).write_bytes(b"x0")
+                    if mock_self.real_media:
+                        samples = write_media(payload["out"], payload["audio_pcm_out"], payload["frames"], payload["width"], payload["height"])
+                        Path(payload["last_frame_out"]).write_bytes(b"png")
+                    else:
+                        samples = 4
+                        Path(payload["out"]).write_bytes(b"mp4")
+                        Path(payload["last_frame_out"]).write_bytes(b"png")
+                        Path(payload["audio_pcm_out"]).write_bytes(b"\0" * 32)
                     return self.reply(200, {"ok": True, "out": payload["out"], "frames": payload["frames"], "width": payload["width"],
                                             "height": payload["height"], "wall_ms": 1.0, "dit_ms": 1.0, "encode_ms": 1.0, "decode_ms": 1.0,
-                                            "io_ms": 1.0, "cache_hit": False, "audio_samples": 4, "audio_rate": 32000,
+                                            "io_ms": 1.0, "cache_hit": False, "audio_samples": samples, "audio_rate": 32000,
                                             "last_frame_out": payload["last_frame_out"], "audio_pcm_out": payload["audio_pcm_out"]})
                 self.reply(404, {"ok": False})
 
@@ -1991,6 +2014,510 @@ class ManagedServeProcess(unittest.TestCase):
             self.assertTrue(Path(second[0]["mp4"]).is_file())
             manager.shutdown()
             self.assertIsNotNone(proc.poll())
+
+
+class MotionContextGating(unittest.TestCase):
+    def test_normalize_frames(self):
+        n = te.normalize_motion_context_frames
+        self.assertEqual([n(v) for v in ("22", 22, 5, "39", "56")], [22, 22, 5, 39, 56])
+        self.assertEqual([n(v) for v in (0, None, "auto", "", "x", 4, -3)], [0] * 7)
+        self.assertEqual((n(20), n(30), n(100)), (22, 22, 56))
+        self.assertEqual(te.VALID_MOTION_CONTEXT_FRAMES, (5, 22, 39, 56))
+        self.assertEqual(te.DEFAULT_MOTION_CONTEXT_FRAMES, 22)
+
+    def test_wanted_follows_env_and_length(self):
+        self.assertEqual(te.motion_context_wanted("22", env={}), 22)
+        self.assertEqual(te.motion_context_wanted("22", env={"TELA_MOTION_CONTEXT": "off"}), 0)
+        self.assertEqual(te.motion_context_wanted("22", env={"TELA_MOTION_CONTEXT": "on"}), 22)
+        self.assertEqual(te.motion_context_wanted(0, env={}), 0)
+        self.assertEqual(te.motion_context_wanted("auto", env={}), 0)
+
+    def test_enabled_needs_the_capability_unless_forced(self):
+        caps = {"motion_context": True}
+        self.assertEqual(te.motion_context_enabled("22", caps, env={}), 22)
+        self.assertEqual(te.motion_context_enabled("22", {}, env={}), 0)
+        self.assertEqual(te.motion_context_enabled("22", None, env={}), 0)
+        self.assertEqual(te.motion_context_enabled("22", {"motion_context": "yes"}, env={}), 0)
+        self.assertEqual(te.motion_context_enabled("22", {"motion_context": False}, env={"TELA_MOTION_CONTEXT": "on"}), 22)
+        self.assertEqual(te.motion_context_enabled("22", caps, env={"TELA_MOTION_CONTEXT": "off"}), 0)
+        self.assertEqual(te.motion_context_enabled(3, caps, env={}), 0)
+
+    def test_backend_signature_is_unchanged_without_motion_context(self):
+        base = te.backend_signature(True, "fp8", f1_audio=True)
+        self.assertEqual(te.backend_signature(True, "fp8", f1_audio=True, motion_context=0, audio_context=8), base)
+        self.assertEqual(te.backend_signature(True, "fp8", f1_audio=True, motion_context=22), base + ["mctx:22"])
+        self.assertEqual(te.backend_signature(True, "fp8", motion_context=22, audio_context=22), ["tela", "fp8", "mctx:22"])
+        self.assertEqual(te.backend_signature(True, "fp8", motion_context=22, audio_context=8), ["tela", "fp8", "mctx:22", "actx:8"])
+        self.assertIsNone(te.backend_signature(False, "fp8", motion_context=22))
+
+    def test_serve_options_context_supersedes_first_frame(self):
+        opts = te.flags_to_serve_options(["--steps", "4"], checkpoint_name="ck", first_frame="/w/f.png", context_video="/w/t.mp4:22",
+                                         context_audio="/w/t.f32")
+        self.assertEqual(opts[:3], ["checkpoint=ck", "context-video=/w/t.mp4:22", "context-audio=/w/t.f32"])
+        self.assertFalse(any(o.startswith("first-frame=") for o in opts))
+        auto = te.flags_to_serve_options([], context_video="/w/t.mp4:22")
+        self.assertEqual(auto, ["context-video=/w/t.mp4:22", "context-audio=auto"])
+        self.assertEqual(te.flags_to_serve_options([], first_frame="/w/f.png"), ["first-frame=/w/f.png"])
+
+
+@unittest.skipUnless(FFMPEG and np is not None, "needs ffmpeg and numpy")
+class MotionContextMedia(unittest.TestCase):
+    W, H = 64, 48
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.raw = self.dir / "raw.mp4"
+        self.pcm = self.dir / "raw.f32"
+        self.samples = write_media(self.raw, self.pcm, 60, self.W, self.H)
+        self.info = {"frames": 60, "width": self.W, "height": self.H, "fps": 24.0, "sample_rate": 32000, "channels": 2, "has_audio": True}
+
+    def test_extract_tail_cuts_video_and_pcm(self):
+        mp4, pcm = te.extract_tail_context(FFMPEG, self.raw, 60, 22, self.dir / "t.mp4", audio_pcm_f32=self.pcm, audio_rate=32000, out_pcm=self.dir / "t.f32")
+        self.assertEqual(te.probe_media(FFMPEG, mp4)["frames"], 22)
+        tail = np.fromfile(pcm, dtype="<f4").reshape(-1, 2)
+        full = np.fromfile(self.pcm, dtype="<f4").reshape(-1, 2)
+        self.assertEqual(tail.shape[0], 37 * 800)
+        np.testing.assert_array_equal(tail, full[-tail.shape[0]:])
+
+    def test_extract_tail_without_pcm_is_video_only_here(self):
+        mp4, pcm = te.extract_tail_context(FFMPEG, self.raw, 60, 5, self.dir / "t5.mp4")
+        self.assertIsNone(pcm)
+        self.assertEqual(te.probe_media(FFMPEG, mp4)["frames"], 5)
+        with self.assertRaises(ValueError):
+            te.extract_tail_context(FFMPEG, self.raw, 10, 22, self.dir / "x.mp4")
+
+    def finalize(self, **kw):
+        tail, _ = te.extract_tail_context(FFMPEG, self.raw, 60, 22, self.dir / "prev.mp4")
+        return te.finalize_motion_context_clip(
+            FFMPEG, self.raw, self.pcm, prev_tail_mp4=tail, overlap_frames=22, out_mp4=self.dir / "o.mp4", out_pcm=self.dir / "o.f32",
+            out_last_png=self.dir / "o.png", media_info=dict(self.info), **kw)
+
+    def check_trimmed(self, out):
+        self.assertEqual(out["media_info"]["frames"], 38)
+        self.assertEqual(self.info["frames"], 60, "the caller's media_info is not modified")
+        self.assertEqual(te.probe_media(FFMPEG, out["mp4"])["frames"], 38)
+        pcm = np.fromfile(out["audio_pcm_f32"], dtype="<f4").reshape(-1, 2)
+        self.assertEqual(pcm.shape[0], self.samples - int(round(22 / 24 * 32000)))
+        self.assertTrue(Path(out["last_frame_png"]).is_file())
+        return pcm
+
+    def test_trim_without_chain_stab_is_exact_with_a_fade_in(self):
+        out = self.finalize(chain_stab=False)
+        pcm = self.check_trimmed(out)
+        full = np.fromfile(self.pcm, dtype="<f4").reshape(-1, 2)
+        cut = int(round(22 / 24 * 32000))
+        self.assertEqual(float(pcm[0, 0]), 0.0)
+        fade = int(round(0.010 * 32000))
+        np.testing.assert_allclose(pcm[fade:], full[cut + fade:], atol=0)
+        self.assertLess(abs(float(pcm[fade // 2, 0])), abs(float(full[cut + fade // 2, 0])) + 1e-6)
+        self.assertFalse(out["stab_info"]["applied"])
+        self.assertIsNone(out["clip_stats"])
+        self.assertFalse(te.probe_media(FFMPEG, out["mp4"])["has_audio"], "the cached blob is video-only")
+
+    def test_tail_pcm_aligns_up_to_the_audio_latent_grid(self):
+        _, pcm = te.extract_tail_context(FFMPEG, self.raw, 60, 22, self.dir / "g.mp4", audio_pcm_f32=self.pcm, audio_rate=32000, out_pcm=self.dir / "g.f32")
+        self.assertEqual(np.fromfile(pcm, dtype="<f4").size // 2, 37 * 800)
+        _, pcm = te.extract_tail_context(FFMPEG, self.raw, 60, 22, self.dir / "g2.mp4", audio_pcm_f32=self.pcm, audio_rate=32000,
+                                         out_pcm=self.dir / "g2.f32", audio_tail_frames=39)
+        self.assertEqual(np.fromfile(pcm, dtype="<f4").size // 2, int(round(39 * 5 / 3)) * 800)
+
+    def test_stabilizer_and_stats_never_use_cuda(self):
+        try:
+            import uf_overlap
+        except Exception:
+            self.skipTest("needs torch + uf_overlap")
+        seen = []
+        real = uf_overlap._device
+        with mock.patch.object(torch.cuda, "is_available", return_value=True):
+            self.assertEqual(real().type, "cuda")
+            with uf_overlap.cpu_only():
+                with uf_overlap.cpu_only():
+                    self.assertEqual(real().type, "cpu")
+                self.assertEqual(real().type, "cpu")
+            self.assertEqual(real().type, "cuda", "restored after the block")
+            other = []
+            with uf_overlap.cpu_only():
+                t = threading.Thread(target=lambda: other.append(real().type))
+                t.start()
+                t.join()
+            self.assertEqual(other, ["cuda"], "thread-local: other threads are unaffected")
+
+            def spy():
+                seen.append(real().type)
+                return real()
+            with mock.patch.object(uf_overlap, "_device", spy):
+                self.assertIsNotNone(te.compute_mp4_body_stats(FFMPEG, self.raw))
+                tail, _ = te.extract_tail_context(FFMPEG, self.raw, 60, 22, self.dir / "c.mp4")
+                te.finalize_motion_context_clip(FFMPEG, self.raw, self.pcm, prev_tail_mp4=tail, overlap_frames=22, out_mp4=self.dir / "c_o.mp4",
+                                                out_pcm=self.dir / "c_o.f32", out_last_png=self.dir / "c_o.png", media_info=dict(self.info), chain_stab=True)
+        self.assertTrue(seen and set(seen) == {"cpu"}, seen)
+
+    def test_tail_and_trim_use_exact_cfr_and_verify_the_frame_count(self):
+        cmds = []
+        real = subprocess.run
+
+        def spy(cmd, *a, **kw):
+            if "-vf" in cmd:
+                cmds.append(list(cmd))
+            return real(cmd, *a, **kw)
+        with mock.patch.object(te.subprocess, "run", spy):
+            te.extract_tail_context(FFMPEG, self.raw, 60, 22, self.dir / "cfr.mp4")
+            self.finalize(chain_stab=False)
+        for cmd in cmds:
+            vf = cmd[cmd.index("-vf") + 1]
+            if vf.startswith("trim=start_frame="):
+                self.assertTrue(vf.endswith("setpts=N/(24*TB)"), vf)
+                self.assertEqual(cmd[cmd.index("-r") + 1], "24")
+        self.assertEqual(sum(1 for c in cmds if "trim=start_frame=22," in c[c.index("-vf") + 1]), 1, "the overlap trim")
+        self.assertEqual(sum(1 for c in cmds if "trim=start_frame=38," in c[c.index("-vf") + 1]), 2, "the two tail cuts")
+        self.assertEqual(te.probe_media(FFMPEG, self.dir / "cfr.mp4")["frames"], 22)
+        short = {"frames": 21}
+        with mock.patch.object(te, "probe_media", return_value=short):
+            with self.assertRaisesRegex(RuntimeError, "cut to 21 frames, expected 22"):
+                te.extract_tail_context(FFMPEG, self.raw, 60, 22, self.dir / "cfr2.mp4")
+
+    def test_raw_last_frame_png_is_kept_when_given(self):
+        raw_png = self.dir / "raw_last.png"
+        raw_png.write_bytes(b"lossless")
+        out = self.finalize(chain_stab=False, raw_last_png=raw_png)
+        self.assertEqual(Path(out["last_frame_png"]).read_bytes(), b"lossless")
+
+    def test_chain_stab_stabilizes_and_trims(self):
+        try:
+            import uf_overlap  # noqa: F401
+        except Exception:
+            self.skipTest("needs torch + uf_overlap")
+        anchor = te.compute_mp4_body_stats(FFMPEG, self.raw)
+        self.assertIsNotNone(anchor)
+        out = self.finalize(chain_stab=True, anchor_stats=anchor)
+        self.check_trimmed(out)
+        self.assertIn("applied", out["stab_info"])
+        self.assertIsNotNone(out["clip_stats"])
+        self.assertIsNotNone(te.update_uf_anchor(anchor, out["clip_stats"]))
+
+    def test_chain_stab_falls_back_to_the_plain_trim(self):
+        with mock.patch.object(te, "_load_uf_overlap", return_value=None):
+            out = self.finalize(chain_stab=True)
+        self.check_trimmed(out)
+        self.assertFalse(out["stab_info"]["applied"])
+        self.assertIsNone(out["clip_stats"])
+
+    def test_overlap_that_swallows_the_clip_is_refused(self):
+        with self.assertRaises(ValueError):
+            te.finalize_motion_context_clip(FFMPEG, self.raw, self.pcm, prev_tail_mp4=None, overlap_frames=60, out_mp4=self.dir / "o.mp4",
+                                            out_pcm=self.dir / "o.f32", out_last_png=self.dir / "o.png", media_info=dict(self.info))
+
+
+@unittest.skipUnless(FFMPEG and np is not None, "needs ffmpeg and numpy")
+class MotionContextServe(unittest.TestCase):
+    SET = {"checkpoint": "ck.safetensors", "width": 64, "height": 48, "flags": ["--steps", "4"], "pictures": ["/p/a.png"], "media_refs": [],
+           "text_encoder": None, "context_length": 22}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.work = Path(self.tmp.name)
+        self.mocks = []
+
+    def serve(self, capabilities, env=None):
+        mock_serve = MockServe(capabilities=capabilities, real_media=True)
+        self.addCleanup(mock_serve.stop)
+        manager = te.TelaServeManager(env={"TELA_SERVE_URL": mock_serve.url, **(env or {})}, startup_timeout=5, poll_interval=0.02,
+                                      status_interval=0.02, idle_free_s=0)
+        self.addCleanup(manager.shutdown)
+        return mock_serve, manager
+
+    def render(self, manager, n=2, settings=None, **kw):
+        jobs = [{"prompt": f"SECRET prompt {i}", "duration": 5, "seed": 10 + i, "refs": None} for i in range(n)]
+        return te.render_pending_rich("/bin/tela", FFMPEG, jobs=jobs, settings={**self.SET, **(settings or {})}, work_dir=self.work, models_root="/m",
+                                      progress_hook=None, prepare=lambda: None, serve=manager, interrupted=lambda: False, **kw)
+
+    def opt(self, req, key):
+        return next((o.split("=", 1)[1] for o in req["options"] if o.startswith(key + "=")), None)
+
+    def test_clip_1_continues_from_the_trimmed_tail_of_clip_0(self):
+        mock_serve, manager = self.serve({"motion_context": True})
+        r0, r1 = self.render(manager, 2)
+        q0, q1 = mock_serve.posts("/render")
+        self.assertIsNone(self.opt(q0, "context-video"))
+        self.assertEqual(q0["frames"], 124)
+        video = self.opt(q1, "context-video")
+        tail_mp4, count = video.rsplit(":", 1)
+        self.assertEqual(count, "22")
+        self.assertIsNone(self.opt(q1, "first-frame"))
+        self.assertEqual(self.opt(q1, "context-audio"), str(Path(tail_mp4).with_suffix(".f32")))
+        self.assertEqual(te.probe_media(FFMPEG, tail_mp4)["frames"], 22)
+        self.assertEqual(Path(self.opt(q1, "context-audio")).stat().st_size, 37 * 800 * 2 * 4)
+        # clip 0 is untouched, clip 1 is trimmed of the 22 frames tela re-rendered
+        self.assertEqual((r0["media_info"]["frames"], r0["used_motion_context"]), (124, 0))
+        self.assertEqual((r1["media_info"]["frames"], r1["used_motion_context"]), (102, 22))
+        self.assertEqual(te.probe_media(FFMPEG, r1["mp4"])["frames"], 102)
+        self.assertEqual(np.fromfile(r1["audio_pcm_f32"], dtype="<f4").size // 2, 102 * 32000 // 24)
+        self.assertNotEqual(r1["mp4"], q1["out"])
+        self.assertTrue(Path(r1["last_frame_png"]).is_file())
+
+    def test_three_clips_chain_from_the_trimmed_previous_clip(self):
+        mock_serve, manager = self.serve({"motion_context": True})
+        results = self.render(manager, 3)
+        q = mock_serve.posts("/render")
+        self.assertEqual([r["media_info"]["frames"] for r in results], [124, 102, 102])
+        tail2 = self.opt(q[2], "context-video").rsplit(":", 1)[0]
+        self.assertEqual(te.probe_media(FFMPEG, tail2)["frames"], 22)
+        self.assertIn("clip_002_ctx", tail2)
+
+    def test_audio_context_length_rides_on_the_audio_option(self):
+        mock_serve, manager = self.serve({"motion_context": True})
+        self.render(manager, 2, settings={"audio_context_length": 8})
+        audio = self.opt(mock_serve.posts("/render")[1], "context-audio")
+        self.assertTrue(audio.endswith(".f32:8"), audio)
+
+    def test_legacy_first_frame_chaining_when_the_capability_is_missing(self):
+        for caps in (None, {"pih3_video_mlp": True}, {"motion_context": False}):
+            with self.subTest(caps=caps):
+                mock_serve, manager = self.serve(caps)
+                r0, r1 = self.render(manager, 2)
+                q0, q1 = mock_serve.posts("/render")
+                self.assertEqual(self.opt(q1, "first-frame"), q0["last_frame_out"])
+                self.assertIsNone(self.opt(q1, "context-video"))
+                self.assertIsNone(self.opt(q1, "context-audio"))
+                self.assertEqual((r1["media_info"]["frames"], r1["used_motion_context"]), (124, 0))
+                self.assertEqual(r1["mp4"], q1["out"])
+
+    def test_env_forces_or_disables_motion_context(self):
+        mock_serve, manager = self.serve(None, env={"TELA_MOTION_CONTEXT": "on"})
+        self.render(manager, 2)
+        self.assertIsNotNone(self.opt(mock_serve.posts("/render")[1], "context-video"))
+        mock_serve, manager = self.serve({"motion_context": True}, env={"TELA_MOTION_CONTEXT": "off"})
+        self.render(manager, 2)
+        self.assertIsNone(self.opt(mock_serve.posts("/render")[1], "context-video"))
+
+    def test_context_length_zero_keeps_first_frame(self):
+        mock_serve, manager = self.serve({"motion_context": True})
+        self.render(manager, 2, settings={"context_length": 0})
+        q1 = mock_serve.posts("/render")[1]
+        self.assertIsNone(self.opt(q1, "context-video"))
+        self.assertIsNotNone(self.opt(q1, "first-frame"))
+
+    def test_resume_clip_0_continues_from_the_cached_clip_before_it(self):
+        prev_mp4, prev_pcm = self.work / "prev_ctx.mp4", self.work / "prev_ctx.f32"
+        write_media(prev_mp4, prev_pcm, 102, 64, 48)
+        mock_serve, manager = self.serve({"motion_context": True})
+        (r0,) = self.render(manager, 1, first_frame_png="/w/resume.png", context_video_mp4=str(prev_mp4), context_audio_pcm=str(prev_pcm))
+        (q0,) = mock_serve.posts("/render")
+        tail_mp4 = self.opt(q0, "context-video").rsplit(":", 1)[0]
+        self.assertTrue(self.opt(q0, "context-video").endswith(":22"))
+        self.assertEqual(te.probe_media(FFMPEG, tail_mp4)["frames"], 22)
+        self.assertIsNone(self.opt(q0, "first-frame"))
+        self.assertTrue(self.opt(q0, "context-audio").endswith("clip_000_ctx.f32"))
+        self.assertEqual((r0["media_info"]["frames"], r0["used_motion_context"]), (102, 22))
+        self.assertEqual(te.probe_media(FFMPEG, r0["mp4"])["frames"], 102)
+
+    def test_resume_without_cached_audio_uses_auto(self):
+        prev_mp4 = self.work / "prev_ctx.mp4"
+        write_media(prev_mp4, self.work / "unused.f32", 102, 64, 48)
+        mock_serve, manager = self.serve({"motion_context": True})
+        self.render(manager, 1, context_video_mp4=str(prev_mp4))
+        self.assertEqual(self.opt(mock_serve.posts("/render")[0], "context-audio"), "auto")
+
+    def test_resume_falls_back_to_first_frame_without_the_capability(self):
+        prev_mp4 = self.work / "prev_ctx.mp4"
+        write_media(prev_mp4, self.work / "unused.f32", 102, 64, 48)
+        mock_serve, manager = self.serve({})
+        (r0,) = self.render(manager, 1, first_frame_png="/w/resume.png", context_video_mp4=str(prev_mp4))
+        q0 = mock_serve.posts("/render")[0]
+        self.assertEqual(self.opt(q0, "first-frame"), "/w/resume.png")
+        self.assertIsNone(self.opt(q0, "context-video"))
+        self.assertEqual(r0["media_info"]["frames"], 124)
+
+    def test_chain_stab_runs_the_overlap_stabilizer_on_the_context_clip(self):
+        try:
+            import uf_overlap  # noqa: F401
+        except Exception:
+            self.skipTest("needs torch + uf_overlap")
+        mock_serve, manager = self.serve({"motion_context": True})
+        r0, r1 = self.render(manager, 2, settings={"chain_stab": True})
+        self.assertEqual((r1["media_info"]["frames"], r1["used_motion_context"]), (102, 22))
+        self.assertEqual(te.probe_media(FFMPEG, r1["mp4"])["frames"], 102)
+        self.assertIsNone(self.opt(mock_serve.posts("/render")[1], "first-frame"))
+
+    def test_prompts_are_never_logged(self):
+        mock_serve, manager = self.serve({"motion_context": True})
+        with self.assertLogs("minimax_h3_master_extender.tela", level="DEBUG") as cm:
+            self.render(manager, 2)
+        self.assertNotIn("SECRET", "\n".join(cm.output))
+
+
+PIH3 = te.PIH3_ACCEL_MODE
+OPT_V1_CHAIN = {"context_source": "x0_prev", "split_b46_lora": True, "video_token_mlp": {"blocks": "40-49", "mix": 0.5}}
+
+
+class SplitB46Flag(unittest.TestCase):
+    def test_gated_flag_registered(self):
+        self.assertEqual(te.GATED_FLAGS["--pih3-split-b46-lora"], "pih3_split_b46")
+
+    def test_flag_sent_only_when_capability_reported(self):
+        flags = ["--steps", "4", "--pih3-split-b46-lora", "/l/b46.safetensors", "--cfg", "1.0"]
+        self.assertEqual(te.filter_unsupported_flags(flags, {"pih3_split_b46": True}), flags)
+        for caps in ({}, None, {"pih3_split_b46": False}, {"x0_context": True}):
+            self.assertEqual(te.filter_unsupported_flags(flags, caps), ["--steps", "4", "--cfg", "1.0"])
+
+    def test_mode_flags_adds_the_flag_for_pih3_only(self):
+        self.assertEqual(te.mode_flags(PIH3, pih3_steps=4, split_b46_lora="/l/x.safetensors")[-2:], ["--pih3-split-b46-lora", "/l/x.safetensors"])
+        self.assertNotIn("--pih3-split-b46-lora", te.mode_flags(PIH3, pih3_steps=4))
+
+    def test_startup_line_never_carries_the_flag(self):
+        flags = te.mode_flags(PIH3, pih3_steps=4, split_b46_lora="/l/x.safetensors")
+        startup = te._strip_flags(te.filter_unsupported_flags(flags, {}), te._SERVE_STARTUP_DROPPED_FLAGS)
+        self.assertNotIn("--pih3-split-b46-lora", startup)
+
+    def test_per_request_options_carry_the_flag_and_a_changed_recipe_changes_them(self):
+        with_b46 = te.flags_to_serve_options(te.mode_flags(PIH3, pih3_steps=4, split_b46_lora="/l/a.safetensors"))
+        without = te.flags_to_serve_options(te.mode_flags(PIH3, pih3_steps=4))
+        self.assertIn("pih3-split-b46-lora=/l/a.safetensors", with_b46)
+        self.assertNotIn("pih3-split-b46-lora=/l/a.safetensors", without)
+        steps2 = te.flags_to_serve_options(te.mode_flags(PIH3, pih3_steps=2, split_b46_lora="/l/b.safetensors"))
+        self.assertIn("pih3-split-b46-lora=/l/b.safetensors", steps2)
+
+    def test_backend_signature_changes_with_split_b46_and_x0(self):
+        base = te.backend_signature(True, "fp4")
+        self.assertNotEqual(base, te.backend_signature(True, "fp4", split_b46=True))
+        self.assertNotEqual(te.backend_signature(True, "fp4", split_b46=True), te.backend_signature(True, "fp4", split_b46=True, x0_context=True))
+        self.assertEqual(base, te.backend_signature(True, "fp4", split_b46=False, x0_context=False))
+
+
+class SplitB46LoraPath(unittest.TestCase):
+    def resolve_ok(self, rel):
+        return "/loras/" + rel.replace("\\", "/")
+
+    def call(self, **kw):
+        args = dict(accel_mode=PIH3, pih3_version="1.5 DWD", pih3_steps=4, recipe_opts=OPT_V1_CHAIN, env={}, resolve=self.resolve_ok)
+        args.update(kw)
+        return te.split_b46_lora_path(**args)
+
+    def test_default_lora_per_version_and_steps(self):
+        self.assertEqual(self.call(), "/loras/pi-H3/minimax_pi_h3_1_5_4step_fl2va_pruned_rank_64_fp16.safetensors")
+        self.assertEqual(self.call(pih3_steps=2), "/loras/pi-H3/minimax_pi_h3_1_5_2step_fl2va_pruned_rank_64_fp16.safetensors")
+        self.assertEqual(self.call(pih3_version="1.0 DWD"), "/loras/pi-H3/minimax_pi_h3_4step_fl2va_pruned_rank_64_fp16.safetensors")
+        self.assertEqual(self.call(pih3_version="1.0 DWD", pih3_steps=2), "/loras/pi-H3/minimax_pi_h3_2step_fl2va_pruned_rank_64_fp16.safetensors")
+
+    def test_explicit_file_name(self):
+        self.assertEqual(self.call(recipe_opts={"split_b46_lora": "mine\\x.safetensors"}), "/loras/mine/x.safetensors")
+
+    def test_none_without_recipe_flag_or_for_other_modes(self):
+        self.assertIsNone(self.call(recipe_opts=None))
+        self.assertIsNone(self.call(recipe_opts={"split_b46_lora": False}))
+        self.assertIsNone(self.call(recipe_opts={"video_token_mlp": {}}))
+        self.assertIsNone(self.call(accel_mode=te.TURBO_ACCEL_MODE))
+
+    def test_none_for_ultraframe_and_unknown_steps(self):
+        with self.assertLogs("minimax_h3_master_extender.tela", level="WARNING"):
+            self.assertIsNone(self.call(pih3_version="UltraFrame DWD (Ref2VA)"))
+        with self.assertLogs("minimax_h3_master_extender.tela", level="WARNING"):
+            self.assertIsNone(self.call(pih3_steps=3))
+
+    def test_none_when_lora_not_installed(self):
+        with self.assertLogs("minimax_h3_master_extender.tela", level="WARNING"):
+            self.assertIsNone(self.call(resolve=lambda rel: None))
+
+    def test_env_override(self):
+        self.assertIsNone(self.call(env={"TELA_SPLIT_B46": "off"}))
+        self.assertIsNotNone(self.call(recipe_opts=None, env={"TELA_SPLIT_B46": "on"}))
+        self.assertIsNone(self.call(accel_mode=te.TURBO_ACCEL_MODE, recipe_opts=None, env={"TELA_SPLIT_B46": "on"}))
+
+
+class X0ContextEnabled(unittest.TestCase):
+    CAPS = {"x0_context": True}
+
+    def test_requires_capability_recipe_and_pih3(self):
+        self.assertTrue(te.x0_context_enabled(PIH3, OPT_V1_CHAIN, self.CAPS, env={}))
+        for caps in (None, {}, {"x0_context": False}, {"motion_context": True}):
+            self.assertFalse(te.x0_context_enabled(PIH3, OPT_V1_CHAIN, caps, env={}))
+        self.assertFalse(te.x0_context_enabled(PIH3, {"context_source": "dwd_pixels"}, self.CAPS, env={}))
+        self.assertFalse(te.x0_context_enabled(PIH3, None, self.CAPS, env={}))
+        self.assertFalse(te.x0_context_enabled(te.TURBO_ACCEL_MODE, OPT_V1_CHAIN, self.CAPS, env={}))
+
+    def test_env_override(self):
+        self.assertFalse(te.x0_context_enabled(PIH3, OPT_V1_CHAIN, self.CAPS, env={"TELA_X0_CONTEXT": "off"}))
+        self.assertTrue(te.x0_context_enabled(PIH3, None, self.CAPS, env={"TELA_X0_CONTEXT": "on"}))
+        self.assertFalse(te.x0_context_enabled(PIH3, None, {}, env={"TELA_X0_CONTEXT": "on"}))      # capability is never waived
+
+
+class X0ContextServe(unittest.TestCase):
+    SET = {**MotionContextServe.SET, "accel_mode": PIH3, "recipe_opts": OPT_V1_CHAIN}
+    setUp, serve, render, opt = (MotionContextServe.__dict__[n] for n in ("setUp", "serve", "render", "opt"))
+    CAPS = {"motion_context": True, "x0_context": True}
+
+    def test_x0_saved_on_every_clip_but_the_last_and_read_by_the_next(self):
+        mock_serve, manager = self.serve(self.CAPS)
+        self.render(manager, 3)
+        q0, q1, q2 = mock_serve.posts("/render")
+        self.assertTrue(self.opt(q0, "save-x0-tail").endswith("clip_000.x0_tail.safetensors"))
+        self.assertIsNone(self.opt(q0, "context-x0"))
+        self.assertEqual(self.opt(q1, "context-x0"), self.opt(q0, "save-x0-tail"))
+        self.assertTrue(self.opt(q1, "save-x0-tail").endswith("clip_001.x0_tail.safetensors"))
+        self.assertEqual(self.opt(q2, "context-x0"), self.opt(q1, "save-x0-tail"))
+        self.assertIsNone(self.opt(q2, "save-x0-tail"))
+        self.assertNotIn("save_x0_tail", q0)
+        # pixel context still rides along (audio context + overlap stabilizer tail)
+        self.assertTrue(self.opt(q1, "context-video").endswith(":22"))
+        self.assertIsNotNone(self.opt(q1, "context-audio"))
+        self.assertIsNone(self.opt(q1, "first-frame"))
+
+    def test_clip_is_still_trimmed_of_the_overlap(self):
+        _, manager = self.serve(self.CAPS)
+        r0, r1 = self.render(manager, 2)
+        self.assertEqual((r1["media_info"]["frames"], r1["used_motion_context"]), (102, 22))
+
+    def test_no_x0_without_the_capability(self):
+        mock_serve, manager = self.serve({"motion_context": True})
+        self.render(manager, 2)
+        for q in mock_serve.posts("/render"):
+            self.assertIsNone(self.opt(q, "save-x0-tail"))
+            self.assertIsNone(self.opt(q, "context-x0"))
+        self.assertIsNotNone(self.opt(mock_serve.posts("/render")[1], "context-video"))
+
+    def test_no_x0_without_the_recipe(self):
+        mock_serve, manager = self.serve(self.CAPS)
+        self.render(manager, 2, settings={"recipe_opts": {"split_b46_lora": True}})
+        for q in mock_serve.posts("/render"):
+            self.assertIsNone(self.opt(q, "save-x0-tail"))
+            self.assertIsNone(self.opt(q, "context-x0"))
+
+    def test_env_off_disables_x0_but_keeps_pixel_context(self):
+        mock_serve, manager = self.serve(self.CAPS, env={"TELA_X0_CONTEXT": "off"})
+        self.render(manager, 2)
+        q1 = mock_serve.posts("/render")[1]
+        self.assertIsNone(self.opt(q1, "context-x0"))
+        self.assertIsNotNone(self.opt(q1, "context-video"))
+
+    def test_missing_previous_tail_falls_back_to_context_video(self):
+        mock_serve, manager = self.serve(self.CAPS)
+        real_post = te.TelaServeClient.post
+
+        def post(client, path, payload=None, timeout=5.0):
+            if path == "/render" and payload and payload.get("frames"):
+                payload = {**payload, "options": [o + ".elsewhere" if o.startswith("save-x0-tail=") else o for o in payload["options"]]}
+            return real_post(client, path, payload, timeout)
+        with mock.patch.object(te.TelaServeClient, "post", post):
+            self.render(manager, 2)
+        q1 = mock_serve.posts("/render")[1]
+        self.assertIsNone(self.opt(q1, "context-x0"))
+        self.assertIsNotNone(self.opt(q1, "context-video"))
+
+    def test_no_x0_without_motion_context(self):
+        mock_serve, manager = self.serve({"x0_context": True})
+        self.render(manager, 2)
+        for q in mock_serve.posts("/render"):
+            self.assertIsNone(self.opt(q, "save-x0-tail"))
+            self.assertIsNone(self.opt(q, "context-x0"))
+
+    def test_opt_v1_chain_is_never_blocked_by_can_use_tela(self):
+        # a recipe picked in the dropdown never reaches can_use_tela (only a WIRED pih3_adapter_json does), so it cannot block tela
+        for steps in (2, 4):
+            ok, why = te.can_use_tela(PIH3, False, "none", te.PIH3_VERSION_15, 0, [{}], pih3_steps=steps, tela_bin="/bin/tela")
+            self.assertTrue(ok, why)
 
 
 if __name__ == "__main__":
